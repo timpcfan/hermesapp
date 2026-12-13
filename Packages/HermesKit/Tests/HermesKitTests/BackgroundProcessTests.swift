@@ -264,6 +264,157 @@ struct ProcessTrackerTests {
         #expect(ToolActivity.mentionsProcess("Ünïcode first ✓ then proc_1"))
         #expect(!ToolActivity.mentionsProcess("proc"))
     }
+
+    @Test func sessionAuthorityRowUsesStartedEpochAndMinimalFields() throws {
+        var tracker = ProcessTracker()
+        let startedEpoch = now.timeIntervalSince1970 - 300
+        // `gateway/session_ancillary.py::process_snapshot` omits uptime_seconds, cwd, pid, output_preview.
+        let authorityRunning: JSONValue = .object([
+            "session_id": .string("proc_auth1"),
+            "command": .string("swift build"),
+            "status": .string("running"),
+            "exit_code": .null,
+            "started_epoch": .number(startedEpoch),
+            "exited_at": .null,
+            "completion_reason": .null,
+            "output_tail": .string("Compiling…\n"),
+        ])
+        tracker.apply(list: [authorityRunning], now: now)
+        let running = try #require(tracker["proc_auth1"])
+        #expect(running.state == .running)
+        #expect(running.name == "Build")
+        #expect(running.startedAt == Date(timeIntervalSince1970: startedEpoch))
+        #expect(running.stateLabel(now: now) == "Running · 5 min")
+
+        let exitedAt = now.timeIntervalSince1970 + 60
+        let authorityExited: JSONValue = .object([
+            "session_id": .string("proc_auth1"),
+            "command": .string("swift build"),
+            "status": .string("exited"),
+            "exit_code": .number(0),
+            "started_epoch": .number(startedEpoch),
+            "exited_at": .number(exitedAt),
+            "completion_reason": .string("exited"),
+            "output_tail": .string("Build complete!\n"),
+        ])
+        let endings = tracker.apply(list: [authorityExited], now: now.addingTimeInterval(60))
+        #expect(endings == [ProcessTracker.Ending(id: "proc_auth1", state: .finished)])
+        #expect(tracker["proc_auth1"]?.state == .finished)
+        #expect(tracker["proc_auth1"]?.stateLabel(now: now.addingTimeInterval(600)) == "Finished · 6 min")
+    }
+
+    @Test func terminalStatusVariantsAndMissingStatusWithExitEvidenceNeverStayRunning() {
+        var tracker = ProcessTracker()
+        let rows: [JSONValue] = [
+            .object(["session_id": .string("p1"), "command": .string("make"), "status": .string("completed"), "exit_code": .number(0)]),
+            .object(["session_id": .string("p2"), "command": .string("make"), "status": .string("FAILED")]),
+            .object(["session_id": .string("p3"), "command": .string("make"), "status": .string("killed")]),
+            .object(["session_id": .string("p4"), "command": .string("make"), "status": .string("stopped")]),
+            .object(["session_id": .string("p5"), "command": .string("make"), "exit_code": .number(0), "exited_at": .number(now.timeIntervalSince1970)]),
+            .object(["session_id": .string("p6"), "command": .string("make"), "exited": .bool(true), "exit_code": .number(2)]),
+            .object(["session_id": .string("p7"), "command": .string("make"), "running": .bool(false)]),
+            .object(["session_id": .string("p8"), "command": .string("make"), "status": .string("running"), "exited_at": .number(now.timeIntervalSince1970), "exit_code": .number(1)]),
+        ]
+        tracker.apply(list: rows, now: now)
+        #expect(tracker["p1"]?.state == .finished)
+        #expect(tracker["p2"]?.state == .failed)
+        #expect(tracker["p3"]?.state == .stopped)
+        #expect(tracker["p4"]?.state == .stopped)
+        #expect(tracker["p5"]?.state == .finished)
+        #expect(tracker["p6"]?.state == .failed)
+        #expect(tracker["p7"]?.state == .finished)
+        #expect(tracker["p8"]?.state == .failed)
+        #expect(tracker.running.isEmpty)
+    }
+
+    @Test func eventOnlyUnconfirmedProcessConvergesAfterBoundedConsecutiveMisses() {
+        var tracker = ProcessTracker()
+        // Created only from `agent.terminal.output`, never linked or listed (name: "Background process").
+        tracker.receiveOutput("compiling...\n", for: "proc_ghost", now: now)
+        #expect(tracker["proc_ghost"]?.name == "Background process")
+        #expect(tracker["proc_ghost"]?.state == .running)
+        #expect(tracker.hasUnconfirmedRunning)
+
+        // First empty list (could have been in-flight before spawn) does not kill it prematurely.
+        let first = tracker.apply(list: [], now: now.addingTimeInterval(1))
+        #expect(first.isEmpty)
+        #expect(tracker["proc_ghost"]?.state == .running)
+        #expect(tracker.hasUnconfirmedRunning)
+
+        // Second consecutive empty list converges it to `.ended`.
+        let second = tracker.apply(list: [], now: now.addingTimeInterval(3))
+        #expect(second == [ProcessTracker.Ending(id: "proc_ghost", state: .ended)])
+        #expect(tracker["proc_ghost"]?.state == .ended)
+        #expect(!tracker.hasUnconfirmedRunning)
+
+        // When a newly-output process IS confirmed on the 2nd list, it becomes named and a later miss ends it in 1 poll.
+        tracker.receiveOutput("starting...\n", for: "proc_real", now: now)
+        _ = tracker.apply(list: [], now: now.addingTimeInterval(1))
+        #expect(tracker["proc_real"]?.state == .running)
+        _ = tracker.apply(list: [row("proc_real", "make release")], now: now.addingTimeInterval(2))
+        #expect(!tracker.hasUnconfirmedRunning)
+        #expect(tracker["proc_real"]?.name == "Release build")
+        let ended = tracker.apply(list: [], now: now.addingTimeInterval(7))
+        #expect(ended == [ProcessTracker.Ending(id: "proc_real", state: .ended)])
+        #expect(tracker["proc_real"]?.state == .ended)
+    }
+
+    @Test func settleAfterSessionLostAndKillOutcomesConvergeRunningProcesses() {
+        var tracker = ProcessTracker()
+        tracker.receiveOutput("line\n", for: "proc_a", now: now)
+        tracker.apply(list: [row("proc_b", "npm run dev"), row("proc_c", "make")], now: now)
+        tracker.stopRequested("proc_b")
+
+        let killed = tracker.applyKillOutcome("proc_b", result: .object(["status": .string("killed")]), now: now)
+        #expect(killed == ProcessTracker.Ending(id: "proc_b", state: .stopped))
+        #expect(tracker["proc_b"]?.state == .stopped)
+
+        let gone = tracker.applyKillOutcome("proc_c", result: nil, notFound: true, now: now)
+        #expect(gone == ProcessTracker.Ending(id: "proc_c", state: .ended))
+        #expect(tracker["proc_c"]?.state == .ended)
+
+        let settled = tracker.settleAfterSessionLost(now: now)
+        #expect(settled == [ProcessTracker.Ending(id: "proc_a", state: .ended)])
+        #expect(tracker.running.isEmpty)
+    }
+
+    @Test func processRPCIncludesProfileAndFallsBackOnInvalidParams() async throws {
+        actor Recorder {
+            var calls: [(String, [String: JSONValue])] = []
+            func record(_ method: String, _ params: [String: JSONValue]) { calls.append((method, params)) }
+        }
+        let recorder = Recorder()
+        let response = try await ProcessRPC.list(sessionID: "rt-paimon", profile: "paimon") { method, params in
+            await recorder.record(method, params)
+            return .object(["processes": .array([])])
+        }
+        #expect(response["processes"] != nil)
+        let firstCall = try #require(await recorder.calls.first)
+        #expect(firstCall.0 == "process.list")
+        #expect(firstCall.1["session_id"] == .string("rt-paimon"))
+        #expect(firstCall.1["profile"] == .string("paimon"))
+
+        // Legacy gateway refusing `profile` with 4000 retries once without `profile`.
+        let fallbackRecorder = Recorder()
+        _ = try await ProcessRPC.kill(sessionID: "rt-1", processID: "proc_1", profile: "work") { method, params in
+            await fallbackRecorder.record(method, params)
+            if params["profile"] != nil {
+                throw GatewayRPCError(code: 4000, message: "unknown parameter: profile")
+            }
+            return .object(["status": .string("killed")])
+        }
+        let fallbackCalls = await fallbackRecorder.calls
+        #expect(fallbackCalls.count == 2)
+        #expect(fallbackCalls[0].1["profile"] == .string("work"))
+        #expect(fallbackCalls[1].1["profile"] == nil)
+
+        // Error classifiers for authority & legacy refusals.
+        #expect(GatewayRPCError(code: 4001, message: "not_found", data: .object(["reason": .string("not_found")])).isStaleSessionProjection)
+        #expect(GatewayRPCError(code: 4001, message: "stale_generation", data: .object(["reason": .string("stale_generation")])).isStaleSessionProjection)
+        #expect(GatewayRPCError(code: 4001, message: "session not found or not owned by this transport").isStaleSessionProjection)
+        #expect(GatewayRPCError(code: 4044, message: "no such process").isProcessNotFound)
+        #expect(GatewayRPCError(code: 4001, message: "process_not_found", data: .object(["reason": .string("process_not_found")])).isProcessNotFound)
+    }
 }
 
 @Suite("Background processes: the composer chip (§5)")

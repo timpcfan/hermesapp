@@ -297,4 +297,131 @@ struct HelpersTests {
         #expect(team.failedCount == 1)
         #expect(tracker.helper("sa-2-x")?.status == .timeout)
     }
+
+    /// After a socket reconnect, gateway restart, or compression rotation, the chat gets a new
+    /// `runtimeSessionID`. `subagent.list` on that new runtime id must still reconcile teams that
+    /// started under the earlier runtime id instead of skipping them forever.
+    @Test func reconcileConvergesTeamsAfterRuntimeSessionIDRotates() throws {
+        var tracker = HelperTracker()
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        tracker.delegationReturned(callID: "call_rot", result: .string("""
+        {"status": "dispatched", "delegation_id": "deleg_rot", "goals": ["A", "B"], "subagent_ids": ["sa-0-a", "sa-1-b"]}
+        """), sessionID: "rt-old", now: t0)
+        tracker.apply(type: "subagent.start", payload: payload("""
+        {"subagent_id": "sa-0-a", "goal": "A", "task_index": 0, "task_count": 2, "delegation_id": "deleg_rot"}
+        """), sessionID: "rt-old", now: t0)
+        #expect(tracker.hasLiveHelpers)
+
+        // Reconnected with a new runtime session id; gateway reports no live subagents.
+        tracker.reconcile(list: payload(#"{"subagents": [], "delegations": []}"#), sessionID: "rt-new", now: t0.addingTimeInterval(60))
+        #expect(!tracker.hasLiveHelpers)
+        #expect(tracker.helper("sa-0-a")?.status == .completed)
+        #expect(tracker.helper("sa-0-a")?.endedUnseen == true)
+        #expect(tracker.helper("sa-1-b")?.status == .completed)
+        #expect(tracker.team(id: "deleg_rot")?.isFinished == true)
+        #expect(tracker.team(id: "deleg_rot")?.finishedAt == t0.addingTimeInterval(60))
+    }
+
+    /// A `subagent.list` row carrying a terminal status is never treated as live (and never keeps a
+    /// waiting sibling queued), nor does a stale running snapshot resurrect a completed helper.
+    @Test func reconcileHandlesTerminalRowsAndNeverResurrectsConfirmedCompletion() throws {
+        var tracker = HelperTracker()
+        let t0 = Date(timeIntervalSince1970: 20_000)
+        tracker.delegationReturned(callID: "call_term", result: .string("""
+        {"status": "dispatched", "delegation_id": "deleg_term", "goals": ["A", "B"], "subagent_ids": ["sa-0-a", "sa-1-b"]}
+        """), sessionID: "rt", now: t0)
+        tracker.apply(type: "subagent.start", payload: payload("""
+        {"subagent_id": "sa-0-a", "goal": "A", "task_index": 0, "task_count": 2, "delegation_id": "deleg_term"}
+        """), sessionID: "rt", now: t0)
+
+        tracker.reconcile(list: payload("""
+        {"subagents": [{"subagent_id": "sa-0-a", "goal": "A", "delegation_id": "deleg_term", "status": "failed", "depth": 0}],
+         "delegations": []}
+        """), sessionID: "rt", now: t0.addingTimeInterval(30))
+        #expect(tracker.helper("sa-0-a")?.status == .failed)
+        #expect(tracker.helper("sa-1-b")?.status == .completed)
+        #expect(tracker.team(id: "deleg_term")?.isFinished == true)
+        #expect(tracker.team(id: "deleg_term")?.finishedAt != nil)
+
+        // A confirmed `subagent.complete` is not reverted by a stale running row in `subagent.list`.
+        var tracker2 = HelperTracker()
+        tracker2.apply(type: "subagent.start", payload: payload("""
+        {"subagent_id": "sa-0-done", "goal": "Done", "task_index": 0, "task_count": 1, "delegation_id": "deleg_done"}
+        """), sessionID: "rt", now: t0)
+        tracker2.apply(type: "subagent.complete", payload: payload("""
+        {"subagent_id": "sa-0-done", "status": "completed", "summary": "All done", "duration_seconds": 12}
+        """), sessionID: "rt", now: t0.addingTimeInterval(12))
+        tracker2.reconcile(list: payload("""
+        {"subagents": [{"subagent_id": "sa-0-done", "goal": "Done", "delegation_id": "deleg_done", "status": "running", "depth": 0}],
+         "delegations": []}
+        """), sessionID: "rt", now: t0.addingTimeInterval(13))
+        #expect(tracker2.helper("sa-0-done")?.status == .completed)
+        #expect(tracker2.team(id: "deleg_done")?.isFinished == true)
+    }
+
+    @Test func markEndedUnseenAndSettleAllLiveAllowLateCompletionEnrichment() throws {
+        var tracker = HelperTracker()
+        let t0 = Date(timeIntervalSince1970: 30_000)
+        tracker.apply(type: "subagent.start", payload: payload("""
+        {"subagent_id": "sa-0-one", "goal": "One", "task_index": 0, "task_count": 2, "delegation_id": "deleg_m"}
+        """), sessionID: "rt", now: t0)
+        tracker.apply(type: "subagent.start", payload: payload("""
+        {"subagent_id": "sa-1-two", "goal": "Two", "task_index": 1, "task_count": 2, "delegation_id": "deleg_m"}
+        """), sessionID: "rt", now: t0)
+
+        // `subagent.interrupt` answered `found: false` for sa-0-one.
+        let marked = tracker.markEndedUnseen(helperID: "sa-0-one", now: t0.addingTimeInterval(10))
+        #expect(marked)
+        #expect(tracker.helper("sa-0-one")?.status == .completed)
+        #expect(tracker.helper("sa-0-one")?.endedUnseen == true)
+        #expect(tracker.helper("sa-1-two")?.status == .running)
+
+        // Session lost on gateway: remaining live helper settles too.
+        let settled = tracker.settleAllLive(now: t0.addingTimeInterval(20))
+        #expect(settled)
+        #expect(!tracker.hasLiveHelpers)
+        #expect(tracker.team(id: "deleg_m")?.isFinished == true)
+
+        // A late `subagent.complete` still fills in exact status and summary.
+        tracker.apply(type: "subagent.complete", payload: payload("""
+        {"subagent_id": "sa-0-one", "status": "timeout", "text": "Timed out after 600s", "duration_seconds": 600}
+        """), sessionID: "rt", now: t0.addingTimeInterval(25))
+        #expect(tracker.helper("sa-0-one")?.status == .timeout)
+        #expect(tracker.helper("sa-0-one")?.endedUnseen == false)
+        #expect(tracker.helper("sa-0-one")?.failureText == "Timed out after 600s")
+    }
+
+    @Test func clientPassesProfileForMultiplexedGatewaysAndFallsBackOn4000() async throws {
+        actor Calls {
+            var list: [(String, [String: JSONValue])] = []
+            func add(_ m: String, _ p: [String: JSONValue]) { list.append((m, p)) }
+        }
+        let calls = Calls()
+        let client = HelpersClient { method, params in
+            await calls.add(method, params)
+            if method == "subagent.tail", params["profile"] != nil {
+                throw GatewayRPCError(code: 4000, message: "unknown parameter: profile")
+            }
+            switch method {
+            case "subagent.list": return .object(["subagents": .array([]), "delegations": .array([])])
+            case "subagent.tail": return .object(["available": .bool(true), "text": .string("ok"), "truncated": .bool(false)])
+            case "subagent.interrupt": return .object(["found": .bool(true)])
+            case "subagent.steer": return .object(["status": .string("queued")])
+            default: return .object([:])
+            }
+        }
+        _ = try await client.list(sessionID: "rt-paimon", profile: "paimon")
+        let tail = try await client.tail(sessionID: "rt-paimon", helperID: "sa-0-a", profile: "paimon")
+        #expect(tail.available && tail.text == "ok")
+        #expect(try await client.interrupt(sessionID: "rt-paimon", helperID: "sa-0-a", profile: "paimon"))
+        #expect(try await client.steer(sessionID: "rt-paimon", helperID: "sa-0-a", text: "focus", profile: "paimon") == .queued)
+
+        let recorded = await calls.list
+        #expect(recorded.count == 5)
+        #expect(recorded[0].0 == "subagent.list" && recorded[0].1["profile"] == .string("paimon"))
+        #expect(recorded[1].0 == "subagent.tail" && recorded[1].1["profile"] == .string("paimon"))
+        #expect(recorded[2].0 == "subagent.tail" && recorded[2].1["profile"] == nil)
+        #expect(recorded[3].0 == "subagent.interrupt" && recorded[3].1["profile"] == .string("paimon"))
+        #expect(recorded[4].0 == "subagent.steer" && recorded[4].1["profile"] == .string("paimon"))
+    }
 }
