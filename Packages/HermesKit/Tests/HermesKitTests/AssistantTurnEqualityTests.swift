@@ -21,6 +21,7 @@ struct AssistantTurnEqualityTests {
             finishedAt: Date(timeIntervalSince1970: 20)
         )
         turn.plan = [PlanItem(id: "p1", content: "Build", status: .completed)]
+        turn.replyMessageID = 7
         turn.usage = TokenUsage(inputTokens: 10, outputTokens: 20, totalTokens: 30, avgTPS: 5, avgLatency: 1, cacheHitPercent: 50, apiCalls: 2)
         turn.warning = "The context was compressed."
         var models = ModelsProgress()
@@ -48,7 +49,7 @@ struct AssistantTurnEqualityTests {
 
     /// What the compiler's own comparison did: every stored property, one by one.
     private func sameFields(_ a: AssistantTurn, _ b: AssistantTurn) -> Bool {
-        a.id == b.id && a.steps == b.steps && a.answer == b.answer && a.state == b.state && a.startedAt == b.startedAt
+        a.id == b.id && a.steps == b.steps && a.answer == b.answer && a.replyMessageID == b.replyMessageID && a.state == b.state && a.startedAt == b.startedAt
             && a.finishedAt == b.finishedAt && a.plan == b.plan && a.usage == b.usage && a.warning == b.warning
             && a.models == b.models && a.steers == b.steers && a.audio == b.audio && a.attachments == b.attachments
             && a.providerProblem == b.providerProblem && a.review == b.review && a.keptQuiet == b.keptQuiet
@@ -100,6 +101,7 @@ struct AssistantTurnEqualityTests {
             ("id", { $0.id = "turn-2" }),
             ("steps", { $0.steps.removeLast() }),
             ("answer", { $0.answer += " Signed." }),
+            ("replyMessageID", { $0.replyMessageID = nil }),
             ("state", { $0.state = .failed("The gateway went away.") }),
             ("startedAt", { $0.startedAt = nil }),
             ("finishedAt", { $0.finishedAt = Date(timeIntervalSince1970: 21) }),

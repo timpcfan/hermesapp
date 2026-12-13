@@ -1670,6 +1670,19 @@ final class BotWorkspace: Identifiable {
         startNewChat(in: isHomeProfile(named: target) ? nil : target, title: title)
     }
 
+    /// Send from a temporary new-chat model, keeping the profile's existing draft intact.
+    func startReconstruction(profile: String?, prompt: String) {
+        guard draft.pendingUser == nil else { return }
+        let target = ProfileRows.profileName(profile, home: bot.profileName)
+        let fresh = ConversationModel(workspace: self)
+        setStartsIn(target, on: fresh)
+        fresh.preservesProfileDraft = true
+        draft = fresh
+        selection = nil
+        navigation.show()
+        fresh.sendMessage(prompt)
+    }
+
     /// New Chat from the profile menu (`docs/inbox.md` §9): the draft starts in `profile` (nil is
     /// the gateway's own), with that profile's model choice and list, before the chat opens.
     func startNewChat(in profile: String?, title: String? = nil) {
@@ -1814,8 +1827,12 @@ final class BotWorkspace: Identifiable {
         }
         if conversation === draft {
             let sent = ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)
-            draft = ConversationModel(workspace: self)
-            keepDraft(draft, for: sent)
+            if conversation.preservesProfileDraft, let existing = draftsByProfile[sent] {
+                draft = existing
+            } else {
+                draft = ConversationModel(workspace: self)
+                keepDraft(draft, for: sent)
+            }
             if selection == nil {
                 reselect(.session(session.stableID))
             }
@@ -1843,8 +1860,12 @@ final class BotWorkspace: Identifiable {
         backgroundChats.removeAll { $0 === conversation }
         if conversation === draft {
             let sent = ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)
-            draft = ConversationModel(workspace: self)
-            keepDraft(draft, for: sent)
+            if conversation.preservesProfileDraft, let existing = draftsByProfile[sent] {
+                draft = existing
+            } else {
+                draft = ConversationModel(workspace: self)
+                keepDraft(draft, for: sent)
+            }
             if selection == nil { reselect(.session(chat.rowKey)) }
         }
     }

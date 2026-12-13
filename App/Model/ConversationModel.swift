@@ -1138,6 +1138,19 @@ final class ConversationModel: Identifiable {
     /// placeholder says "Ask paimon anything" rather than "Ask Hermes anything". Same source as
     /// `gatewayProfile`.
     var chatProfile: String? { gatewayProfile }
+    var canReconstruct: Bool {
+        guard sessionID?.isEmpty == false, let workspace, workspace.draft.pendingUser == nil else { return false }
+        if isBotChat || runsInAnotherProfile { return gatewayRoster?.isConnected == true }
+        return true
+    }
+
+    func reconstruct(from turn: AssistantTurn) {
+        guard canReconstruct, !turn.isWorking, let messageID = turn.replyMessageID,
+              let sessionID, let workspace else { return }
+        workspace.startReconstruction(profile: gatewayProfile, prompt: ReconstructionPrompt.make(sessionID: sessionID, messageID: messageID))
+    }
+
+    var preservesProfileDraft = false
     /// The backend this chat's audio goes to (the Bot's voice, Realtime), with its profile.
     var audioBackend: (client: BackendClient, profile: String?)? {
         guard let roster = gatewayRoster, roster.isConnected else { return nil }
@@ -4110,7 +4123,9 @@ final class ConversationModel: Identifiable {
                 workspace?.unsettleBeforeSend(stableKey)
             }
         }
-        turnUsesGateway = usesGateway
+        // The API server addresses the gateway's own profile, so a foreign profile must wait
+        // for its gateway connection even when it is offline at the moment of sending.
+        turnUsesGateway = usesGateway || runsInAnotherProfile
         if turnUsesGateway {
             isBotTurnOpen = true
             turnTask = Task { await runGatewayTurn(text: text, images: images, files: files, messageID: id) }
@@ -5712,7 +5727,11 @@ extension ConversationModel {
 
     /// `messageID` is the message's submission id, the same on every try (`PromptSubmitContract`).
     fileprivate func runGatewayTurn(text: String, images: [ImageAttachment], files: [FileAttachment], messageID: UUID) async {
-        guard let roster = gatewayRoster else { return }
+        guard let roster = gatewayRoster else {
+            isBotTurnOpen = false
+            restoreDraft(text: text, images: images, files: files, error: HermesError.invalidResponse("Connect Bot Mode to send in this profile."))
+            return
+        }
         backgroundActivity.begin("Hermes reply")
         defer { backgroundActivity.end() }
         let command = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -5980,7 +5999,7 @@ extension ConversationModel {
                     // The socket couldn't take it and the prompt never left; the API server still can,
                     // if nothing started. Never around an answer Hermes gave: that would be a second
                     // writer, or a second copy of a message it may hold.
-                    if live?.runID == nil, workspace?.client != nil, !(error is CancellationError) {
+                    if live?.runID == nil, workspace?.client != nil, !runsInAnotherProfile, !(error is CancellationError) {
                         isBotTurnOpen = false
                         turnUsesGateway = false
                         runtimeSessionID = nil

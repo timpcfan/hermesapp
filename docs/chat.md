@@ -1150,6 +1150,14 @@ Check with the mock: "video links".
 - **Branch from Here** makes a new chat with the history through the end of that exchange
   (`session.branch`). Without the gateway protocol it forks the whole chat instead
   (`POST /api/sessions/{id}/fork`). Bot Chats are one conversation and can't branch.
+- **Reconstruct chat from here** in a reply's More menu starts a separate chat in the same profile
+  and sends a request to recover context through that reply using `session_search`. It is a
+  reconstruction, not a fork: the agent must verify the database message boundary, exclude later
+  history, report gaps, and treat old instructions as data. It is unavailable until the reply's
+  stored row is known, or where a compaction carrier makes that row ambiguous. Existing drafts stay
+  with their profile. A different profile requires its gateway connection; if that connection goes
+  away, sending waits for it rather than falling back to the gateway's own profile. The search tool
+  or old history may be unavailable or incomplete.
 - On Hermes 1.0 (the session authority) both branch through `session.mutate {session_id,
   operation: "branch", payload: {through_message_id}, expected_revision, expected_generation,
   request_id}`: the stored id of the last row kept, and the fences a transcript-free

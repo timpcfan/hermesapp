@@ -2077,6 +2077,7 @@ struct TranscriptView: View {
                 waitsForAnswer: isLive && turn.isWorking && !conversation.requests.isEmpty,
                 isStopping: turn.isWorking && conversation.isStopping,
                 onBranch: onBranch,
+                reconstructionConversation: conversation,
                 extraTeamIDs: extraTeamIDs,
                 memoryContext: memoryContext,
                 rowKey: rowKey,

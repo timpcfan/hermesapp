@@ -77,7 +77,10 @@ struct MachineMessageTests {
         let items = TranscriptBuilder.build([row(1, "user", "Run the backups"), row(2, "assistant", merged)])
         #expect(items.map(\.id) == ["m1", "tm2-p", "m2-s"])
         if case .notice(let divider) = items[2] { #expect(divider.timestamp == Date(timeIntervalSince1970: 1_002)) }
-        if case .assistant(let turn) = items[1] { #expect(turn.answer == "Done: the backups ran.") }
+        if case .assistant(let turn) = items[1] {
+            #expect(turn.answer == "Done: the backups ran.")
+            #expect(turn.replyMessageID == nil) // The carrier is not the original reply row.
+        }
         let leading = "\(Self.preamble)\n\(Self.summary)\n\n\(CompactionSummary.endMarker)\n\nAnd the offsite copy?"
         let asked = TranscriptBuilder.build([row(1, "user", leading), row(2, "assistant", "Copied at 02:10.")])
         #expect(asked.map(\.id) == ["m1-s", "m1", "tm2"])

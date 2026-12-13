@@ -16,6 +16,7 @@ struct AssistantTurnView: View, Equatable {
     var waitsForAnswer = false
     var isStopping = false
     var onBranch: BranchAction?
+    var reconstructionConversation: ConversationModel?
     /// Helper teams no call in the transcript claims: the latest reply shows them.
     var extraTeamIDs: [String] = []
     /// The chat the turn's notes act on: whose memory they open, which board Open Board shows.
@@ -41,6 +42,7 @@ struct AssistantTurnView: View, Equatable {
             && lhs.rowKey == rhs.rowKey && lhs.pendingSteers == rhs.pendingSteers
             && lhs.extraTeamIDs == rhs.extraTeamIDs && lhs.onBranch == rhs.onBranch
             && lhs.memoryContext == rhs.memoryContext && lhs.answersVoice == rhs.answersVoice
+            && lhs.reconstructionConversation === rhs.reconstructionConversation
             && lhs.asker == rhs.asker
     }
 
@@ -356,6 +358,13 @@ struct AssistantTurnView: View, Equatable {
         if let onBranch {
             Divider()
             Button("Branch from Here", systemImage: "arrow.triangle.branch") { onBranch() }
+        }
+        if let conversation = reconstructionConversation {
+            Button("Reconstruct chat from here", systemImage: "clock.arrow.circlepath") {
+                conversation.reconstruct(from: turn)
+            }
+            .disabled(turn.isWorking || turn.replyMessageID == nil || !conversation.canReconstruct)
+            .help("Available when this reply has been saved and its profile is connected.")
         }
         if let checkpoints, fileEdits != nil {
             Divider()

@@ -142,6 +142,8 @@ public struct AssistantTurn: Identifiable, Hashable, Sendable {
     public var steps: [AssistantStep]
     /// The final answer: text written after the last tool call.
     public var answer: String
+    /// Database row containing the end of the reply, when unambiguous.
+    public var replyMessageID: Int?
     public var state: State
     public var startedAt: Date?
     public var finishedAt: Date?
@@ -184,7 +186,7 @@ public struct AssistantTurn: Identifiable, Hashable, Sendable {
     /// steps. Every stored property is compared, as the compiler's own comparison would have.
     public static func == (lhs: AssistantTurn, rhs: AssistantTurn) -> Bool {
         guard lhs.id == rhs.id, lhs.state == rhs.state, lhs.answer == rhs.answer, lhs.steps == rhs.steps else { return false }
-        return lhs.startedAt == rhs.startedAt && lhs.finishedAt == rhs.finishedAt && lhs.plan == rhs.plan && lhs.usage == rhs.usage
+        return lhs.replyMessageID == rhs.replyMessageID && lhs.startedAt == rhs.startedAt && lhs.finishedAt == rhs.finishedAt && lhs.plan == rhs.plan && lhs.usage == rhs.usage
             && lhs.warning == rhs.warning && lhs.models == rhs.models && lhs.steers == rhs.steers && lhs.audio == rhs.audio
             && lhs.attachments == rhs.attachments && lhs.providerProblem == rhs.providerProblem && lhs.review == rhs.review
             && lhs.keptQuiet == rhs.keptQuiet && lhs.questions == rhs.questions
@@ -475,6 +477,8 @@ public enum TranscriptBuilder {
         var items: [TranscriptItem] = []
         var turn: AssistantTurn?
         var pendingText: [String] = []
+        var pendingReplyID: Int?
+        var replyLineID: Int?
         var planCallIDs: Set<String> = []
         // The narration step holding words written beside only housekeeping calls: the turn's
         // reply if nothing is written after them, as Hermes decides (`take_housekeeping_reply_line`).
@@ -489,9 +493,12 @@ public enum TranscriptBuilder {
             guard !text.isEmpty else { return }
             if asAnswer {
                 current.answer = text
+                current.replyMessageID = pendingReplyID
             } else {
                 current.steps.append(.narration(id: "\(current.id)-n\(current.steps.count)", text: text))
             }
+            replyLineID = pendingReplyID
+            pendingReplyID = nil
             turn = current
         }
 
@@ -503,9 +510,11 @@ public enum TranscriptBuilder {
                case .narration(_, let text) = current.steps[line] {
                 current.steps.remove(at: line)
                 current.answer = text
+                current.replyMessageID = replyLineID
                 turn = current
             }
             replyLine = nil
+            replyLineID = nil
             if !isLast, var current = turn {
                 current.questions += unansweredQuestions(in: current)
                 turn = current
@@ -526,6 +535,7 @@ public enum TranscriptBuilder {
             // Next tray shows it while it waits, and Up Next gives it back after a Stop.
             if stored.role == "user", stored.isWaitingInQueue { continue }
             var message = stored
+            let isCompactionCarrier = CompactionSummary.parse(message.content.text) != nil
             let rowID = message.id.map { "m\($0)" } ?? "i\(index)"
             let kind = message.displayKind
             if kind == nil || kind == "hidden", message.role == "user" || message.role == "assistant",
@@ -612,6 +622,7 @@ public enum TranscriptBuilder {
                 let text = kind == "hidden" || silenced ? "" : cleanAssistantText(media.text)
                 if !text.isEmpty {
                     pendingText.append(text)
+                    pendingReplyID = isCompactionCarrier ? nil : message.id
                 }
                 // Words beside only widget calls are the reply, not narration: a widget call is a
                 // card, never a step, and a reply written in the same message as its widget would
