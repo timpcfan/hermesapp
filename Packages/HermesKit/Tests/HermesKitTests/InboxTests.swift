@@ -914,7 +914,7 @@ struct InboxTests {
         let long = String(repeating: "word ", count: 100)
         let cut = QuotedReply.trimmed(long)
         #expect(cut.count <= QuotedReply.maxQuote + 1 && cut.hasSuffix("…"))
-        #expect(QuotedReply.key("a  b\n c") != QuotedReply.key("x") && QuotedReply.key("one\ntwo") == QuotedReply.key("one\n  two  "))
+        #expect(QuotedReply.key("a  b\n c") != QuotedReply.key("x") && QuotedReply.key("one\ntwo") != QuotedReply.key("one\n  two  "))
     }
 
     @Test func severalQuotesGoOutAsSeparateBlocksInOrder() throws {
@@ -1013,6 +1013,41 @@ struct InboxTests {
         #expect(draft.passages.map(\.comment) == ["second"])
     }
 
+    @Test func longPassagesWithSamePreviewHaveDifferentSourceKeys() {
+        let prefix = String(repeating: "same ", count: 80)
+        #expect(QuotedReply.key(prefix + "first") != QuotedReply.key(prefix + "second"))
+    }
+
+    @Test func sourcesUseMessageAndPositionAndRefuseAmbiguousMessages() throws {
+        let one = QuotedReply.Passage(author: "Ada", quote: "same", rowID: "row-a")
+        let two = QuotedReply.Passage(author: "Hermes", quote: "same", rowID: "row-b")
+        var index = QuotedReply.SourceIndex()
+        index.remember(message: "message one", passages: [one, two])
+        index.remember(message: "message two", passages: [two])
+        let saved = try JSONEncoder().encode(index)
+        index = try JSONDecoder().decode(QuotedReply.SourceIndex.self, from: saved)
+        #expect(index.source(quote: "same", message: "message one", position: 0)?.rowID == "row-a")
+        #expect(index.source(quote: "same", message: "message one", position: 1)?.rowID == "row-b")
+        #expect(index.source(quote: "other", message: "message one", position: 0) == nil)
+        #expect(index.source(quote: "same", message: "message two", position: 0)?.rowID == "row-b")
+        index.remember(message: "message two", passages: [one])
+        #expect(index.source(quote: "same", message: "message two", position: 0) == nil)
+    }
+
+    @Test func quotedSendGateBlocksHelperEditingAndCommands() {
+        #expect(QuotedReply.allowsSending(hasQuotes: true, toHelper: false, editing: false, command: false))
+        #expect(!QuotedReply.allowsSending(hasQuotes: true, toHelper: true, editing: false, command: false))
+        #expect(!QuotedReply.allowsSending(hasQuotes: true, toHelper: false, editing: true, command: false))
+        #expect(!QuotedReply.allowsSending(hasQuotes: true, toHelper: false, editing: false, command: true))
+        #expect(QuotedReply.allowsSending(hasQuotes: false, toHelper: true, editing: true, command: true))
+    }
+
+    @Test func sentPartsKeysDistinguishRepliesWithSamePrefix() {
+        let prefix = String(repeating: "same ", count: 80)
+        #expect(MessageParts.storageKey(prefix + "first") != MessageParts.storageKey(prefix + "second"))
+        #expect(MessageParts.storageKey(prefix + "first") == MessageParts.storageKey(prefix + "first"))
+    }
+
     @Test func passageCommentsPreserveOverallTextAndRejectMalformedVersions() throws {
         let message = "  request 🦐\n> block\nOverall request:\n\n"
         let reply = QuotedReply(quotes: ["original"], comments: ["change it"], message: message)
@@ -1021,7 +1056,7 @@ struct InboxTests {
         #expect(reply.text.hasSuffix(message))
         #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")) == nil)
         #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":1,\"unexpected\":true")) == nil)
-        #expect(QuotedReply.parse(String(reply.text.dropLast(message.count + 1))) == nil)
+        #expect(QuotedReply.parse(String(reply.text.dropLast(message.count + 2))) == nil)
         let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2"), fallbackAuthor: "Hermes") { _ in nil }
         #expect(opened.draft.isEmpty)
         #expect(opened.message.contains("\"version\":2"))

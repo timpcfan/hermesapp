@@ -406,6 +406,7 @@ struct PassageCommentEditor: View {
 /// goes back to the passage when this device knows where it was.
 struct QuotedBlock: View {
     let quote: String
+    @State private var expanded = false
     var author: String?
     var onTap: (() -> Void)?
     /// A veil of the canvas on a bubble; the surface on a card that is the canvas itself
@@ -414,8 +415,8 @@ struct QuotedBlock: View {
 
     /// A sent quote: whose it was and the row it links back to, as this device remembers them
     /// for the chat. One it doesn't remember shows only the words.
-    init(quote: String, chat: String?, fill: Color = Theme.canvas.opacity(0.7), jump: @escaping (String) -> Void) {
-        let source = QuoteMemory.source(of: quote, chat: chat)
+    init(quote: String, chat: String?, message: String? = nil, position: Int? = nil, fill: Color = Theme.canvas.opacity(0.7), jump: @escaping (String) -> Void) {
+        let source = QuoteMemory.source(of: quote, chat: chat, message: message, position: position)
         self.init(quote: quote, author: source?.author, fill: fill, onTap: source.flatMap { source in
             source.rowID.isEmpty ? nil : { jump(source.rowID) }
         })
@@ -440,23 +441,30 @@ struct QuotedBlock: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(Theme.primaryText)
                 }
-                Text(LastLine.flatten(quote))
+                Text(expanded ? quote : LastLine.flatten(quote))
                     .font(.caption)
                     .foregroundStyle(Theme.secondaryText)
-                    .lineLimit(1)
+                    .lineLimit(expanded ? nil : 1)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+            .onTapGesture { onTap?() }
+            .accessibilityAddTraits(onTap == nil ? [] : .isButton)
+            Button { expanded.toggle() } label: {
+                Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(expanded ? "Collapse quote" : "Show full quote")
         }
         .fixedSize(horizontal: false, vertical: true)
         .padding(.vertical, 6)
         .padding(.leading, 8)
         .padding(.trailing, 10)
         .background(fill, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .contentShape(Rectangle())
-        .onTapGesture { onTap?() }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("Quote\(author.map { ", \($0)" } ?? ""): \(LastLine.flatten(quote))"))
-        .accessibilityAddTraits(onTap == nil ? [] : .isButton)
+        .accessibilityElement(children: .contain)
     }
 }
 

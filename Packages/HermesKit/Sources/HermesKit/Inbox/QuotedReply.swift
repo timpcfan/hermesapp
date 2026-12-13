@@ -42,6 +42,14 @@ public struct QuotedReply: Hashable, Sendable {
     private static let header = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v1\n"
     private static let separator = "\nOverall request:\n"
 
+    /// Identifies the app's structured form without interpreting ordinary block quotes.
+    public static func isVersioned(_ text: String) -> Bool { text.hasPrefix(header) }
+
+    /// Both ordinary send and keyboard follow-up actions use this gate.
+    public static func allowsSending(hasQuotes: Bool, toHelper: Bool, editing: Bool, command: Bool) -> Bool {
+        !hasQuotes || !(toHelper || editing || command)
+    }
+
     public init(quote: String, message: String) {
         self.init(quotes: [quote], message: message)
     }
@@ -100,7 +108,8 @@ public struct QuotedReply: Hashable, Sendable {
     public static func parse(_ text: String) -> QuotedReply? {
         if text.hasPrefix(header) {
             let payload = text.dropFirst(header.count)
-            guard let newline = payload.firstIndex(of: "\n"), payload[newline...].hasPrefix(separator),
+            guard let newline = payload.firstIndex(of: "\n"),
+                  payload[newline...].hasPrefix(separator) || payload[newline...] == separator.dropLast(),
                   let data = String(payload[..<newline]).data(using: .utf8),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
                   Set(object.keys) == ["version", "passages"],
@@ -109,7 +118,8 @@ public struct QuotedReply: Hashable, Sendable {
                   let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
                   envelope.version == 1, !envelope.passages.isEmpty,
                   envelope.passages.allSatisfy({ quotes($0.quote) }) else { return nil }
-            let message = String(payload[payload.index(newline, offsetBy: separator.count)...])
+            let message = payload[newline...].hasPrefix(separator)
+                ? String(payload[payload.index(newline, offsetBy: separator.count)...]) : ""
             guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                     envelope.passages.contains(where: { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
             return QuotedReply(quotes: envelope.passages.map(\.quote), comments: envelope.passages.map(\.comment), message: message)
@@ -144,19 +154,48 @@ public struct QuotedReply: Hashable, Sendable {
         return QuotedReply(quotes: quotes, message: message)
     }
 
-    /// A short stable key for a quote, so this device can remember where it came from without
-    /// keeping its words (FNV-1a over the trimmed quote).
+    /// A key for the complete, exact passage, without storing its words in the source index.
     public static func key(_ quote: String) -> String {
-        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-        for byte in trimmed(quote).utf8 {
-            hash ^= UInt64(byte)
-            hash = hash &* 0x100_0000_01b3
-        }
-        return String(hash, radix: 36)
+        ClientApp.textHash(quote)
     }
 }
 
 extension QuotedReply {
+    /// Local sources keyed by the complete sent message and the position within it.
+    public struct SourceIndex: Codable, Sendable {
+        public struct Source: Codable, Equatable, Sendable {
+            public var author: String
+            public var rowID: String
+        }
+        private struct Item: Codable, Equatable, Sendable {
+            var quoteKey: String
+            var source: Source
+        }
+        private struct Record: Codable, Sendable {
+            var items: [Item]
+            var ambiguous: Bool
+        }
+        private var records: [String: Record] = [:]
+        public init() {}
+
+        public mutating func remember(message: String, passages: [Passage]) {
+            let key = MessageParts.storageKey(message)
+            let items = passages.map { Item(quoteKey: QuotedReply.key($0.quote), source: Source(author: $0.author, rowID: $0.rowID)) }
+            if var existing = records[key] {
+                if existing.items != items { existing.ambiguous = true }
+                records[key] = existing
+            } else {
+                records[key] = Record(items: items, ambiguous: false)
+            }
+        }
+
+        public func source(quote: String, message: String, position: Int) -> Source? {
+            guard let record = records[MessageParts.storageKey(message)], !record.ambiguous,
+                  record.items.indices.contains(position), record.items[position].quoteKey == QuotedReply.key(quote) else { return nil }
+            return record.items[position].source
+        }
+    }
+
     /// One passage in the composer's reply bar: who said it and the row it is in.
     public struct Passage: Hashable, Sendable, Identifiable {
         public let id: String

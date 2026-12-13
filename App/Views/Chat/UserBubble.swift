@@ -28,7 +28,8 @@ struct UserBubble: View {
 
     /// Every quote, in order, with whose it was when this device remembers.
     private func spokenQuotes(_ quoted: QuotedReply) -> String {
-        let quotes = quoted.spokenQuotes { QuoteMemory.source(of: $0, chat: quoteActions.chat)?.author }
+        // Optimistic remote turns can also have local IDs; their source is not proven.
+        let quotes = quoted.spokenQuotes { _ in nil }
         return quotes.enumerated().map { index, quote in
             quoted.comments[index].isEmpty ? quote : "\(quote), \(quoted.comments[index])"
         }.joined(separator: "; ")
@@ -106,6 +107,7 @@ struct UserBubble: View {
         .modifier(MessageAccessibility(
             // A voice message speaks for itself: its length, its transcript, play and scrub.
             isVoice: entry.voicePath != nil,
+            hasQuotes: quoted != nil,
             label: quoted.map { Text("You, quoting \(spokenQuotes($0)): \(spokenText)") } ?? Text("You: \(spokenText)"),
             hint: entry.fileNames.isEmpty ? Text(verbatim: "") : Text("With \(entry.fileNames.formatted(.list(type: .and)))")
         ))
@@ -277,11 +279,12 @@ struct UserBubble: View {
 /// The message as one VoiceOver element, read as "You: …".
 private struct MessageAccessibility: ViewModifier {
     let isVoice: Bool
+    let hasQuotes: Bool
     let label: Text
     let hint: Text
 
     func body(content: Content) -> some View {
-        if isVoice {
+        if isVoice || hasQuotes {
             content.accessibilityElement(children: .contain)
         } else {
             content

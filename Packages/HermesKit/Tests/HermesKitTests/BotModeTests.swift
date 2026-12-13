@@ -244,6 +244,15 @@ struct BotMentionTests {
         #expect(BotMentions.prompt(for: "no mentions", roster: roster, activeBot: nil) == "no mentions")
     }
 
+    @Test func passageMentionsComeFromCommentsAndOverallNotQuotes() {
+        let quoted = QuotedReply(quotes: ["Please ask @writer now", "@writer"], comments: ["@researcher please", ""], message: "@writer review")
+        let resolved = BotMentions.resolve(quoted.text, roster: roster, excluding: nil)
+        #expect(resolved.map(\.bot.name) == ["researcher", "writer"])
+        let onlyQuoted = QuotedReply(quotes: ["Ask @writer please"], comments: ["No mention"], message: "")
+        #expect(BotMentions.resolve(onlyQuoted.text, roster: roster, excluding: nil).isEmpty)
+        #expect(BotMentions.stripNote(BotMentions.prompt(for: quoted.text, roster: roster, activeBot: nil)) == quoted.text)
+    }
+
     @Test func agentMessageForms() {
         let modern = BotMentions.parseAgentMessage("Message from 🤖 Research Buddy (@researcher): Found 3 papers.\nMore.")
         #expect(modern == BotMentions.AgentMessage(senderName: "Research Buddy", senderHandle: "researcher", body: "Found 3 papers.\nMore."))

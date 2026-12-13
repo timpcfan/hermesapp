@@ -2275,7 +2275,7 @@ final class ConversationModel: Identifiable {
     }
 
     private static func partsKey(_ text: String) -> String {
-        String(text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(160))
+        MessageParts.storageKey(text)
     }
 
     /// Keeps what the message was made of (skills, Bots and files inline) under both what the
@@ -2297,7 +2297,12 @@ final class ConversationModel: Identifiable {
               let data = UserDefaults.standard.data(forKey: "parts.\(key)"),
               let stored = try? JSONDecoder().decode([String: SentParts].self, from: data), !stored.isEmpty else { return }
         for index in items.indices {
-            guard case .user(var entry) = items[index], let parts = stored[Self.partsKey(entry.text)] else { continue }
+            guard case .user(var entry) = items[index] else { continue }
+            // A legacy prefix is not a safe identity. Only use an old record if its original
+            // text is exactly the stored row; otherwise leave the row untouched.
+            let legacyKey = String(entry.text.split(whereSeparator: \.isWhitespace).joined(separator: " ").prefix(160))
+            let legacy = stored[legacyKey].flatMap { $0.text == entry.text ? $0 : nil }
+            guard let parts = stored[Self.partsKey(entry.text)] ?? legacy else { continue }
             entry.text = parts.text
             entry.skillNames = parts.skills
             entry.parts = MessageParts(body: parts.text, references: parts.references ?? [], skills: parts.skills, command: parts.command)
@@ -2387,9 +2392,7 @@ final class ConversationModel: Identifiable {
         parts.references = parts.references.map { var moved = $0; moved.location += composed.shift; return moved }
         parts.body = composed.text
         if let chat = inboxKey {
-            for passage in replyingTo.passages {
-                QuoteMemory.remember(passage.quote, author: passage.author, rowID: passage.rowID, chat: chat)
-            }
+            QuoteMemory.remember(message: composed.text, passages: replyingTo.passages, chat: chat)
         }
         replyingTo.removeAll()
     }
@@ -2413,11 +2416,10 @@ final class ConversationModel: Identifiable {
     /// A message's quotes, each with the author and row this device remembers for it, and its
     /// own words: to edit it again, or to show its quotes in the queue.
     func openQuoted(_ text: String) -> (draft: QuotedReply.Draft, message: String) {
-        let chat = inboxKey
         let fallback = botName.flatMap { botTitle($0) } ?? "Hermes"
-        return QuotedReply.Draft.opening(text, fallbackAuthor: fallback) { quote in
-            QuoteMemory.source(of: quote, chat: chat).map { (author: $0.author, rowID: $0.rowID) }
-        }
+        // Queued and restored messages have no unique stored row identity. Identical text may
+        // have come from different rows, so do not attach a guessed source location.
+        return QuotedReply.Draft.opening(text, fallbackAuthor: fallback) { _ in nil }
     }
 
     /// Flashes a row (a quote's source, or the passage just quoted).
@@ -2425,11 +2427,17 @@ final class ConversationModel: Identifiable {
         flashRequest = FlashRequest(rowID: rowID, count: (flashRequest?.count ?? 0) + 1, why: why)
     }
 
-    func send() {
-        if !replyingTo.isEmpty && (helperSteerTarget != nil || editing != nil || draftCommand != nil || SlashCommands.parse(draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil) {
+    private func allowsQuotedSend() -> Bool {
+        if !QuotedReply.allowsSending(hasQuotes: !replyingTo.isEmpty, toHelper: helperSteerTarget != nil,
+                                      editing: editing != nil, command: draftCommand != nil || SlashCommands.parse(draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil) {
             addReceipt(String(localized: "Remove the quotes before sending to a helper, command, or edited message."), symbol: "info.circle")
-            return
+            return false
         }
+        return true
+    }
+
+    func send() {
+        guard allowsQuotedSend() else { return }
         if let target = helperSteerTarget, hasDraftText {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             draft = ""
@@ -3363,6 +3371,7 @@ final class ConversationModel: Identifiable {
     /// Sends what's in the field while a turn runs, the way `mode` says (the chip's pick, or the
     /// default). Editing a queued message, Send puts it back in its place.
     func sendFollowUp(_ mode: FollowUpMode? = nil) {
+        guard allowsQuotedSend() else { return }
         guard editingQueued != nil || canSendFollowUp else { return }
         let route = composerRoute
         var parts = draftParts

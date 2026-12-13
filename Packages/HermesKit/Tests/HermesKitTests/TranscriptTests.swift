@@ -4,6 +4,31 @@ import Testing
 
 @Suite("Transcript folding")
 struct TranscriptTests {
+    @Test func passagePayloadPreservesQuotedFileMarkupAndExtractsActualAttachment() {
+        let quote = AttachedFiles.inline(name: "quoted.txt", contents: "quoted words")
+        let reply = QuotedReply(quotes: [quote], comments: ["my comment"], message: "question\n\n" + AttachedFiles.inline(name: "attached.txt", contents: "actual file"))
+        let row = SessionMessage(role: "user", content: .text(reply.text))
+        let entry = TranscriptBuilder.userEntry(id: "1", message: row)
+        #expect(entry.fileNames == ["attached.txt"])
+        #expect(QuotedReply.parse(entry.text)?.quotes == [quote])
+        #expect(QuotedReply.parse(entry.text)?.comments == ["my comment"])
+        #expect(QuotedReply.parse(entry.text)?.message == "question")
+    }
+
+    @Test func passageCommentsSurviveStoredUserAndSteerCleanup() throws {
+        for overall in ["", "general instructions  \n"] {
+            let reply = QuotedReply(quotes: ["first", "second"], comments: ["one", "two"], message: overall)
+            let row = SessionMessage(role: "user", content: .text(reply.text))
+            let user = TranscriptBuilder.userEntry(id: "1", message: row)
+            let steer = TranscriptBuilder.steerEntry(id: "2", message: row)
+            #expect(QuotedReply.parse(user.text) == reply)
+            #expect(QuotedReply.parse(steer.text) == reply)
+        }
+        let reply = QuotedReply(quotes: ["first"], comments: ["one"], message: "")
+        let oldTrimmed = reply.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        #expect(QuotedReply.parse(oldTrimmed) == reply)
+    }
+
     private func decode(_ json: String) throws -> [SessionMessage] {
         struct Envelope: Decodable { var data: [SessionMessage] }
         return try JSONDecoder().decode(Envelope.self, from: Data(json.utf8)).data

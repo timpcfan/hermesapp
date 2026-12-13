@@ -1163,7 +1163,8 @@ public enum TranscriptBuilder {
             }
             text = lines.joined(separator: "\n")
         }
-        var entry = UserEntry(id: id, text: text.trimmingCharacters(in: .whitespacesAndNewlines), timestamp: message.timestamp)
+        let cleaned = QuotedReply.isVersioned(text) ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
+        var entry = UserEntry(id: id, text: cleaned, timestamp: message.timestamp)
         entry.isSteer = true
         return entry
     }
@@ -1193,9 +1194,21 @@ public enum TranscriptBuilder {
             }
             return true
         }
-        text = BotMentions.stripNote(lines.joined(separator: "\n")).trimmingCharacters(in: .whitespacesAndNewlines)
+        text = BotMentions.stripNote(lines.joined(separator: "\n"))
+        if !QuotedReply.isVersioned(text) { text = text.trimmingCharacters(in: .whitespacesAndNewlines) }
         let voicePath = VoiceMessageFile.path(in: text)
-        let files = AttachedFiles.extract(from: text)
+        // The JSON holds reference material, not file attachments. Extract only from the
+        // overall request so markup inside a quoted passage or comment stays untouched.
+        let files: (text: String, names: [String])
+        if QuotedReply.isVersioned(text), let reply = QuotedReply.parse(text) {
+            let extracted = AttachedFiles.extract(from: reply.message)
+            files = extracted.names.isEmpty ? (text, []) :
+                (QuotedReply(quotes: reply.quotes, comments: reply.comments, message: extracted.text).text, extracted.names)
+        } else if QuotedReply.isVersioned(text) {
+            files = (text, [])
+        } else {
+            files = AttachedFiles.extract(from: text)
+        }
         text = files.text
         var sender: AgentSender?
         var delivery: DeliverySource?

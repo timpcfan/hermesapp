@@ -72,7 +72,15 @@ public enum BotMentions {
         }
         var seen: Set<String> = []
         var result: [(String, BotProfile)] = []
-        for token in mentionTokens(in: text) where !["all", "everyone", "user"].contains(token) {
+        let inputs: [String]
+        if let reply = QuotedReply.parse(text) {
+            inputs = reply.comments + [reply.message]
+        } else if QuotedReply.isVersioned(text) {
+            inputs = []
+        } else {
+            inputs = [text]
+        }
+        for token in inputs.flatMap({ mentionTokens(in: $0) }) where !["all", "everyone", "user"].contains(token) {
             guard let owner = owners[token] ?? nil, owner != activeBot, !seen.contains(owner),
                   let bot = roster.first(where: { $0.name == owner }) else { continue }
             seen.insert(owner)

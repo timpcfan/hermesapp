@@ -1,32 +1,24 @@
 import Foundation
 import HermesKit
 
-/// Where this device's quotes came from (`docs/inbox.md` §4 Reply with a quote): per chat, a
-/// quote's key (a hash, never its words) → who said it and the row it's in. Elsewhere the quote
-/// is plain.
+/// Local quote sources are scoped to a complete message and passage position. Old quote-only
+/// indexes are ignored because identical words can have come from different rows.
 enum QuoteMemory {
-    struct Source: Codable, Equatable {
-        var author: String
-        var rowID: String
+    typealias Source = QuotedReply.SourceIndex.Source
+    private static func key(_ chat: String) -> String { "quotes.v3.\(chat)" }
+
+    static func remember(message: String, passages: [QuotedReply.Passage], chat: String) {
+        var index = load(chat)
+        index.remember(message: message, passages: passages)
+        if let data = try? JSONEncoder().encode(index) { UserDefaults.standard.set(data, forKey: key(chat)) }
     }
 
-    private static let limit = 200
-
-    private static func key(_ chat: String) -> String { "quotes.\(chat)" }
-
-    static func remember(_ quote: String, author: String, rowID: String, chat: String) {
-        var all = load(chat)
-        all[QuotedReply.key(quote)] = Source(author: author, rowID: rowID)
-        if all.count > limit { all = Dictionary(uniqueKeysWithValues: all.shuffled().prefix(limit).map { ($0.key, $0.value) }) }
-        if let data = try? JSONEncoder().encode(all) { UserDefaults.standard.set(data, forKey: key(chat)) }
+    static func source(of quote: String, chat: String?, message: String? = nil, position: Int? = nil) -> Source? {
+        guard let chat, let message, let position else { return nil }
+        return load(chat).source(quote: quote, message: message, position: position)
     }
 
-    static func source(of quote: String, chat: String?) -> Source? {
-        guard let chat else { return nil }
-        return load(chat)[QuotedReply.key(quote)]
-    }
-
-    private static func load(_ chat: String) -> [String: Source] {
-        UserDefaults.standard.data(forKey: key(chat)).flatMap { try? JSONDecoder().decode([String: Source].self, from: $0) } ?? [:]
+    private static func load(_ chat: String) -> QuotedReply.SourceIndex {
+        UserDefaults.standard.data(forKey: key(chat)).flatMap { try? JSONDecoder().decode(QuotedReply.SourceIndex.self, from: $0) } ?? .init()
     }
 }

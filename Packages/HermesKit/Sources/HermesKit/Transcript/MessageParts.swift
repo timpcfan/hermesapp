@@ -48,6 +48,8 @@ public struct MessageReference: Hashable, Sendable, Codable {
 /// (`docs/commands-and-references.md` §4): a command and its argument, or skills and a body
 /// with Bots and files inline.
 public struct MessageParts: Hashable, Sendable, Codable {
+    /// A versioned key over the complete stored message, never a shared preview prefix.
+    public static func storageKey(_ text: String) -> String { "v2:" + ClientApp.textHash(text) }
     public struct Command: Hashable, Sendable, Codable {
         public var name: String
         public var argument: String?

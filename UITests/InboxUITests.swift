@@ -161,6 +161,7 @@ final class SelectedWordsUITests: XCTestCase {
         app.launchArguments = [
             "-HERMES_BOOTSTRAP_URL", mock.gateway.absoluteString, "-HERMES_BOOTSTRAP_KEY", mock.key,
             "-HERMES_BOOTSTRAP_BACKEND", mock.backend.absoluteString,
+            "-HERMES_BOOTSTRAP_BACKEND_TOKEN", try await mock.token(),
             "-HERMES_TIPS", "hide", "-HERMES_WHATS_NEW", "NO", "-HERMES_OPEN_SESSION", "api_old_1",
         ]
         app.launch()
@@ -173,13 +174,17 @@ final class SelectedWordsUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 30), "no finished reply")
 
         XCUIDevice.shared.orientation = .landscapeLeft
-        try await Task.sleep(for: .seconds(1))
+        // Rotation changes both the window and the text layout asynchronously. Wait for the
+        // landscape frame before deriving a press coordinate from the reply's leading edge.
+        let landscape = NSPredicate { _, _ in app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height }
+        await fulfillment(of: [expectation(for: landscape, evaluatedWith: nil)], timeout: 10)
+        try await Task.sleep(for: .seconds(2))
         // Points from the text's leading edge, on its first line: the words sit there whatever
         // the column's width.
         quote(word(at: 75, in: reply), in: app, named: "Landscape: Alfama selected")
         XCTAssertTrue(app.staticTexts["Replying to Hermes"].waitForExistence(timeout: 5), "Reply didn't quote the words")
         // The selected word alone: the message menu's Reply would quote the whole reply.
-        XCTAssertTrue(app.staticTexts["Alfama"].exists, "the bar doesn't quote just the selected word")
+        XCTAssertTrue(app.staticTexts["Alfama"].waitForExistence(timeout: 5), "the bar doesn't quote just the selected word")
         attach("Landscape: Alfama quoted")
 
         XCUIDevice.shared.orientation = .portrait
@@ -191,6 +196,40 @@ final class SelectedWordsUITests: XCTestCase {
         XCTAssertTrue(quoted("Quote 2 of 2, from Hermes: castle").waitForExistence(timeout: 5), "no second quote of the selected word")
         XCTAssertTrue(quoted("Quote 1 of 2, from Hermes: Alfama").exists, "the first quote changed")
         attach("Portrait: two quotes")
+    }
+
+    @MainActor
+    func testCommentSurvivesSendingAndRestart() async throws {
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-HERMES_BOOTSTRAP_URL", mock.gateway.absoluteString, "-HERMES_BOOTSTRAP_KEY", mock.key,
+            "-HERMES_BOOTSTRAP_BACKEND", mock.backend.absoluteString,
+            "-HERMES_BOOTSTRAP_BACKEND_TOKEN", try await mock.token(),
+            "-HERMES_TIPS", "hide", "-HERMES_WHATS_NEW", "NO", "-HERMES_OPEN_SESSION", "api_old_1",
+        ]
+        app.launch()
+        let reply = app.scrollViews.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Day 1 Alfama and the castle'")).firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 30), "no finished reply")
+        word(at: 75, in: reply).press(forDuration: 1.2)
+        let menuReply = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Reply'")).firstMatch
+        XCTAssertTrue(menuReply.waitForExistence(timeout: 5))
+        menuReply.tap()
+        let editor = app.textViews["Comment"]
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.tap()
+        editor.typeText("Please reconsider this passage")
+        app.buttons["Save"].tap()
+        let send = app.buttons["composer.trailing"]
+        XCTAssertTrue(send.waitForExistence(timeout: 5))
+        XCTAssertTrue(send.isEnabled, "a comment alone should be sendable")
+        send.tap()
+        let comment = app.staticTexts["Please reconsider this passage"]
+        XCTAssertTrue(comment.waitForExistence(timeout: 20), "comment not shown after sending")
+        try await Task.sleep(for: .seconds(5))
+        app.terminate()
+        app.launch()
+        XCTAssertTrue(comment.waitForExistence(timeout: 30), "comment not restored after restart")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Hermes passage comments v1'")).firstMatch.exists, "raw envelope shown after restart")
     }
 
     @MainActor
@@ -240,7 +279,7 @@ private struct Mock {
     }
 
     /// The dashboard's session token, as its page hands it to the app (ungated mock).
-    private func token() async throws -> String {
+    func token() async throws -> String {
         let (data, _) = try await URLSession.shared.data(from: backend)
         let page = String(decoding: data, as: UTF8.self)
         guard let start = page.range(of: "__HERMES_SESSION_TOKEN__=\"")?.upperBound,
