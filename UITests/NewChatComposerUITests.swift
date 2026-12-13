@@ -11,6 +11,44 @@ final class NewChatComposerUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    @MainActor
+    func testReconstructionPrefillsAndDraftsCanBeReopened() throws {
+        let app = launch(["-HERMES_SEND", "hello there"])
+        try waitForSent("hello there", in: app)
+        let more = app.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 60))
+        try newChatFromToolbar(in: app)
+        let original = try composerField(in: app)
+        original.tap()
+        original.typeText("ORIGINAL-DRAFT")
+        let drawer = app.buttons["Show sidebar"].firstMatch
+        if drawer.exists { drawer.tap() } else { app.navigationBars.buttons.element(boundBy: 0).tap() }
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS[c] 'hello there'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 15))
+        row.tap()
+        XCTAssertTrue(more.waitForExistence(timeout: 30))
+        more.tap()
+        let action = app.buttons["Reconstruct chat from here"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 10))
+        XCTAssertTrue(action.isEnabled)
+        action.tap()
+        let reconstructed = try composerField(in: app)
+        XCTAssertTrue((reconstructed.value as? String ?? "").contains("来源会话："))
+        let drafts = app.buttons["chat.drafts"].firstMatch
+        XCTAssertTrue(drafts.waitForExistence(timeout: 10))
+        drafts.tap()
+        let saved = app.buttons.matching(NSPredicate(format: "label CONTAINS 'ORIGINAL-DRAFT'")).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 10))
+        saved.tap()
+        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("ORIGINAL-DRAFT"))
+        drafts.tap()
+        let prefill = app.buttons.matching(NSPredicate(format: "label CONTAINS '截止消息'")).firstMatch
+        XCTAssertTrue(prefill.waitForExistence(timeout: 10))
+        prefill.tap()
+        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("来源会话："))
+        app.terminate()
+    }
+
     /// From a Hermes chat, by the toolbar and by the chat list, in light and dark, with the
     /// getting-started checklist and without it.
     @MainActor

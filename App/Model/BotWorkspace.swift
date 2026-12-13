@@ -460,7 +460,7 @@ final class BotWorkspace: Identifiable {
     @ObservationIgnored private var railHiddenProfiles: HiddenProfiles
     /// Each profile's new-chat draft, so a half-written message survives a switch. `draft` is the
     /// one the profile on screen uses.
-    @ObservationIgnored private var draftsByProfile = ProfileDraftBook<ConversationModel>()
+    private var draftsByProfile = ProfileDraftBook<ConversationModel>()
     /// Talk was asked for before its chat was on screen.
     @ObservationIgnored var voiceModeRequested = false
     /// Bumped by Chat → Talk (⌥⌘V): the open chat starts or ends a call.
@@ -1442,7 +1442,7 @@ final class BotWorkspace: Identifiable {
 
     /// Keeps what the profile being left showed, so coming back to it lands there.
     private func rememberScreen(under profile: String) {
-        if selection == nil { draftsByProfile.remember(draft, for: profile, isTemporary: draft.preservesProfileDraft) }
+        if selection == nil { draftsByProfile[profile] = draft }
         profileSessions.remember(selection, for: profile)
         profileSessions.save(gatewayID: id)
     }
@@ -1673,17 +1673,40 @@ final class BotWorkspace: Identifiable {
         startNewChat(in: isHomeProfile(named: target) ? nil : target, title: title)
     }
 
-    /// Send from a temporary new-chat model, keeping the profile's existing draft intact.
+    /// Open an editable reconstruction in a separate new-chat draft.
     func startReconstruction(profile: String?, prompt: String) {
         guard draft.pendingUser == nil else { return }
         let target = ProfileRows.profileName(profile, home: bot.profileName)
         let fresh = ConversationModel(workspace: self)
         setStartsIn(target, on: fresh)
         fresh.preservesProfileDraft = true
+        fresh.draft = prompt
+        keepDraft(fresh, for: target)
         draft = fresh
         selection = nil
         navigation.show()
-        fresh.sendMessage(prompt)
+        Task { await loadModelOptions(for: target) }
+    }
+
+    var availableDrafts: [ConversationModel] {
+        let profile = selection == nil ? ProfileRows.profileName(draft.newChatProfile, home: bot.profileName) : selectedProfile
+        return draftsByProfile.all(for: profile).filter { $0.sessionID == nil }
+    }
+
+    func openDraft(_ conversation: ConversationModel) {
+        guard conversation.sessionID == nil, draft.pendingUser == nil else { return }
+        let profile = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
+        guard draftsByProfile.all(for: profile).contains(where: { $0 === conversation }) else { return }
+        draftsByProfile[profile] = conversation
+        draft = conversation
+        selection = nil
+        navigation.show()
+    }
+
+    func restoreUnsentDraft(_ conversation: ConversationModel) {
+        guard conversation.sessionID == nil, conversation.preservesProfileDraft else { return }
+        let profile = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
+        draftsByProfile[profile] = conversation
     }
 
     /// New Chat from the profile menu (`docs/inbox.md` §9): the draft starts in `profile` (nil is
@@ -1828,9 +1851,10 @@ final class BotWorkspace: Identifiable {
             row.lastActive = .now
             allSessions.insert(row, at: 0)
         }
+        let sent = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
+        draftsByProfile.remove(conversation, for: sent)
         if conversation === draft {
-            let sent = ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)
-            if conversation.preservesProfileDraft, let existing = draftsByProfile[sent] {
+            if let existing = draftsByProfile[sent] {
                 draft = existing
             } else {
                 draft = ConversationModel(workspace: self)
@@ -1861,9 +1885,10 @@ final class BotWorkspace: Identifiable {
         WaitingChatStore.save(waitingChats, gateway: id)
         if conversations[chat.rowKey] !== conversation { hold(conversation, forKey: chat.rowKey) }
         backgroundChats.removeAll { $0 === conversation }
+        let sent = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
+        draftsByProfile.remove(conversation, for: sent)
         if conversation === draft {
-            let sent = ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)
-            if conversation.preservesProfileDraft, let existing = draftsByProfile[sent] {
+            if let existing = draftsByProfile[sent] {
                 draft = existing
             } else {
                 draft = ConversationModel(workspace: self)

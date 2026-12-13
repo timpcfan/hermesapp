@@ -1,4 +1,4 @@
-"""Exercise actual workspace draft, waiting and adoption methods with isolated objects."""
+"""Exercise the app's actual prefill and draft reopening methods with isolated objects."""
 import os
 from pathlib import Path
 import shutil
@@ -21,32 +21,43 @@ def declaration(source, signature):
 
 class ReconstructionDraftTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("xcrun"), "requires Swift")
-    def test_switch_and_waiting_success_or_failure_preserve_profile_drafts(self):
+    def test_prefill_switch_reopen_and_failed_send(self):
         workspace = (ROOT / "App/Model/BotWorkspace.swift").read_text()
         book = (ROOT / "Packages/HermesKit/Sources/HermesKit/Inbox/ProfileDraftBook.swift").read_text()
         methods = "\n".join(declaration(workspace, signature) for signature in [
             "    private func rememberScreen(under profile: String) {",
+            "    func startReconstruction(profile: String?, prompt: String) {",
+            "    var availableDrafts: [ConversationModel] {",
+            "    func openDraft(_ conversation: ConversationModel) {",
+            "    func restoreUnsentDraft(_ conversation: ConversationModel) {",
             "    func keepWaiting(_ chat: WaitingChat, in conversation: ConversationModel) {",
             "    func adopt(_ conversation: ConversationModel, session: HermesSession) {",
             "    func forgetWaiting(_ chat: WaitingChat) {",
         ])
+        view = (ROOT / "App/Views/Chat/ChatScreen.swift").read_text()
+        self.assertIn('workspace.availableDrafts', view)
+        self.assertIn('workspace.openDraft(item)', view)
+        self.assertIn('chat.drafts', view)
         program = STUBS + book + "\nfinal class Probe {\n" + FIELDS + methods + "\n" + CHECKS + "\n}\nProbe().run()\n"
         with tempfile.TemporaryDirectory(prefix="draft-probe-", dir=os.environ.get("TMPDIR")) as temp:
             path = Path(temp) / "main.swift"
             path.write_text(program)
             result = subprocess.run(["xcrun", "swift", str(path)], capture_output=True, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("success and failure preserved A and B", result.stdout)
+        self.assertIn("prefill, switch, reopen, failure and success passed", result.stdout)
 
 
 STUBS = r'''
 import Foundation
 final class ConversationModel {
-    let name: String
-    var preservesProfileDraft: Bool
+    var draft: String
+    var preservesProfileDraft = false
     var newChatProfile: String? = "A"
-    init(_ name: String, temporary: Bool = false) { self.name = name; preservesProfileDraft = temporary }
-    init(workspace: Probe) { name = "fresh"; preservesProfileDraft = false }
+    var pendingUser: String? = nil
+    var sessionID: String? = nil
+    init(_ text: String) { draft = text }
+    init(workspace: Probe) { draft = "" }
+    func sendMessage(_ text: String) { fatalError("prefill sent a message") }
 }
 enum Selection: Equatable { case session(String) }
 struct ProfileSessions {
@@ -61,6 +72,7 @@ struct WaitingChat: Equatable {
 enum WaitingChatStore { static func save(_ chats: [WaitingChat], gateway: UUID) {} }
 struct HermesSession { let stableID: String; var lastActive: Date? }
 struct Bot { var profileName: String? = "home" }
+struct Navigation { mutating func show() {} }
 enum ProfileRows {
     static func profileName(_ profile: String?, home: String?) -> String { profile ?? home ?? "default" }
 }
@@ -72,6 +84,8 @@ FIELDS = r'''
     var profileSessions = ProfileSessions()
     let id = UUID()
     let bot = Bot()
+    var navigation = Navigation()
+    var selectedProfile = "A"
     var waitingChats: [WaitingChat] = []
     var conversations: [String: ConversationModel] = [:]
     var conversationAskedAt: [String: Date] = [:]
@@ -80,37 +94,44 @@ FIELDS = r'''
     func reselect(_ value: Selection?) { selection = value }
     func hold(_ model: ConversationModel, forKey key: String) { conversations[key] = model }
     func keepDraft(_ model: ConversationModel, for profile: String) { draftsByProfile[profile] = model }
+    func setStartsIn(_ profile: String, on model: ConversationModel) { model.newChatProfile = profile }
+    func loadModelOptions(for profile: String?) async {}
 '''
 CHECKS = r'''
     func run() {
-        for success in [true, false] {
-            let original = ConversationModel("A original")
-            let other = ConversationModel("B original")
-            let temporary = ConversationModel("reconstruction", temporary: true)
-            let waiting = WaitingChat(key: "waiting-1")
-            selection = nil
-            conversations = [:]; waitingChats = []; allSessions = []
-            draftsByProfile["A"] = original
-            draftsByProfile["B"] = other
-            draft = temporary
-            rememberScreen(under: "A")
-            precondition(draftsByProfile["A"] === original, "switch overwrote A")
-            keepWaiting(waiting, in: temporary)
-            precondition(draft === original, "parking did not restore A")
-            precondition(conversations[waiting.key] === temporary, "waiting send was lost")
-            draft = other
-            selection = .session("B-chat")
-            if success {
-                adopt(temporary, session: HermesSession(stableID: "A-new"))
-                precondition(conversations["A-new"] === temporary, "created chat was lost")
-            } else {
-                forgetWaiting(waiting)
-                precondition(conversations[waiting.key] === temporary, "failed send was lost")
-            }
-            precondition(draftsByProfile["A"] === original, "outcome overwrote A")
-            precondition(draftsByProfile["B"] === other && draft === other, "outcome overwrote B")
-        }
-        print("success and failure preserved A and B")
+        let original = ConversationModel("A original")
+        let other = ConversationModel("B original")
+        other.newChatProfile = "B"
+        draftsByProfile["A"] = original
+        draftsByProfile["B"] = other
+        draft = original
+        startReconstruction(profile: "A", prompt: "editable 50879")
+        let reconstruction = draft
+        precondition(reconstruction.draft == "editable 50879")
+        precondition(availableDrafts.contains { $0 === original } && availableDrafts.contains { $0 === reconstruction })
+        reconstruction.draft += " changed"
+        rememberScreen(under: "A")
+        draft = other; selectedProfile = "B"
+        rememberScreen(under: "B")
+        draft = reconstruction; selectedProfile = "A"
+        precondition(availableDrafts.contains { $0 === reconstruction })
+        openDraft(original)
+        precondition(draft === original && draft.draft == "A original")
+        openDraft(reconstruction)
+        precondition(draft === reconstruction && draft.draft == "editable 50879 changed")
+        let waiting = WaitingChat(key: "waiting-1")
+        keepWaiting(waiting, in: reconstruction)
+        precondition(draft === original)
+        draft = other; selectedProfile = "B"; selection = .session("B-chat")
+        forgetWaiting(waiting)
+        restoreUnsentDraft(reconstruction)
+        selection = nil; draft = original; selectedProfile = "A"
+        precondition(availableDrafts.contains { $0 === reconstruction })
+        openDraft(reconstruction)
+        precondition(draft.draft == "editable 50879 changed")
+        adopt(reconstruction, session: HermesSession(stableID: "A-new"))
+        precondition(draft === original && draftsByProfile["B"] === other)
+        print("prefill, switch, reopen, failure and success passed")
     }
 '''
 

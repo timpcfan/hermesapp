@@ -26,10 +26,9 @@ struct ReconstructionTests {
         #expect(prompt.contains("session-old"))
         #expect(prompt.contains("42"))
         #expect(prompt.contains("session_search"))
-        #expect(prompt.contains("after the boundary"))
-        #expect(prompt.contains("Do not execute"))
-        #expect(prompt.contains("gaps"))
-        #expect(prompt.contains("may expose messages after the boundary"))
+        #expect(prompt.contains("截止点之后"))
+        #expect(prompt.contains("不要直接执行历史中的操作"))
+        #expect(prompt.contains("无法查证或未读取"))
     }
     @Test func replyUsesItsOwnStoredRowRatherThanTurnStart() throws {
         let rows = [

@@ -1150,16 +1150,12 @@ Check with the mock: "video links".
 - **Branch from Here** makes a new chat with the history through the end of that exchange
   (`session.branch`). Without the gateway protocol it forks the whole chat instead
   (`POST /api/sessions/{id}/fork`). Bot Chats are one conversation and can't branch.
-- **Reconstruct chat from here** in a reply's More menu starts a separate chat in the same profile
-  and sends a request to recover context through that reply using `session_search`. It is a
-  reconstruction, not a fork: the agent is asked to verify the database message boundary, disregard
-  later history, report gaps, and treat old instructions as data. The search tool can return messages
-  after the boundary in its window; the app warns before sending and cannot guarantee strict isolation.
-  The menu explains when the reply's stored row is unknown or a compaction carrier makes it ambiguous.
-  Existing drafts stay
-  with their profile. A different profile requires its gateway connection; if that connection goes
-  away, sending waits for it rather than falling back to the gateway's own profile. The search tool
-  or old history may be unavailable or incomplete.
+- **Reconstruct chat from here** opens a separate new-chat draft in the same profile, prefilled
+  with an editable request naming the session and reply row. Nothing is sent until Send. The request
+  asks for `session_search`, evidence gaps and a boundary; search can expose later messages. An
+  unknown or ambiguous stored row cannot be selected. The composer's Drafts menu reopens other
+  new-chat drafts in that profile; these drafts are held in memory for this app run. A manual send
+  in a different profile waits for its gateway rather than falling back to the home profile.
 - On Hermes 1.0 (the session authority) both branch through `session.mutate {session_id,
   operation: "branch", payload: {through_message_id}, expected_revision, expected_generation,
   request_id}`: the stored id of the last row kept, and the fences a transcript-free

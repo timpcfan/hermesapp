@@ -740,6 +740,23 @@ struct ChatScreen: View {
                     // iPhone and iPad portrait: the Inspector's pill (`inspectorPill`) above the
                     // composer, with the in-flight count at the right end of the same row.
                     inspectorAndInflight
+                    if workspace.availableDrafts.count > 1 || workspace.availableDrafts.contains(where: { $0.preservesProfileDraft && !$0.draft.isEmpty }) {
+                        HStack {
+                            Menu {
+                                ForEach(workspace.availableDrafts, id: \.id) { item in
+                                    Button {
+                                        workspace.openDraft(item)
+                                    } label: {
+                                        Label(draftLabel(item), systemImage: item === workspace.draft && workspace.selection == nil ? "checkmark.circle" : "doc.text")
+                                    }
+                                }
+                            } label: {
+                                Label("Drafts (\(workspace.availableDrafts.count))", systemImage: "doc.text")
+                            }
+                            .accessibilityIdentifier("chat.drafts")
+                            Spacer()
+                        }
+                    }
                     ComposerView(conversation: conversation, workspace: workspace, focused: $composerFocused, onVoiceMode: voiceModeAction)
                         .glassEffectID("composer", in: bottomGlass)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
@@ -755,6 +772,14 @@ struct ChatScreen: View {
         .frame(maxWidth: Theme.readableWidth + 40)
         .padding(.horizontal, isWide ? 20 : 10)
         .padding(.bottom, (isWide ? 14 : 6) + lift)
+    }
+
+    private func draftLabel(_ item: ConversationModel) -> String {
+        let lines = item.draft.split(separator: "\n")
+        if item.preservesProfileDraft, let boundary = lines.first(where: { $0.hasPrefix("截止消息：") }) {
+            return String("重建 · \(boundary)".prefix(80))
+        }
+        return String((lines.first.map(String.init) ?? "New chat").prefix(80))
     }
 
     /// The row above the composer: the Inspector's pill on the left, the in-flight count at the

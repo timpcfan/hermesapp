@@ -1139,9 +1139,8 @@ final class ConversationModel: Identifiable {
     /// `gatewayProfile`.
     var chatProfile: String? { gatewayProfile }
     var canReconstruct: Bool {
-        guard sessionID?.isEmpty == false, let workspace, workspace.draft.pendingUser == nil else { return false }
-        if isBotChat || runsInAnotherProfile { return gatewayRoster?.isConnected == true }
-        return true
+        guard let workspace else { return false }
+        return sessionID?.isEmpty == false && workspace.draft.pendingUser == nil
     }
 
     func reconstruct(from turn: AssistantTurn) {
@@ -5247,6 +5246,7 @@ final class ConversationModel: Identifiable {
         } else if !(error is CancellationError) {
             banner = error as? HermesError ?? .invalidResponse(error.localizedDescription)
         }
+        workspace?.restoreUnsentDraft(self)
     }
 
     /// Try Again on a refusal: the message goes again, from the field or from Up Next.
