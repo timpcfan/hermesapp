@@ -1,8 +1,8 @@
 import Foundation
 
 /// A reply with ordered passages (`replyBar`, `quotedBubble`, `docs/inbox.md` §4).
-/// Ordinary quotes retain the legacy Markdown form; paired comments and otherwise lossy
-/// passages use a versioned, reversible envelope followed by the person's overall message.
+/// New messages use a versioned, reversible envelope followed by the person's overall message;
+/// older Markdown quotes and v1 envelopes remain readable.
 public struct QuotedReply: Hashable, Sendable {
     public var quotes: [String] {
         didSet {
@@ -37,13 +37,15 @@ public struct QuotedReply: Hashable, Sendable {
     private struct Envelope: Codable {
         let version: Int
         let passages: [EncodedPassage]
+        var messageUTF16Length: Int? = nil
     }
 
     private static let header = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v1\n"
+    private static let headerV2 = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v2\n"
     private static let separator = "\nOverall request:\n"
 
     /// Identifies the app's structured form without interpreting ordinary block quotes.
-    public static func isVersioned(_ text: String) -> Bool { text.hasPrefix(header) }
+    public static func isVersioned(_ text: String) -> Bool { text.hasPrefix(header) || text.hasPrefix(headerV2) }
 
     /// Both ordinary send and keyboard follow-up actions use this gate.
     public static func allowsSending(hasQuotes: Bool, toHelper: Bool, editing: Bool, command: Bool) -> Bool {
@@ -71,26 +73,16 @@ public struct QuotedReply: Hashable, Sendable {
     /// The former limit, retained for source compatibility. Drafts are no longer capped.
     public static let maxQuotes = 3
 
-    /// `> Two options: back off and retry…\n\n> After sleep…\n\nBack off and retry.`
+    /// The v2 envelope and exact overall message, with a UTF-16 boundary for external wrappers.
     public var text: String {
         if quotes.isEmpty { return message }
-        let blocks = quotes.map { quote in
-            quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n")
-        }
-        let legacy = (blocks + [message]).joined(separator: "\n\n")
-        // Keep ordinary legacy messages byte-for-byte, but use the reversible representation
-        // whenever Markdown's boundaries or whitespace would lose information.
-        if comments.count == quotes.count, comments.allSatisfy(\.isEmpty),
-           let parsed = Self.parseLegacy(legacy), parsed.quotes == quotes, parsed.message == message {
-            return legacy
-        }
         let pairs = quotes.enumerated().map { index, quote in
             EncodedPassage(quote: quote, comment: comments[index])
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try! encoder.encode(Envelope(version: 1, passages: pairs))
-        return Self.header + String(decoding: data, as: UTF8.self) + Self.separator + message
+        let data = try! encoder.encode(Envelope(version: 2, passages: pairs, messageUTF16Length: message.utf16.count))
+        return Self.headerV2 + String(decoding: data, as: UTF8.self) + Self.separator + message
     }
 
     /// What VoiceOver reads for each quote of a sent reply, in order: the passage on one line,
@@ -114,25 +106,43 @@ public struct QuotedReply: Hashable, Sendable {
 
     /// Reads the versioned form or a legacy message that starts with block quotes.
     public static func parse(_ text: String) -> QuotedReply? {
-        if text.hasPrefix(header) {
-            let payload = text.dropFirst(header.count)
+        if isVersioned(text) {
+            let v2 = text.hasPrefix(headerV2)
+            let payload = text.dropFirst((v2 ? headerV2 : header).count)
             guard let newline = payload.firstIndex(of: "\n"),
                   payload[newline...].hasPrefix(separator) || payload[newline...] == separator.dropLast(),
                   let data = String(payload[..<newline]).data(using: .utf8),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  Set(object.keys) == ["version", "passages"],
+                  Set(object.keys) == (v2 ? ["version", "passages", "messageUTF16Length"] : ["version", "passages"]),
                   let rawPassages = object["passages"] as? [[String: Any]],
                   rawPassages.allSatisfy({ Set($0.keys) == ["quote", "comment"] }),
                   let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                  envelope.version == 1, !envelope.passages.isEmpty,
+                  envelope.version == (v2 ? 2 : 1), !envelope.passages.isEmpty,
                   envelope.passages.allSatisfy({ quotes($0.quote) }) else { return nil }
             let message = payload[newline...].hasPrefix(separator)
                 ? String(payload[payload.index(newline, offsetBy: separator.count)...]) : ""
+            if v2, envelope.messageUTF16Length != message.utf16.count { return nil }
             guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                     envelope.passages.contains(where: { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
             return QuotedReply(quotes: envelope.passages.map(\.quote), comments: envelope.passages.map(\.comment), message: message)
         }
         return parseLegacy(text)
+    }
+
+    /// The end of a v2 message, before any externally appended material. A malformed length has
+    /// no trusted boundary, so callers must preserve the input instead of guessing.
+    static func boundedV2(_ text: String) -> (body: String, suffix: String)? {
+        guard text.hasPrefix(headerV2), let newline = text[text.index(text.startIndex, offsetBy: headerV2.count)...].firstIndex(of: "\n"),
+              text[newline...].hasPrefix(separator),
+              let data = String(text[text.index(text.startIndex, offsetBy: headerV2.count)..<newline]).data(using: .utf8),
+              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+              let count = envelope.messageUTF16Length, count >= 0 else { return nil }
+        let start = text.index(newline, offsetBy: separator.count)
+        guard let utfEnd = text.utf16.index(start, offsetBy: count, limitedBy: text.utf16.endIndex),
+              let end = String.Index(utfEnd, within: text) else { return nil }
+        let body = String(text[..<end])
+        guard parse(body) != nil else { return nil }
+        return (body, String(text[end...]))
     }
 
     private static func parseLegacy(_ text: String) -> QuotedReply? {

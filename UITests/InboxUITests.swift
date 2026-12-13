@@ -232,7 +232,7 @@ final class SelectedWordsUITests: XCTestCase {
         app.terminate()
         app.launch()
         XCTAssertTrue(comment.waitForExistence(timeout: 30), "comment not restored after restart")
-        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Hermes passage comments v1'")).firstMatch.exists, "raw envelope shown after restart")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Hermes passage comments v'")).firstMatch.exists, "raw envelope shown after restart")
     }
 
     @MainActor

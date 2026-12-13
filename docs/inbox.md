@@ -517,9 +517,9 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   show under "Replying with N quotes", each with its own ✕; on a
   short iPhone screen the list stops at 120 points and scrolls, and iPhone landscape with the
   keyboard up shows only the head.
-- **Sent:** ordinary quotes go as `> quote` lines, in order, each followed by a blank line, then
-  your words. Complete selected text is kept; where block quotes would not round-trip without loss,
-  `QuotedReply` uses a versioned JSON envelope followed by the overall message. A quote goes with
+- **Sent:** `QuotedReply` uses a versioned JSON envelope for passages and comments, followed by the
+  overall message. Version 2 records the message's UTF-16 length so cleanup can distinguish its
+  complete text from appended context. A quote goes with
   a nonempty comment or overall message; otherwise it stays in the bar. Every way a message goes takes the bar's quotes
   and empties it: Send, and while Hermes works Steer, Redirect, Send Next, Ask Aside and Run in
   Background, and a queued message edited and sent again ([follow-ups.md](follow-ups.md) §1).
@@ -540,6 +540,9 @@ the passage; Cancel leaves the draft unchanged. Each comment is stored with
 its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
 The same form carries four or more passages, while legacy messages retain their three-quote boundary.
 Sent bubbles show each comment beneath its passage; queued messages open back into the composer.
+Old block quotes and version 1 envelopes remain readable. Version 1 has no boundary after the
+overall message, so ambiguous trailing context is kept to avoid deleting the person's words; older
+clients that do not understand version 2 may display its envelope as text.
 
 ### Mac
 

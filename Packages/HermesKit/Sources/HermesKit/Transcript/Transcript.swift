@@ -1174,18 +1174,40 @@ public enum TranscriptBuilder {
         // A request Hermes restated after a compaction is the person's message it replaced.
         if let restated = CompactionSummary.restatedRequest(text) { text = restated }
         text = HermesScaffold.withoutMemoryContext(text)
-        // The photos' lines and the notes Hermes added after them go first: only the person's words
-        // stay (``StoredImages``).
-        let photos = StoredImages.split(text, typedAsk: message.typedAsk)
-        text = photos.text
-        // A skill used elsewhere is stored expanded: the skill as a chip, the words as typed.
-        let invocation = SkillInvocation.parse(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        // Identify structured instructions before photo and context cleanup can touch them.
+        let earlyInvocation = SkillInvocation.parse(text)
+        if let earlyInvocation, QuotedReply.isVersioned(earlyInvocation.instruction) { text = earlyInvocation.instruction }
+        let bounded = QuotedReply.boundedV2(text)
+        let hasStructuredBody = QuotedReply.isVersioned(text)
+        let photos: (text: String, count: Int)
+        if let bounded {
+            let external = bounded.suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+            let isContext = external.isEmpty || external.hasPrefix("--- Attached Context ---\n") || external == "--- Attached Context ---"
+                || external.hasPrefix("--- Context Warnings ---\n") || external == "--- Context Warnings ---"
+                || (external.hasPrefix("<memory-context>") && external.hasSuffix("</memory-context>"))
+                || bounded.suffix.hasPrefix(BotMentions.noteOpener)
+            let foundPhotos = StoredImages.split(text, typedAsk: message.typedAsk)
+            if foundPhotos.count > 0, foundPhotos.text == bounded.body {
+                text = bounded.body
+                photos = (text, foundPhotos.count)
+            } else {
+                if isContext { text = bounded.body }
+                photos = (text, 0)
+            }
+        } else if hasStructuredBody {
+            // V1 has no boundary for its overall request. Preserve ambiguous content.
+            photos = (text, 0)
+        } else {
+            photos = StoredImages.split(text, typedAsk: message.typedAsk)
+            text = photos.text
+        }
+        let invocation = hasStructuredBody ? earlyInvocation : SkillInvocation.parse(text.trimmingCharacters(in: .whitespacesAndNewlines))
         if let invocation { text = invocation.instruction }
         // Markers inside the JSON are quoted material. For malformed envelopes preserve the
         // whole text: without a valid boundary we cannot safely identify an outer marker.
         let searchStart: String.Index?
         if QuotedReply.isVersioned(text) {
-            searchStart = QuotedReply.parse(text) == nil ? nil : text.range(of: "\nOverall request:\n")?.upperBound
+            searchStart = nil
         } else {
             searchStart = text.startIndex
         }
@@ -1207,13 +1229,14 @@ public enum TranscriptBuilder {
         }
         var placeholders = photos.count
         let lines = text.components(separatedBy: "\n").filter { line in
+            if QuotedReply.isVersioned(text) { return true }
             if line.trimmingCharacters(in: .whitespaces) == "[screenshot]" {
                 placeholders += 1
                 return false
             }
             return true
         }
-        text = BotMentions.stripNote(lines.joined(separator: "\n"))
+        text = QuotedReply.isVersioned(text) ? lines.joined(separator: "\n") : BotMentions.stripNote(lines.joined(separator: "\n"))
         if !QuotedReply.isVersioned(text) { text = text.trimmingCharacters(in: .whitespacesAndNewlines) }
         let voicePath = VoiceMessageFile.path(in: text)
         // The JSON holds reference material, not file attachments. Extract only from the

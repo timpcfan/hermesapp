@@ -97,6 +97,14 @@ public enum SkillInvocation {
     public static func parse(_ text: String) -> (skills: [String], instruction: String)? {
         if text.hasPrefix(autoLoadPrefix), let suffix = text.range(of: autoLoadSuffix) {
             let name = String(text[text.index(text.startIndex, offsetBy: autoLoadPrefix.count)..<suffix.lowerBound])
+            var search = suffix.upperBound
+            while let end = text.range(of: payloadEnd, range: search..<text.endIndex) {
+                let start = text[end.upperBound...].firstIndex { !$0.isWhitespace } ?? text.endIndex
+                if let bounded = QuotedReply.boundedV2(String(text[start...])) {
+                    return ([name].filter { !$0.isEmpty }, bounded.body)
+                }
+                search = end.upperBound
+            }
             let typed = text.range(of: payloadEnd, options: .backwards).map { String(text[$0.upperBound...]) } ?? ""
             return ([name].filter { !$0.isEmpty }, typed.trimmingCharacters(in: .whitespacesAndNewlines))
         }
@@ -107,15 +115,37 @@ public enum SkillInvocation {
         // A bundle names its skills as typed ("/clean /work").
         let skills = name.split(separator: " ").map { String($0.drop { $0 == "/" }) }.filter { !$0.isEmpty }
         let instruction: Substring?
-        if text.contains(bundleMarker) {
-            instruction = cut(text, after: bundleInstruction, until: bundleFirstSkill, last: false)
+        let isBundle = quoted.dropFirst(name.count + 2).hasPrefix(bundleMarker)
+        if isBundle {
+            if let marker = text.range(of: bundleInstruction),
+               let bounded = QuotedReply.boundedV2(String(text[marker.upperBound...])) {
+                instruction = text[marker.upperBound..<text.index(marker.upperBound, offsetBy: bounded.body.count)]
+            } else {
+                instruction = cut(text, after: bundleInstruction, until: bundleFirstSkill, last: false)
+            }
         } else if text.contains(singleMarker) {
-            // The instruction follows the skill's body, which may quote the marker: the last one.
-            instruction = cut(text, after: singleInstruction, until: runtimeNote, last: true)
+            // A structured instruction supplies its own boundary. Markers in its quoted words
+            // must never be mistaken for the wrapper's instruction marker.
+            var search = text.startIndex
+            var structured: Substring?
+            while let marker = text.range(of: singleInstruction, range: search..<text.endIndex) {
+                let rest = String(text[marker.upperBound...])
+                if let bounded = QuotedReply.boundedV2(rest) {
+                    structured = text[marker.upperBound..<text.index(marker.upperBound, offsetBy: bounded.body.count)]
+                    break
+                }
+                if QuotedReply.isVersioned(rest) {
+                    structured = text[marker.upperBound...]
+                    break
+                }
+                search = marker.upperBound
+            }
+            instruction = structured ?? cut(text, after: singleInstruction, until: runtimeNote, last: true)
         } else {
             instruction = nil
         }
-        return (skills, instruction.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? "")
+        let words = instruction.map(String.init) ?? ""
+        return (skills, QuotedReply.isVersioned(words) ? words : words.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     private static func cut(_ text: String, after marker: String, until stop: String, last: Bool) -> Substring? {
@@ -189,7 +219,7 @@ enum HermesScaffold {
     /// Recalled memory Hermes put in front of a message for the model (`agent/memory_context.py`),
     /// which stays in a message with images: not the person's words.
     static func withoutMemoryContext(_ text: String) -> String {
-        guard let open = text.range(of: "<memory-context>"),
+        guard let open = text.range(of: "<memory-context>", options: .anchored),
               let close = text.range(of: "</memory-context>", range: open.upperBound..<text.endIndex)
         else { return text }
         return String(text[..<open.lowerBound] + text[close.upperBound...])

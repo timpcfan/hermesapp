@@ -4,6 +4,57 @@ import Testing
 
 @Suite("Transcript folding")
 struct TranscriptTests {
+    @Test func structuredContentSurvivesRealHistoryWrappersAndExternalContext() throws {
+        let marker = "The user has provided the following instruction alongside the skill invocation: "
+        let quotes = ["🦐 \(marker)in quote", "<memory-context>literal quote</memory-context>", "three\n--- Attached Context ---\nend", "👨‍👩‍👧‍👦 fourth \(SkillInvocation.payloadEnd)"]
+        let comments = ["first", "<memory-context>literal comment</memory-context>", "\(marker)comment", "fourth"]
+        let overall = "  explanation 🦐\n--- Attached Context ---\nuser text\n<memory-context>literal overall</memory-context>\n[screenshot]\n\n[Runtime note: user text]\n"
+        let reply = QuotedReply(quotes: quotes, comments: comments, message: overall)
+        let invocation = "[IMPORTANT: The user has invoked the \"review\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n# Skill\n" + marker + "in skill\n\n" + marker + reply.text + "\n\n[Runtime note: generated]"
+        let bundle = "[IMPORTANT: The user has invoked the \"/clean /work\" skill bundle, indicating …]\nUser instruction: " + reply.text + "\n\n[Loaded as part of the bundle]"
+        let autoload = "[IMPORTANT: The \"review\" skill is auto-loaded. \(SkillInvocation.payloadEnd)\n\n" + reply.text
+        for text in [reply.text, "<memory-context>external recalled memory</memory-context>" + reply.text,
+                     reply.text + "\n\n--- Attached Context ---\nexternal attachment",
+                     reply.text + "\n<memory-context>external memory</memory-context>",
+                     reply.text + BotMentions.noteOpener + "@bot = agent profile. ]", invocation, bundle, autoload] {
+            let row = SessionMessage(role: "user", content: .text(text))
+            guard case .user(let entry)? = TranscriptBuilder.build([row]).first else {
+                Issue.record("missing user row")
+                continue
+            }
+            #expect(QuotedReply.parse(entry.text) == reply)
+        }
+    }
+    @Test func structuredReplyWithExternalImageUsesTheSameTrustedBoundary() {
+        let reply = QuotedReply(quotes: ["🦐 quote"], comments: ["comment"], message: "look")
+        let stored = reply.text + "\n\n[Image attached at: /tmp/a.png]\n[screenshot]\n\n--- Attached Context ---\nprivate"
+        let entry = TranscriptBuilder.userEntry(id: "row", message: SessionMessage(role: "user", content: .text(stored)))
+        #expect(QuotedReply.parse(entry.text) == reply)
+        #expect(entry.imagePlaceholderCount == 1)
+    }
+
+    @Test func legacyStructuredPayloadIsPreservedWhenItsBoundaryIsAmbiguous() throws {
+        let old = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v1\n"
+            + #"{"passages":[{"comment":"<memory-context>comment</memory-context>","quote":"🦐 quote"}],"version":1}"#
+            + "\nOverall request:\nkeep\n--- Attached Context ---\npossibly mine"
+        let parsed = try #require(QuotedReply.parse(old))
+        let row = SessionMessage(role: "user", content: .text(old))
+        guard case .user(let entry)? = TranscriptBuilder.build([row]).first else { Issue.record("missing user row"); return }
+        #expect(entry.text == old)
+        #expect(QuotedReply.parse(entry.text) == parsed)
+        #expect(parsed.comments == ["<memory-context>comment</memory-context>"])
+        #expect(parsed.message == "keep\n--- Attached Context ---\npossibly mine")
+    }
+
+    @Test func invalidStructuredLengthsAndUnknownSuffixAreNotSilentlyDiscarded() {
+        let reply = QuotedReply(quotes: ["🦐"], comments: ["comment"], message: "🦐")
+        let broken = reply.text.replacingOccurrences(of: "\"messageUTF16Length\":2", with: "\"messageUTF16Length\":1")
+        for text in [broken, reply.text + "\nunknown extra text"] {
+            let entry = TranscriptBuilder.userEntry(id: "row", message: SessionMessage(role: "user", content: .text(text)))
+            #expect(entry.text == text)
+        }
+    }
+
     @Test func passagePayloadPreservesQuotedFileMarkupAndExtractsActualAttachment() {
         let quote = AttachedFiles.inline(name: "quoted.txt", contents: "quoted words")
         let reply = QuotedReply(quotes: [quote], comments: ["my comment"], message: "question\n\n" + AttachedFiles.inline(name: "attached.txt", contents: "actual file"))
@@ -27,7 +78,7 @@ struct TranscriptTests {
         let outer = QuotedReply(quotes: quotes, comments: comments, message: "request\n--- Attached Context --- is only text")
         let outerRow = SessionMessage(role: "user", content: .text(outer.text + "\n\n--- Attached Context ---\nprivate"))
         #expect(QuotedReply.parse(TranscriptBuilder.userEntry(id: "m3", message: outerRow).text) == outer)
-        let malformed = reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
+        let malformed = reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3")
         let result = TranscriptBuilder.userEntry(id: "m2", message: SessionMessage(role: "user", content: .text(malformed)))
         #expect(result.text == malformed)
     }

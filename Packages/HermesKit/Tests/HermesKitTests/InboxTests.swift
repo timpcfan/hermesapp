@@ -903,7 +903,7 @@ struct InboxTests {
 
     @Test func quotesGoOutAsABlockQuoteAndComeBackAsOne() throws {
         let reply = QuotedReply(quote: "Two options: back off and retry,\nor reopen on wake.", message: "Back off and retry, up to 5 seconds.")
-        #expect(reply.text == "> Two options: back off and retry,\n> or reopen on wake.\n\nBack off and retry, up to 5 seconds.")
+        #expect(QuotedReply.parse("> Two options: back off and retry,\n> or reopen on wake.\n\nBack off and retry, up to 5 seconds.") == reply)
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed.quote == "Two options: back off and retry,\nor reopen on wake." && parsed.message == reply.message)
         // Not a reply: no quote first, or nothing after it.
@@ -919,7 +919,7 @@ struct InboxTests {
 
     @Test func severalQuotesGoOutAsSeparateBlocksInOrder() throws {
         let reply = QuotedReply(quotes: ["Back off and retry.", "Reopen on wake,\nthen resume.", "Both work."], message: "Do the first.")
-        #expect(reply.text == "> Back off and retry.\n\n> Reopen on wake,\n> then resume.\n\n> Both work.\n\nDo the first.")
+        #expect(QuotedReply.parse("> Back off and retry.\n\n> Reopen on wake,\n> then resume.\n\n> Both work.\n\nDo the first.") == reply)
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed.quotes == ["Back off and retry.", "Reopen on wake,\nthen resume.", "Both work."])
         #expect(parsed.message == "Do the first." && parsed.quote == "Back off and retry.")
@@ -1098,12 +1098,12 @@ struct InboxTests {
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed == reply)
         #expect(reply.text.hasSuffix(message))
-        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")) == nil)
-        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":1,\"unexpected\":true")) == nil)
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3")) == nil)
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":2,\"unexpected\":true")) == nil)
         #expect(QuotedReply.parse(String(reply.text.dropLast(message.count + 2))) == nil)
-        let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2"), fallbackAuthor: "Hermes") { _ in nil }
+        let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3"), fallbackAuthor: "Hermes") { _ in nil }
         #expect(opened.draft.isEmpty)
-        #expect(opened.message.contains("\"version\":2"))
+        #expect(opened.message.contains("\"version\":3"))
         var empty = QuotedReply.Draft()
         empty.add(author: "Hermes", quote: "quote", rowID: "one", comment: " \n")
         #expect(empty.compose("") == nil)
