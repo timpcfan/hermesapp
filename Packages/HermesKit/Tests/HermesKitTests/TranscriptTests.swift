@@ -4,6 +4,44 @@ import Testing
 
 @Suite("Transcript folding")
 struct TranscriptTests {
+    @Test func skillWrappedQuoteKeepsExternalImageAndUnknownSuffix() throws {
+        let reply = QuotedReply(quotes: ["🦐 quote", "second"], comments: ["one", "two"], message: "request")
+        let v2 = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v2\n"
+            + #"{"messageUTF16Length":7,"passages":[{"comment":"one","quote":"🦐 quote"},{"comment":"two","quote":"second"}],"version":2}"#
+            + "\nOverall request:\nrequest"
+        let wrapper = "[IMPORTANT: The user has invoked the \"review\" skill, indicating they want you to follow its instructions. The full skill content is loaded below.]\n\n# Skill\n\nThe user has provided the following instruction alongside the skill invocation: "
+        let bundle = "[IMPORTANT: The user has invoked the \"/review\" skill bundle, indicating …]\nUser instruction: "
+        let autoload = "[IMPORTANT: The \"review\" skill is auto-loaded. \(SkillInvocation.payloadEnd)\n\n"
+        for body in [v2, reply.text] {
+            let image = "\n\n[Image attached at: /tmp/a.png]\n[screenshot]\n\n--- Attached Context ---\nprivate"
+            for (prefix, suffix) in [(wrapper, ""), (bundle, "\n\n[Loaded as part of the bundle]"), (autoload, "")] {
+                let row = SessionMessage(role: "user", content: .text(prefix + body + image + suffix))
+                guard case .user(let entry)? = TranscriptBuilder.build([row]).first else { Issue.record("missing user row"); continue }
+                #expect(entry.imagePlaceholderCount == 1)
+                #expect(entry.skillNames == ["review"])
+                #expect(QuotedReply.parse(entry.text) == reply)
+                let unknown = body + "\nunknown suffix"
+                let entry2 = TranscriptBuilder.userEntry(id: "m2", message: SessionMessage(role: "user", content: .text(prefix + unknown + suffix)))
+                #expect(entry2.text == unknown)
+                let withPhotoAndUnknown = body + "\n\n[Image attached at: /tmp/a.png]\n[screenshot]\n\nunknown suffix"
+                let entry3 = TranscriptBuilder.userEntry(id: "m3", message: SessionMessage(role: "user", content: .text(prefix + withPhotoAndUnknown + suffix)))
+                #expect(entry3.imagePlaceholderCount == 1)
+                #expect(entry3.text == body + "\n\nunknown suffix")
+            }
+        }
+    }
+
+    @Test func truncatedStructuredMessageIsNotRepairedByAppendedContext() {
+        let reply = QuotedReply(quotes: ["🦐", "second"], comments: ["one", "two"], message: "abcd")
+        let damaged = String(reply.text.dropLast(2)) + "\n\n--- Attached Context ---\nprivate"
+        let entry = TranscriptBuilder.userEntry(id: "row", message: SessionMessage(role: "user", content: .text(damaged)))
+        #expect(entry.text == damaged)
+        #expect(QuotedReply.parse(entry.text) == nil)
+        let sameLength = reply.text.replacingOccurrences(of: "\nOverall request:\nabcd", with: "\nOverall request:\nabXY")
+        #expect(QuotedReply.parse(sameLength) == nil)
+        #expect(TranscriptBuilder.userEntry(id: "row", message: SessionMessage(role: "user", content: .text(sameLength))).text == sameLength)
+    }
+
     @Test func structuredContentSurvivesRealHistoryWrappersAndExternalContext() throws {
         let marker = "The user has provided the following instruction alongside the skill invocation: "
         let quotes = ["🦐 \(marker)in quote", "<memory-context>literal quote</memory-context>", "three\n--- Attached Context ---\nend", "👨‍👩‍👧‍👦 fourth \(SkillInvocation.payloadEnd)"]
@@ -78,7 +116,7 @@ struct TranscriptTests {
         let outer = QuotedReply(quotes: quotes, comments: comments, message: "request\n--- Attached Context --- is only text")
         let outerRow = SessionMessage(role: "user", content: .text(outer.text + "\n\n--- Attached Context ---\nprivate"))
         #expect(QuotedReply.parse(TranscriptBuilder.userEntry(id: "m3", message: outerRow).text) == outer)
-        let malformed = reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3")
+        let malformed = reply.text.replacingOccurrences(of: "\"version\":3", with: "\"version\":4")
         let result = TranscriptBuilder.userEntry(id: "m2", message: SessionMessage(role: "user", content: .text(malformed)))
         #expect(result.text == malformed)
     }

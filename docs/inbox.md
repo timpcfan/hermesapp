@@ -518,8 +518,8 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   short iPhone screen the list stops at 120 points and scrolls, and iPhone landscape with the
   keyboard up shows only the head.
 - **Sent:** `QuotedReply` uses a versioned JSON envelope for passages and comments, followed by the
-  overall message. Version 2 records the message's UTF-16 length so cleanup can distinguish its
-  complete text from appended context. A quote goes with
+  overall message. Version 3 records its UTF-16 length and SHA-256 digest so cleanup can check its
+  boundary and detect accidental changes before removing appended context. A quote goes with
   a nonempty comment or overall message; otherwise it stays in the bar. Every way a message goes takes the bar's quotes
   and empties it: Send, and while Hermes works Steer, Redirect, Send Next, Ask Aside and Run in
   Background, and a queued message edited and sent again ([follow-ups.md](follow-ups.md) §1).
@@ -540,9 +540,11 @@ the passage; Cancel leaves the draft unchanged. Each comment is stored with
 its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
 The same form carries four or more passages, while legacy messages retain their three-quote boundary.
 Sent bubbles show each comment beneath its passage; queued messages open back into the composer.
-Old block quotes and version 1 envelopes remain readable. Version 1 has no boundary after the
-overall message, so ambiguous trailing context is kept to avoid deleting the person's words; older
-clients that do not understand version 2 may display its envelope as text.
+Old block quotes and version 1 and 2 envelopes remain readable. Version 1 has no boundary after the
+overall message, so ambiguous trailing context is kept. Version 2 has a length but no integrity
+check: truncated old content padded by appended context cannot always be detected. The digest
+detects accidental corruption, not deliberate tampering. Older clients that do not understand
+version 3 may display its envelope as text.
 
 ### Mac
 

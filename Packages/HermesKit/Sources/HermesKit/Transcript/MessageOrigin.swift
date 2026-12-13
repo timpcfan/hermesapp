@@ -100,8 +100,8 @@ public enum SkillInvocation {
             var search = suffix.upperBound
             while let end = text.range(of: payloadEnd, range: search..<text.endIndex) {
                 let start = text[end.upperBound...].firstIndex { !$0.isWhitespace } ?? text.endIndex
-                if let bounded = QuotedReply.boundedV2(String(text[start...])) {
-                    return ([name].filter { !$0.isEmpty }, bounded.body)
+                if QuotedReply.boundedStructured(String(text[start...])) != nil {
+                    return ([name].filter { !$0.isEmpty }, String(text[start...]))
                 }
                 search = end.upperBound
             }
@@ -118,8 +118,10 @@ public enum SkillInvocation {
         let isBundle = quoted.dropFirst(name.count + 2).hasPrefix(bundleMarker)
         if isBundle {
             if let marker = text.range(of: bundleInstruction),
-               let bounded = QuotedReply.boundedV2(String(text[marker.upperBound...])) {
-                instruction = text[marker.upperBound..<text.index(marker.upperBound, offsetBy: bounded.body.count)]
+               let bounded = QuotedReply.boundedStructured(String(text[marker.upperBound...])) {
+                let endOfBody = text.index(marker.upperBound, offsetBy: bounded.body.count)
+                let end = text.range(of: bundleFirstSkill, range: endOfBody..<text.endIndex)?.lowerBound ?? text.endIndex
+                instruction = text[marker.upperBound..<end]
             } else {
                 instruction = cut(text, after: bundleInstruction, until: bundleFirstSkill, last: false)
             }
@@ -130,8 +132,8 @@ public enum SkillInvocation {
             var structured: Substring?
             while let marker = text.range(of: singleInstruction, range: search..<text.endIndex) {
                 let rest = String(text[marker.upperBound...])
-                if let bounded = QuotedReply.boundedV2(rest) {
-                    structured = text[marker.upperBound..<text.index(marker.upperBound, offsetBy: bounded.body.count)]
+                if QuotedReply.boundedStructured(rest) != nil {
+                    structured = text[marker.upperBound...]
                     break
                 }
                 if QuotedReply.isVersioned(rest) {

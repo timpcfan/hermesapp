@@ -38,14 +38,16 @@ public struct QuotedReply: Hashable, Sendable {
         let version: Int
         let passages: [EncodedPassage]
         var messageUTF16Length: Int? = nil
+        var messageSHA256: String? = nil
     }
 
     private static let header = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v1\n"
     private static let headerV2 = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v2\n"
+    private static let headerV3 = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v3\n"
     private static let separator = "\nOverall request:\n"
 
     /// Identifies the app's structured form without interpreting ordinary block quotes.
-    public static func isVersioned(_ text: String) -> Bool { text.hasPrefix(header) || text.hasPrefix(headerV2) }
+    public static func isVersioned(_ text: String) -> Bool { text.hasPrefix(header) || text.hasPrefix(headerV2) || text.hasPrefix(headerV3) }
 
     /// Both ordinary send and keyboard follow-up actions use this gate.
     public static func allowsSending(hasQuotes: Bool, toHelper: Bool, editing: Bool, command: Bool) -> Bool {
@@ -73,7 +75,7 @@ public struct QuotedReply: Hashable, Sendable {
     /// The former limit, retained for source compatibility. Drafts are no longer capped.
     public static let maxQuotes = 3
 
-    /// The v2 envelope and exact overall message, with a UTF-16 boundary for external wrappers.
+    /// The v3 envelope and exact overall message, with a boundary and integrity check.
     public var text: String {
         if quotes.isEmpty { return message }
         let pairs = quotes.enumerated().map { index, quote in
@@ -81,8 +83,8 @@ public struct QuotedReply: Hashable, Sendable {
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try! encoder.encode(Envelope(version: 2, passages: pairs, messageUTF16Length: message.utf16.count))
-        return Self.headerV2 + String(decoding: data, as: UTF8.self) + Self.separator + message
+        let data = try! encoder.encode(Envelope(version: 3, passages: pairs, messageUTF16Length: message.utf16.count, messageSHA256: ClientApp.textHash(message)))
+        return Self.headerV3 + String(decoding: data, as: UTF8.self) + Self.separator + message
     }
 
     /// What VoiceOver reads for each quote of a sent reply, in order: the passage on one line,
@@ -107,21 +109,22 @@ public struct QuotedReply: Hashable, Sendable {
     /// Reads the versioned form or a legacy message that starts with block quotes.
     public static func parse(_ text: String) -> QuotedReply? {
         if isVersioned(text) {
-            let v2 = text.hasPrefix(headerV2)
-            let payload = text.dropFirst((v2 ? headerV2 : header).count)
+            let version = text.hasPrefix(headerV3) ? 3 : (text.hasPrefix(headerV2) ? 2 : 1)
+            let payload = text.dropFirst((version == 3 ? headerV3 : (version == 2 ? headerV2 : header)).count)
             guard let newline = payload.firstIndex(of: "\n"),
                   payload[newline...].hasPrefix(separator) || payload[newline...] == separator.dropLast(),
                   let data = String(payload[..<newline]).data(using: .utf8),
                   let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-                  Set(object.keys) == (v2 ? ["version", "passages", "messageUTF16Length"] : ["version", "passages"]),
+                  Set(object.keys) == (version == 3 ? ["version", "passages", "messageUTF16Length", "messageSHA256"] : (version == 2 ? ["version", "passages", "messageUTF16Length"] : ["version", "passages"])),
                   let rawPassages = object["passages"] as? [[String: Any]],
                   rawPassages.allSatisfy({ Set($0.keys) == ["quote", "comment"] }),
                   let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-                  envelope.version == (v2 ? 2 : 1), !envelope.passages.isEmpty,
+                  envelope.version == version, !envelope.passages.isEmpty,
                   envelope.passages.allSatisfy({ quotes($0.quote) }) else { return nil }
             let message = payload[newline...].hasPrefix(separator)
                 ? String(payload[payload.index(newline, offsetBy: separator.count)...]) : ""
-            if v2, envelope.messageUTF16Length != message.utf16.count { return nil }
+            if version >= 2, envelope.messageUTF16Length != message.utf16.count { return nil }
+            if version == 3, envelope.messageSHA256 != ClientApp.textHash(message) { return nil }
             guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
                     envelope.passages.contains(where: { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
             return QuotedReply(quotes: envelope.passages.map(\.quote), comments: envelope.passages.map(\.comment), message: message)
@@ -129,12 +132,12 @@ public struct QuotedReply: Hashable, Sendable {
         return parseLegacy(text)
     }
 
-    /// The end of a v2 message, before any externally appended material. A malformed length has
-    /// no trusted boundary, so callers must preserve the input instead of guessing.
-    static func boundedV2(_ text: String) -> (body: String, suffix: String)? {
-        guard text.hasPrefix(headerV2), let newline = text[text.index(text.startIndex, offsetBy: headerV2.count)...].firstIndex(of: "\n"),
+    /// The end of a bounded message; v3 also verifies the complete original message.
+    static func boundedStructured(_ text: String) -> (body: String, suffix: String)? {
+        let prefix = text.hasPrefix(headerV3) ? headerV3 : headerV2
+        guard text.hasPrefix(prefix), let newline = text[text.index(text.startIndex, offsetBy: prefix.count)...].firstIndex(of: "\n"),
               text[newline...].hasPrefix(separator),
-              let data = String(text[text.index(text.startIndex, offsetBy: headerV2.count)..<newline]).data(using: .utf8),
+              let data = String(text[text.index(text.startIndex, offsetBy: prefix.count)..<newline]).data(using: .utf8),
               let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
               let count = envelope.messageUTF16Length, count >= 0 else { return nil }
         let start = text.index(newline, offsetBy: separator.count)

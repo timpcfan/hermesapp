@@ -1098,12 +1098,12 @@ struct InboxTests {
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed == reply)
         #expect(reply.text.hasSuffix(message))
-        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3")) == nil)
-        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":2,\"unexpected\":true")) == nil)
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":3", with: "\"version\":4")) == nil)
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":3", with: "\"version\":3,\"unexpected\":true")) == nil)
         #expect(QuotedReply.parse(String(reply.text.dropLast(message.count + 2))) == nil)
-        let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":2", with: "\"version\":3"), fallbackAuthor: "Hermes") { _ in nil }
+        let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":3", with: "\"version\":4"), fallbackAuthor: "Hermes") { _ in nil }
         #expect(opened.draft.isEmpty)
-        #expect(opened.message.contains("\"version\":3"))
+        #expect(opened.message.contains("\"version\":4"))
         var empty = QuotedReply.Draft()
         empty.add(author: "Hermes", quote: "quote", rowID: "one", comment: " \n")
         #expect(empty.compose("") == nil)

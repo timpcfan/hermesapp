@@ -1177,21 +1177,31 @@ public enum TranscriptBuilder {
         // Identify structured instructions before photo and context cleanup can touch them.
         let earlyInvocation = SkillInvocation.parse(text)
         if let earlyInvocation, QuotedReply.isVersioned(earlyInvocation.instruction) { text = earlyInvocation.instruction }
-        let bounded = QuotedReply.boundedV2(text)
+        let bounded = QuotedReply.boundedStructured(text)
         let hasStructuredBody = QuotedReply.isVersioned(text)
         let photos: (text: String, count: Int)
         if let bounded {
             let external = bounded.suffix.trimmingCharacters(in: .whitespacesAndNewlines)
-            let isContext = external.isEmpty || external.hasPrefix("--- Attached Context ---\n") || external == "--- Attached Context ---"
-                || external.hasPrefix("--- Context Warnings ---\n") || external == "--- Context Warnings ---"
-                || (external.hasPrefix("<memory-context>") && external.hasSuffix("</memory-context>"))
-                || bounded.suffix.hasPrefix(BotMentions.noteOpener)
+            func isContext(_ suffix: String) -> Bool {
+                let external = suffix.trimmingCharacters(in: .whitespacesAndNewlines)
+                return external.isEmpty || external.hasPrefix("--- Attached Context ---\n") || external == "--- Attached Context ---"
+                    || external.hasPrefix("--- Context Warnings ---\n") || external == "--- Context Warnings ---"
+                    || (external.hasPrefix("<memory-context>") && external.hasSuffix("</memory-context>"))
+                    || suffix.hasPrefix(BotMentions.noteOpener)
+                    || (earlyInvocation != nil && suffix.hasPrefix(SkillInvocation.runtimeNote))
+            }
             let foundPhotos = StoredImages.split(text, typedAsk: message.typedAsk)
             if foundPhotos.count > 0, foundPhotos.text == bounded.body {
-                text = bounded.body
+                // StoredImages may drop everything after the photo markers. Keep any remainder
+                // that isn't a recognized external wrapper, even when a photo was found.
+                let lines = bounded.suffix.components(separatedBy: "\n")
+                let start = lines.firstIndex(where: StoredImages.isMarker)
+                let end = start.map { index in lines[index...].prefix(while: StoredImages.isMarker).count + index }
+                let rest = end.map { lines[$0...].joined(separator: "\n") } ?? external
+                text = bounded.body + (isContext(rest) ? "" : "\n" + rest)
                 photos = (text, foundPhotos.count)
             } else {
-                if isContext { text = bounded.body }
+                if isContext(bounded.suffix) { text = bounded.body }
                 photos = (text, 0)
             }
         } else if hasStructuredBody {
@@ -1202,7 +1212,7 @@ public enum TranscriptBuilder {
             text = photos.text
         }
         let invocation = hasStructuredBody ? earlyInvocation : SkillInvocation.parse(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        if let invocation { text = invocation.instruction }
+        if let invocation, !hasStructuredBody { text = invocation.instruction }
         // Markers inside the JSON are quoted material. For malformed envelopes preserve the
         // whole text: without a valid boundary we cannot safely identify an outer marker.
         let searchStart: String.Index?
