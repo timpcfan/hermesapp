@@ -12,6 +12,7 @@ struct FollowUpBubble: View {
     let text: String
     let caption: FollowUpBubbleCaption
     var isPending = false
+    var sourceRowID: String?
 
     @Environment(\.quoteActions) private var quoteActions
 
@@ -23,7 +24,7 @@ struct FollowUpBubble: View {
             VStack(alignment: .leading, spacing: 6) {
                 if let quoted {
                     ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
-                        QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
+                        QuotedBlock(quote: quote, chat: quoteActions.chat, message: text, position: index, rowID: sourceRowID) { quoteActions.jump($0) }
                         if !quoted.comments[index].isEmpty {
                             Text(quoted.comments[index])
                                 .font(Theme.Typography.message)
@@ -139,6 +140,7 @@ struct RedirectMark: View {
 /// sent without asking.
 struct SteerMissedCard: View {
     let text: String
+    var sourceRowID: String?
     var title = String(localized: "Hermes finished before reading your note")
     var sendTitle = String(localized: "Send as Message")
     /// Where it sits: at the person's side in the chat; full width in a helper's card.
@@ -160,7 +162,7 @@ struct SteerMissedCard: View {
             .foregroundStyle(Theme.secondaryText)
             if let quoted = QuotedReply.parse(text) {
                 ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
-                    QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
+                    QuotedBlock(quote: quote, chat: quoteActions.chat, message: text, position: index, rowID: sourceRowID) { quoteActions.jump($0) }
                     if !quoted.comments[index].isEmpty { Text(quoted.comments[index]).font(.subheadline) }
                 }
             }
@@ -234,13 +236,14 @@ struct FollowUpRecordRow: View {
         case .steerMissed:
             SteerMissedCard(
                 text: record.text,
+                sourceRowID: record.id,
                 onDiscard: { withAnimation(Theme.spring) { conversation.discardMissed(record) } },
                 onSend: { withAnimation(Theme.spring) { conversation.sendMissed(record) } }
             )
         case .background(let answer):
             VStack(alignment: .leading, spacing: 12) {
                 if let caption = record.caption {
-                    FollowUpBubble(text: record.text, caption: caption)
+                    FollowUpBubble(text: record.text, caption: caption, sourceRowID: record.id)
                 }
                 Group {
                     if let answer {
@@ -254,7 +257,7 @@ struct FollowUpRecordRow: View {
             .animation(.smooth(duration: 0.32), value: answer)
         case .steerWaiting, .steerCarriedOver:
             if let caption = record.caption {
-                FollowUpBubble(text: record.text, caption: caption, isPending: true)
+                FollowUpBubble(text: record.text, caption: caption, isPending: true, sourceRowID: record.id)
             }
         }
     }

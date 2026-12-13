@@ -2402,26 +2402,32 @@ final class ConversationModel: Identifiable {
     /// A message that didn't go (an aside or a background task refused) comes back as it was:
     /// its quotes in the bar, its words in the field. Quotes already in the bar stay; the
     /// returning ones join them.
-    private func restoreUnsent(_ text: String) {
+    private func restoreUnsent(_ text: String, passages: [QuotedReply.Passage] = []) {
         guard draft.isEmpty, replyingTo.isEmpty else {
             var item = QueuedFollowUp(text: text)
             item.isHeld = true
+            QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
             queue.insert(item, at: 0)
             addReceipt(String(localized: "Not sent · kept in Up Next"), symbol: "info.circle")
             return
         }
         let opened = openQuoted(text)
         draft = opened.message
-        replyingTo = opened.draft
+        if let reply = QuotedReply.parse(text), reply.quotes == passages.map(\.quote), reply.comments == passages.map(\.comment) {
+            replyingTo = QuotedReply.Draft(passages)
+        } else {
+            replyingTo = opened.draft
+        }
     }
 
     /// A message's quotes, each with the author and row this device remembers for it, and its
     /// own words: to edit it again, or to show its quotes in the queue.
-    func openQuoted(_ text: String) -> (draft: QuotedReply.Draft, message: String) {
+    func openQuoted(_ text: String, localRowID: String? = nil) -> (draft: QuotedReply.Draft, message: String) {
         let fallback = botName.flatMap { botTitle($0) } ?? "Hermes"
-        // Queued and restored messages have no unique stored row identity. Identical text may
-        // have come from different rows, so do not attach a guessed source location.
-        return QuotedReply.Draft.opening(text, fallbackAuthor: fallback) { _ in nil }
+        return QuotedReply.Draft.opening(text, fallbackAuthor: fallback, sourceAt: { quote, position in
+            QuoteMemory.source(of: quote, chat: inboxKey, message: text, position: position, rowID: localRowID)
+                .map { (author: $0.author, rowID: $0.rowID) }
+        })
     }
 
     /// Flashes a row (a quote's source, or the passage just quoted).
@@ -2430,12 +2436,28 @@ final class ConversationModel: Identifiable {
     }
 
     private func allowsQuotedSend() -> Bool {
+        let parts = draftParts
+        let knownSkills = usesGateway && slashCatalog?.isLoaded == true ? (slashCatalog?.skillNames ?? []) : []
+        let isCommand = draftCommand != nil || QuotedReply.isCommand(
+            text: parts.body, selectedSkills: parts.skills, knownSkills: knownSkills,
+            hasReferences: !parts.references.isEmpty, hasAttachments: !attachments.isEmpty || !files.isEmpty
+        )
         if !QuotedReply.allowsSending(hasQuotes: !replyingTo.isEmpty, toHelper: helperSteerTarget != nil,
-                                      editing: editing != nil, command: draftCommand != nil || SlashCommands.parse(draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil) {
+                                      editing: editing != nil, command: isCommand) {
             addReceipt(String(localized: "Remove the quotes before sending to a helper, command, or edited message."), symbol: "info.circle")
             return false
         }
         return true
+    }
+
+    private func applyTypedSkills(to parts: inout MessageParts) {
+        guard let catalog = slashCatalog, catalog.isLoaded, usesGateway else { return }
+        let leading = SlashCommands.leadingSkills(in: parts.body, skills: catalog.skillNames)
+        guard !leading.skills.isEmpty else { return }
+        let removed = parts.body.utf16.count - leading.body.utf16.count
+        parts.skills = Array((parts.skills + leading.skills).prefix(MessageParts.maxSkills))
+        parts.references = MessageParts.valid(parts.references.map { var moved = $0; moved.location -= removed; return moved }, in: leading.body)
+        parts.body = leading.body
     }
 
     func send() {
@@ -2490,15 +2512,7 @@ final class ConversationModel: Identifiable {
         guard canSend || queues else { return }
         var parts = draftParts
         // A typed "/skill …" is the same as one chosen from the menu.
-        if let catalog = slashCatalog, catalog.isLoaded, usesGateway {
-            let leading = SlashCommands.leadingSkills(in: parts.body, skills: catalog.skillNames)
-            if !leading.skills.isEmpty {
-                let removed = parts.body.utf16.count - leading.body.utf16.count
-                parts.skills = Array((parts.skills + leading.skills).prefix(MessageParts.maxSkills))
-                parts.references = MessageParts.valid(parts.references.map { var moved = $0; moved.location -= removed; return moved }, in: leading.body)
-                parts.body = leading.body
-            }
-        }
+        applyTypedSkills(to: &parts)
         // A command runs; it isn't sent to the model as text.
         if parts.skills.isEmpty, parts.references.isEmpty, attachments.isEmpty, files.isEmpty, let command = SlashCommands.parse(parts.body) {
             runCommand(command.name, argument: command.argument)
@@ -2519,10 +2533,10 @@ final class ConversationModel: Identifiable {
             // Another Hermes process holds the chat, or a turn this one can't steer: this waits
             // behind what already does, and goes when the chat is free.
             if isStopping { sendsAfterStop = true }
-            animateRows {
-                queue.append(QueuedFollowUp(text: parts.body, parts: parts.hasStructure ? parts : nil, skills: parts.skills,
-                                            images: images, files: documents))
-            }
+            let item = QueuedFollowUp(text: parts.body, parts: parts.hasStructure ? parts : nil, skills: parts.skills,
+                                      images: images, files: documents)
+            QuoteMemory.bind(message: item.text, passages: localPassages, localRowID: "queue-\(item.id)", chat: inboxKey)
+            animateRows { queue.append(item) }
             sentPast(passing)
             return
         }
@@ -2606,8 +2620,12 @@ final class ConversationModel: Identifiable {
 
     /// The message this turn sent, whole: its skills and mentions with its words and attachments.
     private func sentItem(text: String, images: [ImageAttachment], files: [FileAttachment], note: UpNextNote? = nil) -> QueuedFollowUp {
-        QueuedFollowUp(text: text, parts: turnParts?.hasStructure == true ? turnParts : nil, skills: turnSkills,
-                       images: images, files: files, note: note)
+        let item = QueuedFollowUp(text: text, parts: turnParts?.hasStructure == true ? turnParts : nil, skills: turnSkills,
+                                  images: images, files: files, note: note)
+        if !isRemoteTurn, let quote = turnQuote, quote.text == text {
+            QuoteMemory.bind(message: text, passages: quote.passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+        }
+        return item
     }
 
     /// What holds the chat, from the refusal and what its stored rows show running. Once Hermes's
@@ -3187,7 +3205,8 @@ final class ConversationModel: Identifiable {
             animateRows { queue.append(item) }
             return
         }
-        start(text: item.text, images: item.images, files: item.files, skills: item.skills, parts: item.parts, voice: voice)
+        let passages = openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages
+        start(id: item.id, text: item.text, images: item.images, files: item.files, skills: item.skills, parts: item.parts, voice: voice, quotePassages: passages)
     }
 
     func sendWhenLoaded(_ text: String) {
@@ -3378,12 +3397,14 @@ final class ConversationModel: Identifiable {
         guard editingQueued != nil || canSendFollowUp else { return }
         let route = composerRoute
         var parts = draftParts
+        applyTypedSkills(to: &parts)
         addTypedReferences(to: &parts)
         let images = attachments
         let documents = files
         guard !parts.body.isEmpty || replyingTo.hasComments || !images.isEmpty || !documents.isEmpty else { return }
         // The quotes go with it whichever way it goes; Steer and Redirect take text, so they
         // carry them as block quotes in front of the words.
+        let localPassages = replyingTo.passages
         applyQuotes(to: &parts)
         var picked = mode.flatMap { availableFollowUpModes.contains($0) ? $0 : nil } ?? followUpMode
         if !isWorking { picked = .sendNext } // only a queued message being edited gets here idle
@@ -3399,6 +3420,7 @@ final class ConversationModel: Identifiable {
             id: editingQueued?.original.id ?? UUID(), text: parts.body, parts: parts.hasStructure ? parts : nil,
             skills: parts.skills, images: images, files: documents
         )
+        QuoteMemory.bind(message: item.text, passages: localPassages, localRowID: "queue-\(item.id)", chat: inboxKey, replacing: editingQueued != nil)
         if let editing = editingQueued {
             editingQueued = nil
             restoreStashedDraft()
@@ -3425,22 +3447,22 @@ final class ConversationModel: Identifiable {
             } else if picked == .steer {
                 // While a question waits, Hermes reads it only after the answer
                 // (`followUpBubbleAfterAnswer`).
-                steer(item.text, whileQuestionWaits: route != .none && route != .message(.approvalFirst))
+                steer(item.text, whileQuestionWaits: route != .none && route != .message(.approvalFirst), passages: localPassages)
             } else {
-                redirect(item.text)
+                redirect(item.text, passages: localPassages)
             }
         case .askAside:
-            askAside(item.text)
+            askAside(item.text, passages: localPassages)
         case .background:
-            runInBackground(item.text)
+            runInBackground(item.text, passages: localPassages)
         }
     }
 
     /// Steer: Hermes reads the note after the step it's on and keeps going (`session.steer`). It
     /// only ever goes into the running turn; when that turn can't take it, it goes as the next
     /// message instead, in Up Next (`SteerOutcome`, `docs/chat.md` §4c).
-    private func steer(_ text: String, whileQuestionWaits: Bool = false) {
-        let record = addSteer(text, whileQuestionWaits: whileQuestionWaits)
+    private func steer(_ text: String, whileQuestionWaits: Bool = false, passages: [QuotedReply.Passage] = []) {
+        let record = addSteer(text, whileQuestionWaits: whileQuestionWaits, passages: passages)
         if turnUsesGateway, gatewayRoster != nil {
             Task { [weak self] in
                 // Mid re-attach (the socket dropped): the note goes once the chat is attached again.
@@ -3499,9 +3521,12 @@ final class ConversationModel: Identifiable {
             break
         case .heldByHermes:
             guard let record = followUps.first(where: { $0.id == id }) else { return }
+            let item = QueuedFollowUp(text: record.text)
+            let passages = openQuoted(record.text, localRowID: record.id).draft.passages
+            QuoteMemory.bind(message: item.text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
             animateRows {
                 followUps.removeAll { $0.id == id }
-                holdOnGateway(record.text)
+                holdOnGateway(record.text, item: item)
             }
         case .nextMessage:
             sendsNextInstead(id, reason: reason)
@@ -3518,15 +3543,19 @@ final class ConversationModel: Identifiable {
         let before = queue.prefix { $0.note?.sendsNext == true }.count
         animateRows {
             followUps.remove(at: index)
-            queue.insert(QueuedFollowUp(text: record.text, note: .sendsNextInstead(reason)), at: before)
+            let item = QueuedFollowUp(text: record.text, note: .sendsNextInstead(reason))
+            let passages = openQuoted(record.text, localRowID: record.id).draft.passages
+            QuoteMemory.bind(message: item.text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+            queue.insert(item, at: before)
         }
         drainQueueIfIdle()
     }
 
     @discardableResult
-    private func addSteer(_ text: String, wasRedirect: Bool = false, answerLost: Bool = false, whileQuestionWaits: Bool = false) -> String {
+    private func addSteer(_ text: String, wasRedirect: Bool = false, answerLost: Bool = false, whileQuestionWaits: Bool = false, passages: [QuotedReply.Passage] = []) -> String {
         let record = FollowUpRecord(text: text, state: isWorking ? .steerWaiting : .steerMissed, turnID: live?.turn.id,
                                     wasRedirect: wasRedirect, answerLost: answerLost, whileQuestionWaits: whileQuestionWaits)
+        QuoteMemory.bind(message: text, passages: passages, localRowID: record.id, chat: inboxKey)
         animateRows { followUps.append(record) }
         return record.id
     }
@@ -3566,9 +3595,9 @@ final class ConversationModel: Identifiable {
     }
 
     /// Redirect: stops what Hermes is doing and changes course (`session.redirect`).
-    private func redirect(_ text: String) {
+    private func redirect(_ text: String, passages: [QuotedReply.Passage] = []) {
         guard turnUsesGateway, let roster = gatewayRoster, let runtime = runtimeSessionID else {
-            steer(text)
+            steer(text, passages: passages)
             return
         }
         let turnID = live?.turn.id
@@ -3586,23 +3615,27 @@ final class ConversationModel: Identifiable {
             case .redirected, .accepted:
                 if live?.turn.steps.contains(where: { if case .tool(let tool) = $0 { tool.status == .running } else { false } }) == true {
                     // Hermes never stops a tool for a redirect: it goes in with the tool's result.
-                    addSteer(text, wasRedirect: true)
+                    addSteer(text, wasRedirect: true, passages: passages)
                 } else {
-                    changeCourse(text)
+                    changeCourse(text, passages: passages)
                 }
             case .heldByHermes:
                 // The agent was still starting, or the chat is being compacted: next turn.
-                animateRows { holdOnGateway(text) }
+                let item = QueuedFollowUp(text: text)
+                QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+                animateRows { holdOnGateway(text, item: item) }
             case .nextMessage:
                 // The reply ended first, or Hermes refused it: it goes as the next message.
                 let before = queue.prefix { $0.note?.sendsNext == true }.count
-                animateRows { queue.insert(QueuedFollowUp(text: text, note: .sendsNextInstead(sendsNextReason(for: failure))), at: before) }
+                let item = QueuedFollowUp(text: text, note: .sendsNextInstead(sendsNextReason(for: failure)))
+                QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+                animateRows { queue.insert(item, at: before) }
                 drainQueueIfIdle()
             case .unknown:
                 // The answer was lost: Hermes may have changed course with it, so it isn't given
                 // back to send again. It waits like a steer, and the stored turn says whether it
                 // was read (`settleSteers`).
-                addSteer(text, wasRedirect: true, answerLost: true)
+                addSteer(text, wasRedirect: true, answerLost: true, passages: passages)
             }
         }
     }
@@ -3618,9 +3651,11 @@ final class ConversationModel: Identifiable {
 
     /// A redirect landed: the work so far stays as it was, a mark says where it changed course,
     /// then the redirect and the work that follows it (Hermes keeps them as these rows too).
-    private func changeCourse(_ text: String) {
+    private func changeCourse(_ text: String, passages: [QuotedReply.Passage] = []) {
         guard let current = live, !current.isFinished else {
-            queue.insert(QueuedFollowUp(text: text), at: 0)
+            let item = QueuedFollowUp(text: text)
+            QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+            queue.insert(item, at: 0)
             drainQueueIfIdle()
             return
         }
@@ -3629,6 +3664,7 @@ final class ConversationModel: Identifiable {
         part.state = .complete
         part.finishedAt = .now
         let entry = UserEntry(id: "local-\(UUID().uuidString)", text: text, timestamp: .now)
+        QuoteMemory.bind(message: text, passages: passages, localRowID: entry.id, chat: inboxKey)
         userCaptions[entry.id] = caption
         captionsByText[text] = caption
         var next = LiveTurn(id: "live-\(UUID().uuidString)", sessionID: current.sessionID)
@@ -3755,33 +3791,39 @@ final class ConversationModel: Identifiable {
     }
 
     /// Ask Aside: a side question answered while the turn keeps going (`prompt.btw`).
-    private func askAside(_ text: String) {
+    private func askAside(_ text: String, passages: [QuotedReply.Passage] = []) {
         guard let roster = gatewayRoster, let runtime = runtimeSessionID else {
             // No live chat to ask beside: it goes as the next message, and its row says so.
-            animateRows { queue.append(QueuedFollowUp(text: text, note: .sendsNextInstead(.noAside))) }
+            let item = QueuedFollowUp(text: text, note: .sendsNextInstead(.noAside))
+            QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+            animateRows { queue.append(item) }
             return
         }
         Task {
             do {
                 let result = try await roster.request("prompt.btw", ["session_id": .string(runtime), "text": .string(text)])
                 let id = result["task_id"]?.stringValue ?? UUID().uuidString
+                QuoteMemory.bind(message: text, passages: passages, localRowID: "aside-\(id)", chat: inboxKey)
                 asides.append(Aside(id: id, question: text, answer: nil))
             } catch {
                 banner = HermesError.botMode(error)
-                restoreUnsent(text)
+                restoreUnsent(text, passages: passages)
             }
         }
     }
 
     /// Run in Background: another Hermes works on it (`prompt.background`); the answer lands here.
-    private func runInBackground(_ prompt: String) {
+    private func runInBackground(_ prompt: String, passages: [QuotedReply.Passage] = []) {
         guard let roster = gatewayRoster else {
             // Over the API server nothing runs beside the chat: it goes as the next message
             // instead of being dropped, and its row says so.
-            animateRows { queue.append(QueuedFollowUp(text: prompt, note: .sendsNextInstead(.noBackground))) }
+            let item = QueuedFollowUp(text: prompt, note: .sendsNextInstead(.noBackground))
+            QuoteMemory.bind(message: prompt, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+            animateRows { queue.append(item) }
             return
         }
         var record = FollowUpRecord(text: prompt, state: .background(answer: nil), turnID: nil)
+        QuoteMemory.bind(message: prompt, passages: passages, localRowID: record.id, chat: inboxKey)
         followUps.append(record)
         Task {
             do {
@@ -3793,7 +3835,7 @@ final class ConversationModel: Identifiable {
             } catch {
                 followUps.removeAll { $0.id == record.id }
                 banner = HermesError.botMode(error)
-                restoreUnsent(prompt)
+                restoreUnsent(prompt, passages: passages)
             }
         }
     }
@@ -3811,6 +3853,8 @@ final class ConversationModel: Identifiable {
     private func settleBackgroundRuns() {
         for record in followUps {
             guard case .background(let answer?) = record.state, let taskID = record.taskID else { continue }
+            let passages = openQuoted(record.text, localRowID: record.id).draft.passages
+            QuoteMemory.bind(message: record.text, passages: passages, localRowID: "background-sent-\(taskID)", chat: inboxKey)
             appendLocal(.notice(Notice(id: "background-sent-\(taskID)", kind: "background-sent", text: record.text)))
             appendLocal(.notice(Notice(id: "background-\(taskID)", kind: "background", text: answer)))
         }
@@ -3822,7 +3866,10 @@ final class ConversationModel: Identifiable {
     /// Send as Message: a missed steer goes as a message of its own.
     func sendMissed(_ record: FollowUpRecord) {
         followUps.removeAll { $0.id == record.id }
-        sendOrQueue(QueuedFollowUp(text: record.text))
+        let item = QueuedFollowUp(text: record.text)
+        let passages = openQuoted(record.text, localRowID: record.id).draft.passages
+        QuoteMemory.bind(message: item.text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
+        sendOrQueue(item)
     }
 
     func discardMissed(_ record: FollowUpRecord) {
@@ -3846,7 +3893,10 @@ final class ConversationModel: Identifiable {
         }.map(\.content.text).dropFirst())
         // Shown as read but not in what Hermes stored: it never got there. Never lose one quietly.
         for note in readLive where !storedSteers.contains(note.text) {
-            followUps.append(FollowUpRecord(text: note.text, state: .steerWaiting, turnID: nil))
+            let record = FollowUpRecord(text: note.text, state: .steerWaiting, turnID: nil)
+            let passages = openQuoted(note.text, localRowID: note.id).draft.passages
+            QuoteMemory.bind(message: note.text, passages: passages, localRowID: record.id, chat: inboxKey)
+            followUps.append(record)
         }
         // Read after all, by the stored transcript: the reply shows it in place.
         followUps.removeAll { $0.isPending && (storedSteers.contains($0.text) || ($0.answerLost && storedSince.contains($0.text))) }
@@ -3931,7 +3981,8 @@ final class ConversationModel: Identifiable {
         // The tray gives up the message as it appears in the chat, in one movement.
         animateRows {
             queue.removeAll { $0.id == item.id }
-            start(id: item.id, text: item.text, images: item.images, files: item.files, skills: item.skills, parts: item.parts)
+            let sources = openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages
+            start(id: item.id, text: item.text, images: item.images, files: item.files, skills: item.skills, parts: item.parts, quotePassages: sources)
             if let pendingUser { userCaptions[pendingUser.id] = .fromQueue }
         }
     }
@@ -3971,7 +4022,7 @@ final class ConversationModel: Identifiable {
         if item.hasAttachments || !item.skills.isEmpty {
             holdForNextTurn(item)
         } else {
-            steer(item.text)
+            steer(item.text, passages: openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages)
         }
     }
 
@@ -3985,7 +4036,7 @@ final class ConversationModel: Identifiable {
         draftCommand = nil
         // Its quotes go back in the bar and its own words in the field; Send puts them together
         // again.
-        let opened = openQuoted(item.text)
+        let opened = openQuoted(item.text, localRowID: "queue-\(item.id)")
         let shift = item.text.utf16.count - opened.message.utf16.count
         replyingTo = opened.draft
         draft = opened.message
@@ -4107,6 +4158,7 @@ final class ConversationModel: Identifiable {
     /// has it (`PromptSubmitContract`).
     private func start(id: UUID = UUID(), text: String, images: [ImageAttachment], files: [FileAttachment], skills: [String] = [], prompt: String? = nil, parts: MessageParts? = nil, voice: VoiceTurn? = nil, hidden: Bool = false, quotePassages: [QuotedReply.Passage] = []) {
         turnQuote = quotePassages.isEmpty ? nil : (id, text, quotePassages)
+        QuoteMemory.bind(message: text, passages: quotePassages, localRowID: "queue-\(id)", chat: inboxKey)
         recoveryTask?.cancel() // a new turn: whatever an earlier one left uncertain shows with it
         settleBackgroundRuns()
         hasUndoneMessage = false
@@ -5206,7 +5258,8 @@ final class ConversationModel: Identifiable {
 
     /// A new chat that waited when the app last ran goes again (`WaitingChat.Resume.send`).
     func sendWaiting(_ message: QueuedFollowUp) {
-        start(id: message.id, text: message.text, images: message.images, files: message.files, skills: message.skills, parts: message.parts)
+        let passages = openQuoted(message.text, localRowID: "queue-\(message.id)").draft.passages
+        start(id: message.id, text: message.text, images: message.images, files: message.files, skills: message.skills, parts: message.parts, quotePassages: passages)
     }
 
     /// A new chat whose message had gone out when the app last ran (`WaitingChat.Resume.lookFor`):

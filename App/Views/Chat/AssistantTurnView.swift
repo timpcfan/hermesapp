@@ -218,7 +218,7 @@ struct AssistantTurnView: View, Equatable {
     }
 
     private func steerBubble(_ bubble: SteerBubbleItem) -> some View {
-        FollowUpBubble(text: bubble.text, caption: bubble.caption, isPending: bubble.isPending)
+        FollowUpBubble(text: bubble.text, caption: bubble.caption, isPending: bubble.isPending, sourceRowID: bubble.sourceRowID)
             .matchedGeometryEffect(id: bubble.id, in: steerSpace)
             // One leaves only to show after the transcript (carried over, missed): no fade over the reply.
             .transition(.asymmetric(insertion: .offset(y: 14).combined(with: .opacity), removal: .identity))
@@ -229,15 +229,16 @@ struct AssistantTurnView: View, Equatable {
         let text: String
         let caption: FollowUpBubbleCaption
         let isPending: Bool
+        let sourceRowID: String
     }
 
     /// Steers Hermes read (with the step they came after), then those still waiting.
     private var steerBubbles: [SteerBubbleItem] {
         let read = turn.steers.enumerated().map { index, note in
-            SteerBubbleItem(id: "steer-\(index)", text: note.text, caption: .steerRead(after: turn.stepTitle(before: note.afterStep)), isPending: false)
+            SteerBubbleItem(id: "steer-\(index)", text: note.text, caption: .steerRead(after: turn.stepTitle(before: note.afterStep)), isPending: false, sourceRowID: note.id)
         }
         let waiting = pendingSteers.enumerated().compactMap { index, record in
-            record.caption.map { SteerBubbleItem(id: "steer-\(read.count + index)", text: record.text, caption: $0, isPending: true) }
+            record.caption.map { SteerBubbleItem(id: "steer-\(read.count + index)", text: record.text, caption: $0, isPending: true, sourceRowID: record.id) }
         }
         return read + waiting
     }

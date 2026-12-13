@@ -1936,7 +1936,7 @@ struct TranscriptView: View {
                 // sends the same one again (`docs/widgets.md` §5).
                 if !conversation.widgetFacts.isRepeat(rowID: entry.id, of: answer) { ActionBubble(answer: answer) }
             } else if entry.isSteer {
-                FollowUpBubble(text: entry.text, caption: .steerRead(after: nil))
+                FollowUpBubble(text: entry.text, caption: .steerRead(after: nil), sourceRowID: entry.id)
             } else if let caption = conversation.caption(for: entry) {
                 CaptionedUserRow(caption: caption) {
                     UserBubble(entry: entry, images: conversation.images(for: entry), conversation: conversation.isBotChat ? nil : conversation, reactions: conversation.reactions[entry.id] ?? [], showsTime: true)
@@ -1970,7 +1970,7 @@ struct TranscriptView: View {
             .equatable()
         case .notice(let notice) where notice.kind == "background-sent":
             if let caption = FollowUpRecord(text: notice.text, state: .background(answer: ""), turnID: nil).caption {
-                FollowUpBubble(text: notice.text, caption: caption)
+                FollowUpBubble(text: notice.text, caption: caption, sourceRowID: notice.id)
             }
         case .notice(let notice) where notice.kind == "background":
             BackgroundCard(prompt: conversation.backgroundResults[notice.id]?.prompt ?? "", answer: conversation.backgroundResults[notice.id]?.answer ?? notice.text)

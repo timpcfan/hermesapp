@@ -15,6 +15,23 @@ struct TranscriptTests {
         #expect(QuotedReply.parse(entry.text)?.message == "question")
     }
 
+    @Test func contextMarkersInStructuredPassagesRemainWhileOuterContextIsRemoved() throws {
+        let quotes = ["one\n--- Attached Context ---\nkept", "two\n--- Context Warnings ---\nkept", "three --- Attached Context ---", "four --- Context Warnings ---"]
+        let comments = ["first --- Attached Context ---", "--- Context Warnings --- in comment", "third\n--- Attached Context ---\nkeep", "fourth\n--- Context Warnings ---\nkeep"]
+        let reply = QuotedReply(quotes: quotes, comments: comments, message: "request")
+        for marker in ["--- Attached Context ---", "--- Context Warnings ---"] {
+            let row = SessionMessage(role: "user", content: .text(reply.text + "\n\n" + marker + "\nprivate context"))
+            let result = TranscriptBuilder.userEntry(id: "m1", message: row)
+            #expect(QuotedReply.parse(result.text) == reply)
+        }
+        let outer = QuotedReply(quotes: quotes, comments: comments, message: "request\n--- Attached Context --- is only text")
+        let outerRow = SessionMessage(role: "user", content: .text(outer.text + "\n\n--- Attached Context ---\nprivate"))
+        #expect(QuotedReply.parse(TranscriptBuilder.userEntry(id: "m3", message: outerRow).text) == outer)
+        let malformed = reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")
+        let result = TranscriptBuilder.userEntry(id: "m2", message: SessionMessage(role: "user", content: .text(malformed)))
+        #expect(result.text == malformed)
+    }
+
     @Test func passageCommentsSurviveStoredUserAndSteerCleanup() throws {
         for overall in ["", "general instructions  \n"] {
             let reply = QuotedReply(quotes: ["first", "second"], comments: ["one", "two"], message: overall)

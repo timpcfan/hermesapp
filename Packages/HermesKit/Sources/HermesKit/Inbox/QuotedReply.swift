@@ -50,6 +50,14 @@ public struct QuotedReply: Hashable, Sendable {
         !hasQuotes || !(toHelper || editing || command)
     }
 
+    /// Match the composer's skill-first command dispatch when deciding whether quotes can go.
+    public static func isCommand(text: String, selectedSkills: [String], knownSkills: Set<String>, hasReferences: Bool, hasAttachments: Bool) -> Bool {
+        guard selectedSkills.isEmpty, !hasReferences, !hasAttachments else { return false }
+        let leading = SlashCommands.leadingSkills(in: text, skills: knownSkills)
+        guard leading.skills.isEmpty else { return false }
+        return SlashCommands.parse(leading.body) != nil
+    }
+
     public init(quote: String, message: String) {
         self.init(quotes: [quote], message: message)
     }
@@ -185,13 +193,17 @@ extension QuotedReply {
         public init() {}
 
         /// Bind only when the gateway explicitly identifies the row of this device's send.
-        public mutating func bind(message: String, passages: [Passage], rowID: String) {
+        public mutating func bind(message: String, passages: [Passage], rowID: String, replacing: Bool = false) {
             let key = MessageParts.storageKey(message)
-            guard !rowID.isEmpty, !passages.isEmpty else { return }
+            guard !rowID.isEmpty else { return }
+            if passages.isEmpty {
+                if replacing { rows?.removeValue(forKey: rowID) }
+                return
+            }
             let items = passages.map { Item(quoteKey: QuotedReply.key($0.quote), source: Source(author: $0.author, rowID: $0.rowID)) }
             let record = Record(items: items, ambiguous: false)
             if rows == nil { rows = [:] }
-            guard rows?[rowID] == nil else { return }
+            guard replacing || rows?[rowID] == nil else { return }
             rows?[rowID] = BoundRecord(messageKey: key, record: record)
         }
 
@@ -350,9 +362,17 @@ extension QuotedReply {
             fallbackAuthor: String,
             source: (String) -> (author: String, rowID: String)?
         ) -> (draft: Draft, message: String) {
+            opening(text, fallbackAuthor: fallbackAuthor, sourceAt: { quote, _ in source(quote) })
+        }
+
+        public static func opening(
+            _ text: String,
+            fallbackAuthor: String,
+            sourceAt: (String, Int) -> (author: String, rowID: String)?
+        ) -> (draft: Draft, message: String) {
             guard let reply = QuotedReply.parse(text) else { return (Draft(), text) }
             let passages = reply.quotes.enumerated().map { index, quote in
-                let known = source(quote)
+                let known = sourceAt(quote, index)
                 return Passage(author: known?.author ?? fallbackAuthor, quote: quote, rowID: known?.rowID ?? "", comment: reply.comments[index])
             }
             return (Draft(passages), reply.message)

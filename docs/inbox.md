@@ -529,8 +529,10 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   message whose own words open with a block quote shows it as one more quote block. For a direct
   send, this device stores each quote's author and source row against the message row identified by
   the gateway's receipt or persisted-turn event (`QuoteMemory`); tapping it goes back to its passage.
-  Messages without a known row identity, including older records and messages from another device,
-  show their quotes without a source link.
+  A queued message keeps its own local identity when edited or sent. Local follow-up cards retain
+  their source while their identities are known; a stored row without an explicit identity link is
+  left unlinked. Older records and messages from another device without such a link show their
+  quotes without a source link.
 
 Reply opens an editor for the selected passage. Save adds it to the bar, where its comment can be
 edited or removed with the passage; Cancel leaves the draft unchanged. Each comment is stored with

@@ -353,7 +353,7 @@ private struct QueueRow: View {
     }
 
     /// The quotes it goes with, in the order they were picked.
-    private var quotes: [QuotedReply.Passage] { conversation.openQuoted(item.text).draft.passages }
+    private var quotes: [QuotedReply.Passage] { conversation.openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages }
 
     /// "Quote from Hermes: Two options…, and 1 more. " A passage that already ends a
     /// sentence gets no second period.

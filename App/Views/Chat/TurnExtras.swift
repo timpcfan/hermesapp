@@ -753,7 +753,7 @@ struct AsideCard: View {
             }
             if let quoted {
                 ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
-                    QuotedBlock(quote: quote, chat: quoteActions.chat, fill: Theme.surface) { quoteActions.jump($0) }
+                    QuotedBlock(quote: quote, chat: quoteActions.chat, message: aside.question, position: index, rowID: "aside-\(aside.id)", fill: Theme.surface) { quoteActions.jump($0) }
                     if !quoted.comments[index].isEmpty { Text(quoted.comments[index]).font(.subheadline) }
                 }
             }

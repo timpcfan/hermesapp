@@ -1181,9 +1181,28 @@ public enum TranscriptBuilder {
         // A skill used elsewhere is stored expanded: the skill as a chip, the words as typed.
         let invocation = SkillInvocation.parse(text.trimmingCharacters(in: .whitespacesAndNewlines))
         if let invocation { text = invocation.instruction }
-        for marker in ["--- Attached Context ---", "--- Context Warnings ---"] {
-            if let range = text.range(of: marker) {
-                text = String(text[..<range.lowerBound])
+        // Markers inside the JSON are quoted material. For malformed envelopes preserve the
+        // whole text: without a valid boundary we cannot safely identify an outer marker.
+        let searchStart: String.Index?
+        if QuotedReply.isVersioned(text) {
+            searchStart = QuotedReply.parse(text) == nil ? nil : text.range(of: "\nOverall request:\n")?.upperBound
+        } else {
+            searchStart = text.startIndex
+        }
+        if let searchStart {
+            let ranges = ["--- Attached Context ---", "--- Context Warnings ---"].compactMap { marker -> Range<String.Index>? in
+                let pattern = "\n" + marker
+                var start = searchStart
+                while start < text.endIndex, let range = text.range(of: pattern, range: start..<text.endIndex) {
+                    if range.upperBound == text.endIndex || text[range.upperBound] == "\n" { return range }
+                    start = range.upperBound
+                }
+                return nil
+            }
+            if let range = ranges.min(by: { $0.lowerBound < $1.lowerBound }) {
+                var end = range.lowerBound
+                if end > searchStart, text[text.index(before: end)] == "\n" { end = text.index(before: end) }
+                text = String(text[..<end])
             }
         }
         var placeholders = photos.count

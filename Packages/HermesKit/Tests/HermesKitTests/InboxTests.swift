@@ -1050,6 +1050,34 @@ struct InboxTests {
         #expect(index.source(quote: "same", message: "same message", position: 0, rowID: "m43")?.rowID == "source-b")
     }
 
+    @Test func queuedPassagesRestoreByItemIdentityAndPosition() throws {
+        let a = QuotedReply.Passage(author: "Ada", quote: "same", rowID: "a", comment: "one")
+        let b = QuotedReply.Passage(author: "Bob", quote: "same", rowID: "b", comment: "two")
+        let text = try #require(QuotedReply.Draft([a, b]).compose("request")?.text)
+        var index = QuotedReply.SourceIndex()
+        index.bind(message: text, passages: [a, b], rowID: "queue-1")
+        index = try JSONDecoder().decode(QuotedReply.SourceIndex.self, from: JSONEncoder().encode(index))
+        let opened = QuotedReply.Draft.opening(text, fallbackAuthor: "Unknown", sourceAt: { quote, position in
+            index.source(quote: quote, message: text, position: position, rowID: "queue-1").map { ($0.author, $0.rowID) }
+        })
+        #expect(opened.draft.passages.map(\.rowID) == ["a", "b"])
+        #expect(opened.draft.passages.map(\.comment) == ["one", "two"])
+        #expect(index.source(quote: "same", message: text, position: 0, rowID: "queue-2") == nil)
+        index.bind(message: text, passages: [b, a], rowID: "queue-1", replacing: true)
+        #expect(index.source(quote: "same", message: text, position: 0, rowID: "queue-1")?.rowID == "b")
+        index.bind(message: text, passages: [], rowID: "queue-1", replacing: true)
+        #expect(index.source(quote: "same", message: text, position: 0, rowID: "queue-1") == nil)
+    }
+
+    @Test func quoteGateDistinguishesSkillsFromCommands() {
+        let skills: Set<String> = ["review"]
+        #expect(!QuotedReply.isCommand(text: "/review this", selectedSkills: [], knownSkills: skills, hasReferences: false, hasAttachments: false))
+        #expect(!QuotedReply.isCommand(text: "/review this", selectedSkills: ["review"], knownSkills: [], hasReferences: false, hasAttachments: false))
+        #expect(QuotedReply.isCommand(text: "/review this", selectedSkills: [], knownSkills: [], hasReferences: false, hasAttachments: false))
+        #expect(QuotedReply.isCommand(text: "/status", selectedSkills: [], knownSkills: skills, hasReferences: false, hasAttachments: false))
+        #expect(!QuotedReply.isCommand(text: "/status", selectedSkills: [], knownSkills: skills, hasReferences: false, hasAttachments: true))
+    }
+
     @Test func quotedSendGateBlocksHelperEditingAndCommands() {
         #expect(QuotedReply.allowsSending(hasQuotes: true, toHelper: false, editing: false, command: false))
         #expect(!QuotedReply.allowsSending(hasQuotes: true, toHelper: true, editing: false, command: false))

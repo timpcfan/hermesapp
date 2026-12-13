@@ -18,10 +18,10 @@ enum QuoteMemory {
         bind(message: message, passages: passages, localRowID: "m\(rowID)", chat: chat)
     }
 
-    static func bind(message: String, passages: [QuotedReply.Passage], localRowID: String, chat: String?) {
+    static func bind(message: String, passages: [QuotedReply.Passage], localRowID: String, chat: String?, replacing: Bool = false) {
         guard let chat else { return }
         var index = load(chat)
-        index.bind(message: message, passages: passages, rowID: localRowID)
+        index.bind(message: message, passages: passages, rowID: localRowID, replacing: replacing)
         if let data = try? JSONEncoder().encode(index) { UserDefaults.standard.set(data, forKey: key(chat)) }
     }
 

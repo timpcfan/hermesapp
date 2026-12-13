@@ -179,6 +179,7 @@ final class SelectedWordsUITests: XCTestCase {
         let landscape = NSPredicate { _, _ in app.windows.firstMatch.frame.width > app.windows.firstMatch.frame.height }
         await fulfillment(of: [expectation(for: landscape, evaluatedWith: nil)], timeout: 10)
         try await Task.sleep(for: .seconds(2))
+        revealReply(reply, in: app)
         // Points from the text's leading edge, on its first line: the words sit there whatever
         // the column's width.
         quote(word(at: 75, in: reply), in: app, named: "Landscape: Alfama selected")
@@ -189,6 +190,7 @@ final class SelectedWordsUITests: XCTestCase {
 
         XCUIDevice.shared.orientation = .portrait
         try await Task.sleep(for: .seconds(1))
+        revealReply(reply, in: app)
         quote(word(at: 190, in: reply), in: app, named: "Portrait: castle selected")
         func quoted(_ label: String) -> XCUIElement {
             app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
@@ -237,11 +239,17 @@ final class SelectedWordsUITests: XCTestCase {
         reply.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: x, dy: 11))
     }
 
+    @MainActor
+    private func revealReply(_ reply: XCUIElement, in app: XCUIApplication) {
+        for _ in 0..<8 where !reply.isHittable { app.scrollViews.firstMatch.swipeDown() }
+        XCTAssertTrue(reply.isHittable, "the source reply is off screen")
+    }
+
     /// Selects the word under the point with a long press, then chooses Reply in the edit menu.
     @MainActor
     private func quote(_ word: XCUICoordinate, in app: XCUIApplication, named name: String) {
         word.press(forDuration: 1.2)
-        let reply = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Reply'")).firstMatch
+        let reply = app.menuItems["Reply"].firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 5), "no Reply in the edit menu")
         // The edit menu, not the message menu, which also starts with Reply.
         let messageMenu = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Reply to Words…'")).firstMatch
