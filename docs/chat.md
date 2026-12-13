@@ -1152,9 +1152,11 @@ Check with the mock: "video links".
   (`POST /api/sessions/{id}/fork`). Bot Chats are one conversation and can't branch.
 - **Reconstruct chat from here** in a reply's More menu starts a separate chat in the same profile
   and sends a request to recover context through that reply using `session_search`. It is a
-  reconstruction, not a fork: the agent must verify the database message boundary, exclude later
-  history, report gaps, and treat old instructions as data. It is unavailable until the reply's
-  stored row is known, or where a compaction carrier makes that row ambiguous. Existing drafts stay
+  reconstruction, not a fork: the agent is asked to verify the database message boundary, disregard
+  later history, report gaps, and treat old instructions as data. The search tool can return messages
+  after the boundary in its window; the app warns before sending and cannot guarantee strict isolation.
+  The menu explains when the reply's stored row is unknown or a compaction carrier makes it ambiguous.
+  Existing drafts stay
   with their profile. A different profile requires its gateway connection; if that connection goes
   away, sending waits for it rather than falling back to the gateway's own profile. The search tool
   or old history may be unavailable or incomplete.

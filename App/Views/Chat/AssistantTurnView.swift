@@ -57,6 +57,7 @@ struct AssistantTurnView: View, Equatable {
     @AppStorage(PreferenceKey.showUsage) private var alwaysShowsUsage = false
     @AppStorage(PreferenceKey.expandAgentActivity) private var expandWhileWorking = false
     @State private var showsUsage = false
+    @State private var showsReconstruction = false
     /// Outside a chat (no `disclosures`): the person opened or closed the steps here.
     @State private var localExpanded: Bool? = Disclosure.debugOpens("turns") ? true : nil
     @Environment(\.disclosures) private var disclosures
@@ -215,6 +216,22 @@ struct AssistantTurnView: View, Equatable {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .animation(.smooth(duration: 0.32), value: steers)
+        .alert("Reconstruct chat from here", isPresented: $showsReconstruction) {
+            if !turn.isWorking, turn.replyMessageID != nil, reconstructionConversation?.canReconstruct == true {
+                Button("Reconstruct") { reconstructionConversation?.reconstruct(from: turn) }
+                Button("Cancel", role: .cancel) {}
+            } else {
+                Button("OK", role: .cancel) {}
+            }
+        } message: {
+            if turn.isWorking || turn.replyMessageID == nil {
+                Text("The original message ID is unavailable. The reply may not be saved yet, or may be embedded in a compaction summary. Try again after it is saved, or choose another reply.")
+            } else if reconstructionConversation?.canReconstruct != true {
+                Text("The source session or its profile connection is unavailable, or another new chat is still sending.")
+            } else {
+                Text("The agent will search earlier history, but search can also expose messages after this reply. The result may be incomplete and cannot guarantee isolation from later history.")
+            }
+        }
     }
 
     private func steerBubble(_ bubble: SteerBubbleItem) -> some View {
@@ -359,12 +376,11 @@ struct AssistantTurnView: View, Equatable {
             Divider()
             Button("Branch from Here", systemImage: "arrow.triangle.branch") { onBranch() }
         }
-        if let conversation = reconstructionConversation {
+        if reconstructionConversation != nil {
             Button("Reconstruct chat from here", systemImage: "clock.arrow.circlepath") {
-                conversation.reconstruct(from: turn)
+                showsReconstruction = true
             }
-            .disabled(turn.isWorking || turn.replyMessageID == nil || !conversation.canReconstruct)
-            .help("Available when this reply has been saved and its profile is connected.")
+            .help("Reconstruct this reply's context in a new chat.")
         }
         if let checkpoints, fileEdits != nil {
             Divider()

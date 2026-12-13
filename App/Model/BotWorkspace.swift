@@ -460,7 +460,7 @@ final class BotWorkspace: Identifiable {
     @ObservationIgnored private var railHiddenProfiles: HiddenProfiles
     /// Each profile's new-chat draft, so a half-written message survives a switch. `draft` is the
     /// one the profile on screen uses.
-    @ObservationIgnored private var draftsByProfile: [String: ConversationModel] = [:]
+    @ObservationIgnored private var draftsByProfile = ProfileDraftBook<ConversationModel>()
     /// Talk was asked for before its chat was on screen.
     @ObservationIgnored var voiceModeRequested = false
     /// Bumped by Chat → Talk (⌥⌘V): the open chat starts or ends a call.
@@ -867,7 +867,7 @@ final class BotWorkspace: Identifiable {
             // Another gateway's chats: what each profile showed there means nothing here.
             profileSessions = ProfileSessionMemory()
             profileSessions.save(gatewayID: id)
-            draftsByProfile = [:]
+            draftsByProfile = ProfileDraftBook()
             draft = ConversationModel(workspace: self)
             draftsByProfile[homeProfileName] = draft
             hasFetchedSessions = false
@@ -1406,6 +1406,9 @@ final class BotWorkspace: Identifiable {
         // selection: a chat opened from search or a notice runs in its own profile.
         let showing = selectionOwner
         if let showing, showing != target {
+            if selection == nil, draft.preservesProfileDraft, draft.pendingUser != nil {
+                draft.parkReconstruction()
+            }
             rememberScreen(under: showing)
         }
         let changed = storedSelectedProfile != target || inboxScope.profile != target
@@ -1439,7 +1442,7 @@ final class BotWorkspace: Identifiable {
 
     /// Keeps what the profile being left showed, so coming back to it lands there.
     private func rememberScreen(under profile: String) {
-        if selection == nil { draftsByProfile[profile] = draft }
+        if selection == nil { draftsByProfile.remember(draft, for: profile, isTemporary: draft.preservesProfileDraft) }
         profileSessions.remember(selection, for: profile)
         profileSessions.save(gatewayID: id)
     }

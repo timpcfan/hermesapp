@@ -1151,6 +1151,11 @@ final class ConversationModel: Identifiable {
     }
 
     var preservesProfileDraft = false
+    /// File an in-flight reconstruction under its waiting-chat identity before a profile switch.
+    func parkReconstruction() {
+        guard preservesProfileDraft, pendingUser != nil else { return }
+        markWaiting()
+    }
     /// The backend this chat's audio goes to (the Bot's voice, Realtime), with its profile.
     var audioBackend: (client: BackendClient, profile: String?)? {
         guard let roster = gatewayRoster, roster.isConnected else { return nil }
