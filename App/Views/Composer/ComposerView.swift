@@ -164,10 +164,6 @@ struct ComposerView: View {
         .popover(item: $conversation.quoteEdit) { edit in
             PassageCommentEditor(edit: edit, onSave: { conversation.saveQuote(edit, comment: $0) }, onCancel: { conversation.quoteEdit = nil })
         }
-        #else
-        .sheet(item: $conversation.quoteEdit) { edit in
-            PassageCommentEditor(edit: edit, onSave: { conversation.saveQuote(edit, comment: $0) }, onCancel: { conversation.quoteEdit = nil })
-        }
         #endif
         .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4, matching: .images)
         .onChange(of: photoSelection) { _, items in

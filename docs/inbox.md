@@ -534,8 +534,9 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   left unlinked. Older records and messages from another device without such a link show their
   quotes without a source link.
 
-Reply opens an editor for the selected passage. Save adds it to the bar, where its comment can be
-edited or removed with the passage; Cancel leaves the draft unchanged. Each comment is stored with
+Reply opens an editor for the selected passage, including while the composer is collapsed. Save
+adds it to the bar and reopens a collapsed composer, where its comment can be edited or removed with
+the passage; Cancel leaves the draft unchanged. Each comment is stored with
 its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
 The same form carries four or more passages, while legacy messages retain their three-quote boundary.
 Sent bubbles show each comment beneath its passage; queued messages open back into the composer.

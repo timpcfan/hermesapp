@@ -267,6 +267,14 @@ struct ChatScreen: View {
         // The Inspector: tabs for what the chat shows, beside it or in a sheet.
         .modifier(InspectorPresentation(conversation: conversation, workspace: workspace, usesPanel: usesInspectorPanel))
         #if os(iOS)
+        // The composer can be removed while reading older messages; the editor must outlive it.
+        .sheet(item: $conversation.quoteEdit) { edit in
+            PassageCommentEditor(edit: edit, onSave: { comment in
+                let wasCollapsed = showsCollapsedBar
+                conversation.saveQuote(edit, comment: comment)
+                if wasCollapsed { expandAndFocusComposer() }
+            }, onCancel: { conversation.quoteEdit = nil })
+        }
         // Outside the inspector column: inside it, iPad drops the chat's toolbar (model picker,
         // New Chat) even while the inspector is closed.
         .toolbar { toolbar }

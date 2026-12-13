@@ -212,8 +212,9 @@ final class SelectedWordsUITests: XCTestCase {
         app.launch()
         let reply = app.scrollViews.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Day 1 Alfama and the castle'")).firstMatch
         XCTAssertTrue(reply.waitForExistence(timeout: 30), "no finished reply")
+        revealReply(reply, in: app)
         word(at: 75, in: reply).press(forDuration: 1.2)
-        let menuReply = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Reply'")).firstMatch
+        let menuReply = app.menuItems["Reply"].firstMatch
         XCTAssertTrue(menuReply.waitForExistence(timeout: 5))
         menuReply.tap()
         let editor = app.textViews["Comment"]
@@ -241,8 +242,13 @@ final class SelectedWordsUITests: XCTestCase {
 
     @MainActor
     private func revealReply(_ reply: XCUIElement, in app: XCUIApplication) {
-        for _ in 0..<8 where !reply.isHittable { app.scrollViews.firstMatch.swipeDown() }
-        XCTAssertTrue(reply.isHittable, "the source reply is off screen")
+        let screen = app.windows.firstMatch.frame
+        for _ in 0..<12 {
+            let frame = reply.frame
+            if reply.isHittable, frame.minY >= screen.minY + 80, frame.maxY <= screen.maxY - 80 { return }
+            app.scrollViews.firstMatch.swipeDown()
+        }
+        XCTFail("the source reply is off screen: \(reply.frame) on \(screen)")
     }
 
     /// Selects the word under the point with a long press, then chooses Reply in the edit menu.
