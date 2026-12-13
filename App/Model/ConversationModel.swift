@@ -222,6 +222,12 @@ final class ConversationModel: Identifiable {
     /// who said each, until the message goes, by any Send (`docs/follow-ups.md` §1), or each is
     /// removed.
     var replyingTo = QuotedReply.Draft()
+    struct QuoteEdit: Identifiable {
+        let passage: QuotedReply.Passage
+        let isNew: Bool
+        var id: String { passage.id }
+    }
+    var quoteEdit: QuoteEdit?
     #if os(macOS)
     /// Words selected in one of this chat's finished replies, for Reply beside them and Chat →
     /// Reply to Selection (`docs/inbox.md` §4).
@@ -651,7 +657,7 @@ final class ConversationModel: Identifiable {
     /// queued message. Never nothing while there's something to send.
     var sendAction: ComposerSend? {
         // Skills go with a new turn; a running one can't be steered with them alone.
-        let hasContent = hasDraftText || !attachments.isEmpty || !files.isEmpty || (!skills.isEmpty && !isWorking)
+        let hasContent = hasDraftText || replyingTo.hasComments || !attachments.isEmpty || !files.isEmpty || (!skills.isEmpty && !isWorking)
         return ComposerSend.decide(ComposerSend.State(
             hasContent: hasContent, hasQueued: !queue.isEmpty && editingQueued == nil, isWorking: isWorking,
             isStopping: isStopping, isFinishing: isFinishing, isTurnOpen: isBotTurnOpen,
@@ -2347,15 +2353,22 @@ final class ConversationModel: Identifiable {
 
     // MARK: - Sending
 
-    /// Reply (swipe, menu, or chosen words): the passage joins the bar in the composer and
-    /// flashes for a moment where it is (`chatReplyQuote`). With three already there, nothing is
-    /// added and the bar says why (`replyQuotesLimit`).
+    /// Reply opens an editor; the passage joins the bar only when the person saves it.
     func reply(to rowID: String, author: String, passage: String) {
-        switch replyingTo.add(author: author, quote: passage, rowID: rowID) {
-        case .added, .alreadyQuoted: flash(rowID, why: .quoted)
-        case .full: AccessibilityNotification.Announcement(QuotedReply.Draft.limitNote).post()
-        case .empty: break
+        guard QuotedReply.quotes(passage), quoteEdit == nil else { return }
+        quoteEdit = QuoteEdit(passage: .init(author: author, quote: passage, rowID: rowID), isNew: true)
+        flash(rowID, why: .quoted)
+    }
+
+    func saveQuote(_ edit: QuoteEdit, comment: String) {
+        if edit.isNew {
+            var passage = edit.passage
+            passage.comment = comment
+            replyingTo.append(passage)
+        } else {
+            replyingTo.setComment(comment, for: edit.passage.id)
         }
+        quoteEdit = nil
     }
 
     /// A quote's ✕ in the bar.
@@ -2385,12 +2398,16 @@ final class ConversationModel: Identifiable {
     /// its quotes in the bar, its words in the field. Quotes already in the bar stay; the
     /// returning ones join them.
     private func restoreUnsent(_ text: String) {
-        guard draft.isEmpty else { return }
+        guard draft.isEmpty, replyingTo.isEmpty else {
+            var item = QueuedFollowUp(text: text)
+            item.isHeld = true
+            queue.insert(item, at: 0)
+            addReceipt(String(localized: "Not sent · kept in Up Next"), symbol: "info.circle")
+            return
+        }
         let opened = openQuoted(text)
         draft = opened.message
-        for passage in opened.draft.passages {
-            replyingTo.add(author: passage.author, quote: passage.quote, rowID: passage.rowID)
-        }
+        replyingTo = opened.draft
     }
 
     /// A message's quotes, each with the author and row this device remembers for it, and its
@@ -2409,6 +2426,10 @@ final class ConversationModel: Identifiable {
     }
 
     func send() {
+        if !replyingTo.isEmpty && (helperSteerTarget != nil || editing != nil || draftCommand != nil || SlashCommands.parse(draft.trimmingCharacters(in: .whitespacesAndNewlines)) != nil) {
+            addReceipt(String(localized: "Remove the quotes before sending to a helper, command, or edited message."), symbol: "info.circle")
+            return
+        }
         if let target = helperSteerTarget, hasDraftText {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             draft = ""
@@ -3348,7 +3369,7 @@ final class ConversationModel: Identifiable {
         addTypedReferences(to: &parts)
         let images = attachments
         let documents = files
-        guard !parts.body.isEmpty || !images.isEmpty || !documents.isEmpty else { return }
+        guard !parts.body.isEmpty || replyingTo.hasComments || !images.isEmpty || !documents.isEmpty else { return }
         // The quotes go with it whichever way it goes; Steer and Redirect take text, so they
         // carry them as block quotes in front of the words.
         applyQuotes(to: &parts)
@@ -5224,10 +5245,18 @@ final class ConversationModel: Identifiable {
         live = nil
         isStopping = false
         var heldID: UUID?
-        if draft.isEmpty, attachments.isEmpty, self.files.isEmpty {
+        if draft.isEmpty, replyingTo.isEmpty, attachments.isEmpty, self.files.isEmpty {
             // As it was sent: its skills and mentions too.
-            draft = text
-            draftReferences = MessageParts.valid(turnParts?.references ?? [], in: text)
+            if QuotedReply.parse(text)?.comments.contains(where: { !$0.isEmpty }) == true {
+                let opened = openQuoted(text)
+                let shift = text.utf16.count - opened.message.utf16.count
+                draft = opened.message
+                replyingTo = opened.draft
+                draftReferences = MessageParts.valid((turnParts?.references ?? []).map { var moved = $0; moved.location -= shift; return moved }, in: opened.message)
+            } else {
+                draft = text
+                draftReferences = MessageParts.valid(turnParts?.references ?? [], in: text)
+            }
             attachments = images
             self.files = files
             skills = turnSkills

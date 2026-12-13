@@ -923,10 +923,13 @@ struct InboxTests {
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed.quotes == ["Back off and retry.", "Reopen on wake,\nthen resume.", "Both work."])
         #expect(parsed.message == "Do the first." && parsed.quote == "Back off and retry.")
-        // Legacy block quotes are read without a count limit.
+        // Legacy messages retain their original three-quote boundary.
         let four = "> a\n\n> b\n\n> c\n\n> d\n\nok"
-        #expect(QuotedReply.parse(four)?.quotes == ["a", "b", "c", "d"])
-        #expect(QuotedReply.parse(four)?.message == "ok")
+        #expect(QuotedReply.parse(four)?.quotes == ["a", "b", "c"])
+        #expect(QuotedReply.parse(four)?.message == "> d\n\nok")
+        let newFour = QuotedReply(quotes: ["a", "b", "c", "d"], message: "ok")
+        #expect(QuotedReply.parse(newFour.text)?.quotes == newFour.quotes)
+        #expect(QuotedReply.parse(newFour.text)?.message == "ok")
         // Long quotes are kept intact, and a message of quotes alone is not a reply.
         let long = String(repeating: "word ", count: 100)
         let trimmedText = QuotedReply(quotes: [long, "short"], message: "ok").text
@@ -993,6 +996,21 @@ struct InboxTests {
         #expect(merged.passages.count == draft.count + 1)
         #expect(merged.passages.last?.comment == "different edit")
         #expect(Set(merged.passages.map(\.id)).count == merged.count)
+    }
+
+    @Test func separateSelectionsOfIdenticalWordsKeepTheirIdentity() throws {
+        var draft = QuotedReply.Draft()
+        let first = QuotedReply.Passage(author: "Hermes", quote: "same", rowID: "row")
+        let second = QuotedReply.Passage(author: "Hermes", quote: "same", rowID: "row")
+        #expect(draft.append(first) == .added)
+        #expect(draft.append(second) == .added)
+        #expect(draft.append(first) == .alreadyQuoted)
+        draft.setComment("first", for: first.id)
+        draft.setComment("second", for: second.id)
+        let text = try #require(draft.compose("")?.text)
+        #expect(QuotedReply.parse(text)?.comments == ["first", "second"])
+        draft.remove(first.id)
+        #expect(draft.passages.map(\.comment) == ["second"])
     }
 
     @Test func passageCommentsPreserveOverallTextAndRejectMalformedVersions() throws {

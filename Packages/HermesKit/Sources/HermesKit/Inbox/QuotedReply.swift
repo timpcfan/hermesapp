@@ -122,7 +122,7 @@ public struct QuotedReply: Hashable, Sendable {
         guard let first = lines.first, first.hasPrefix(">") else { return nil }
         var quotes: [String] = []
         var index = 0
-        while index < lines.count {
+        while index < lines.count, quotes.count < maxQuotes {
             var quote: [String] = []
             while index < lines.count, lines[index].hasPrefix(">") {
                 var line = lines[index].dropFirst()
@@ -136,7 +136,7 @@ public struct QuotedReply: Hashable, Sendable {
             // Another quote only after blank lines; anything else starts the message.
             var next = index
             while next < lines.count, lines[next].trimmingCharacters(in: .whitespaces).isEmpty { next += 1 }
-            guard next < lines.count, lines[next].hasPrefix(">") else { break }
+            guard quotes.count < maxQuotes, next < lines.count, lines[next].hasPrefix(">") else { break }
             index = next
         }
         let message = lines[index...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -215,6 +215,15 @@ extension QuotedReply {
         public mutating func setComment(_ comment: String, for id: Passage.ID) {
             guard let index = passages.firstIndex(where: { $0.id == id }) else { return }
             passages[index].comment = comment
+        }
+
+        /// Add a separately selected passage, even when its words match another selection.
+        @discardableResult
+        public mutating func append(_ passage: Passage) -> Outcome {
+            guard QuotedReply.quotes(passage.quote) else { return .empty }
+            guard !passages.contains(where: { $0.id == passage.id }) else { return .alreadyQuoted }
+            passages.append(passage)
+            return .added
         }
 
         /// Where a passage sits in the bar, counting from 1, so VoiceOver can tell two quotes

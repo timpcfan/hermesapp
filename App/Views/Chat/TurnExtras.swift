@@ -752,8 +752,9 @@ struct AsideCard: View {
                 .accessibilityLabel("Dismiss")
             }
             if let quoted {
-                ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { _, quote in
+                ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
                     QuotedBlock(quote: quote, chat: quoteActions.chat, fill: Theme.surface) { quoteActions.jump($0) }
+                    if !quoted.comments[index].isEmpty { Text(quoted.comments[index]).font(.subheadline) }
                 }
             }
             Text(quoted?.message ?? aside.question)
@@ -895,8 +896,9 @@ struct BackgroundCard: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         if let quoted {
-                            ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { _, quote in
+                            ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
                                 QuotedBlock(quote: quote, author: nil, fill: Theme.surface)
+                                if !quoted.comments[index].isEmpty { Text(quoted.comments[index]).font(.subheadline) }
                             }
                         }
                         if !message.isEmpty {

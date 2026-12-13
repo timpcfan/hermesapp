@@ -486,13 +486,13 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
     while the selection's menu is open. The selection's own menu puts Reply above the system's
     items (macOS may still add Ask Siri at the very top), and Chat → Reply to Selection (⇧⌘R)
     does the same from the keyboard; it is dimmed when no words in a finished reply are selected.
-    Reply clears the selection and puts the cursor in the composer. Right-click outside the
+    Reply clears the selection and opens the passage editor. Right-click outside the
     selection still opens the message menu. Reply to Words… stays, for picking words from the
     whole reply.
   - On iPhone and iPad, words selected in a finished reply quote in one step too. A long press on
     the words selects them in place ([chat.md](chat.md) §3), and Reply comes first in the edit
     menu, before Copy and the system's items, for a selection that isn't only spaces. Reply quotes
-    the selected words from that reply, clears the selection and puts the cursor in the composer;
+    the selected words from that reply, clears the selection and opens the passage editor;
     selecting more and choosing Reply again adds another quote. A streaming reply and
     your own messages aren't selectable in place: their long press opens the message menu, as a
     long press off the words does (a code block, a table, an image, the margin) and as "…" and
@@ -513,26 +513,28 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   would otherwise count as off screen. At the end of the chat, the bar's own height lifts the last
   lines by that much.
 - **Several quotes:** each Reply adds a passage to the bar, in the order they were
-  picked (`QuotedReply.Draft`, `replyQuotes`). The same passage of the same message is added once
-  (it flashes again). Several show under "Replying with N quotes", each with its own ✕; on a
+  picked (`QuotedReply.Draft`, `replyQuotes`). Identical selections remain independent. Several
+  show under "Replying with N quotes", each with its own ✕; on a
   short iPhone screen the list stops at 120 points and scrolls, and iPhone landscape with the
   keyboard up shows only the head.
 - **Sent:** ordinary quotes go as `> quote` lines, in order, each followed by a blank line, then
   your words. Complete selected text is kept; where block quotes would not round-trip without loss,
-  `QuotedReply` uses a versioned JSON envelope followed by the overall message. Quotes go only with words of
-  your own: without them they stay in the bar. Every way a message goes takes the bar's quotes
+  `QuotedReply` uses a versioned JSON envelope followed by the overall message. A quote goes with
+  a nonempty comment or overall message; otherwise it stays in the bar. Every way a message goes takes the bar's quotes
   and empties it: Send, and while Hermes works Steer, Redirect, Send Next, Ask Aside and Run in
   Background, and a queued message edited and sent again ([follow-ups.md](follow-ups.md) §1).
   Hermes needs nothing new.
 - **Shown:** leading block quotes are drawn as quote blocks (`QuotedBlock`), one per quote, never
-  as ">". Leading block quotes separated by blank lines are read as quotes, so a
+  as ">". Up to three legacy leading block quotes are read as quotes, so a
   message whose own words open with a block quote shows it as one more quote block. This device remembers each quote's author and row by a hash of the quote
   (`QuoteMemory`); tapping one goes back to its passage. Elsewhere the quotes show without an
   author.
 
-The data model also stores an independent comment per passage in the versioned envelope, including
-when the overall message is empty. The composer, sending routes, and transcript have not yet been
-connected to that comment feature; model support alone does not make comments usable in the app.
+Reply opens an editor for the selected passage. Save adds it to the bar, where its comment can be
+edited or removed with the passage; Cancel leaves the draft unchanged. Each comment is stored with
+its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
+The same form carries four or more passages, while legacy messages retain their three-quote boundary.
+Sent bubbles show each comment beneath its passage; queued messages open back into the composer.
 
 ### Mac
 

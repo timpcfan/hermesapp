@@ -22,8 +22,13 @@ struct FollowUpBubble: View {
             FollowUpCaptionLine(caption: caption)
             VStack(alignment: .leading, spacing: 6) {
                 if let quoted {
-                    ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { _, quote in
+                    ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
                         QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
+                        if !quoted.comments[index].isEmpty {
+                            Text(quoted.comments[index])
+                                .font(Theme.Typography.message)
+                                .foregroundStyle(Theme.primaryText)
+                        }
                     }
                 }
                 Text(message)
@@ -154,8 +159,9 @@ struct SteerMissedCard: View {
             }
             .foregroundStyle(Theme.secondaryText)
             if let quoted = QuotedReply.parse(text) {
-                ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { _, quote in
+                ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
                     QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
+                    if !quoted.comments[index].isEmpty { Text(quoted.comments[index]).font(.subheadline) }
                 }
             }
             Text("“\(QuotedReply.parse(text)?.message ?? text)”")

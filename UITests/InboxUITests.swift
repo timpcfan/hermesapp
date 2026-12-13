@@ -160,6 +160,7 @@ final class SelectedWordsUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = [
             "-HERMES_BOOTSTRAP_URL", mock.gateway.absoluteString, "-HERMES_BOOTSTRAP_KEY", mock.key,
+            "-HERMES_BOOTSTRAP_BACKEND", mock.backend.absoluteString,
             "-HERMES_TIPS", "hide", "-HERMES_WHATS_NEW", "NO", "-HERMES_OPEN_SESSION", "api_old_1",
         ]
         app.launch()
@@ -208,6 +209,8 @@ final class SelectedWordsUITests: XCTestCase {
         XCTAssertFalse(messageMenu.exists, "the long press opened the message menu")
         attach(name)
         reply.tap()
+        XCTAssertTrue(app.staticTexts["Comment on this passage"].waitForExistence(timeout: 5), "no passage editor")
+        app.buttons["Save"].tap()
     }
 
     @MainActor

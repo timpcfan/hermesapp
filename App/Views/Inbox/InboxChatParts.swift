@@ -155,6 +155,7 @@ struct ReplyBar: View {
     var capped = false
     var collapsed = false
     var onExpand: () -> Void = {}
+    var onEdit: (QuotedReply.Passage) -> Void = { _ in }
     let onRemove: (QuotedReply.Passage.ID) -> Void
 
     /// The tallest the list gets when it is capped.
@@ -182,9 +183,15 @@ struct ReplyBar: View {
                 Text(LastLine.flatten(passage.quote))
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
+                if !passage.comment.isEmpty {
+                    Text(LastLine.flatten(passage.comment))
+                        .font(.footnote)
+                        .foregroundStyle(Theme.primaryText)
+                }
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
+            editButton(passage)
             closeButton(label: Text("Stop replying")) { onRemove(passage.id) }
         }
         .padding(.leading, 6)
@@ -274,10 +281,17 @@ struct ReplyBar: View {
                     .font(.footnote)
                     .foregroundStyle(Theme.secondaryText)
                     .lineLimit(2)
+                if !passage.comment.isEmpty {
+                    Text(LastLine.flatten(passage.comment))
+                        .font(.footnote)
+                        .foregroundStyle(Theme.primaryText)
+                        .lineLimit(2)
+                }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(quoteLabel(passage))
+            editButton(passage)
             closeButton(label: removeLabel(passage)) {
                 onRemove(passage.id)
             }
@@ -290,7 +304,7 @@ struct ReplyBar: View {
 
     /// With several quotes each says where it sits, so two of the same words can be told apart.
     private func quoteLabel(_ passage: QuotedReply.Passage) -> Text {
-        let words = LastLine.flatten(passage.quote)
+        let words = LastLine.flatten(passage.quote) + (passage.comment.isEmpty ? "" : ", " + LastLine.flatten(passage.comment))
         guard let position = draft.position(of: passage.id) else {
             return Text("Quote from \(passage.author): \(words)")
         }
@@ -322,6 +336,18 @@ struct ReplyBar: View {
         .accessibilityLabel(Text(QuotedReply.Draft.limitNote))
     }
 
+    private func editButton(_ passage: QuotedReply.Passage) -> some View {
+        Button { onEdit(passage) } label: {
+            Image(systemName: "pencil")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Theme.secondaryText)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(Text("Edit comment for \(passage.author)'s quote"))
+    }
+
     private func closeButton(label: Text, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: "xmark")
@@ -332,6 +358,47 @@ struct ReplyBar: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(label)
+    }
+}
+
+struct PassageCommentEditor: View {
+    let edit: ConversationModel.QuoteEdit
+    let onSave: (String) -> Void
+    let onCancel: () -> Void
+    @State private var comment: String
+    @FocusState private var focused: Bool
+
+    init(edit: ConversationModel.QuoteEdit, onSave: @escaping (String) -> Void, onCancel: @escaping () -> Void) {
+        self.edit = edit
+        self.onSave = onSave
+        self.onCancel = onCancel
+        _comment = State(initialValue: edit.passage.comment)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Comment on this passage").font(.headline).accessibilityAddTraits(.isHeader)
+            ScrollView {
+                Text(edit.passage.quote)
+                    .font(.body)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 180)
+            TextEditor(text: $comment)
+                .font(.body)
+                .focused($focused)
+                .frame(minHeight: 100, maxHeight: 220)
+                .accessibilityLabel("Comment")
+            HStack {
+                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Save") { onSave(comment) }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(minWidth: 280, idealWidth: 420)
+        .onAppear { focused = true }
     }
 }
 

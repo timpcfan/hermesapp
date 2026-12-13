@@ -274,7 +274,9 @@ struct QueuedFollowUp: Identifiable, Equatable {
             return [ActionBubble.label(answer, payload: nil), answer.words].compactMap { $0 }.joined(separator: " · ")
         }
         // Sent with quotes: the row shows them on a line of their own (`queueItemQuoted`).
-        let collapsed = (QuotedReply.parse(text)?.message ?? text).split(whereSeparator: \.isNewline).joined(separator: " ")
+        let quoted = QuotedReply.parse(text)
+        let words = quoted.map { $0.message.isEmpty ? ($0.comments.first { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? "") : $0.message } ?? text
+        let collapsed = words.split(whereSeparator: \.isNewline).joined(separator: " ")
         if !collapsed.isEmpty { return collapsed }
         if let file = files.first {
             return VoiceMessageFile.isVoiceMessage(file.name) ? String(localized: "Voice message") : file.name

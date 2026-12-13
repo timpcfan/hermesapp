@@ -42,7 +42,7 @@ public enum HermesError: Error, Sendable, Equatable, LocalizedError {
         case .gatewayRestarting:
             "Hermes is restarting. Try again in a moment."
         case .requestTooLarge:
-            "That message is too large for Hermes (10 MB limit). Try fewer or smaller images."
+            "That message is too large for Hermes (10 MB limit). Shorten the text or use fewer or smaller images."
         case .server(_, let code, let message):
             // The API server's store refusals carry their bare reason as the message.
             code.flatMap { message == $0 ? Self.storeRefusals[$0] : nil } ?? message ?? "Hermes ran into a problem."

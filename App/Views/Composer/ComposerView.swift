@@ -160,6 +160,15 @@ struct ComposerView: View {
             panel
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop.update($0) }
         }
+        #if os(macOS)
+        .popover(item: $conversation.quoteEdit) { edit in
+            PassageCommentEditor(edit: edit, onSave: { conversation.saveQuote(edit, comment: $0) }, onCancel: { conversation.quoteEdit = nil })
+        }
+        #else
+        .sheet(item: $conversation.quoteEdit) { edit in
+            PassageCommentEditor(edit: edit, onSave: { conversation.saveQuote(edit, comment: $0) }, onCancel: { conversation.quoteEdit = nil })
+        }
+        #endif
         .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4, matching: .images)
         .onChange(of: photoSelection) { _, items in
             guard !items.isEmpty else { return }
@@ -405,9 +414,10 @@ struct ComposerView: View {
                 // Reply with quotes (`replyBar`, `replyQuotes`, `docs/inbox.md` §4).
                 ReplyBar(
                     draft: conversation.replyingTo,
-                    capped: quotesCapped,
+                    capped: true,
                     collapsed: quotesCollapsed,
                     onExpand: { focused.wrappedValue = false },
+                    onEdit: { conversation.quoteEdit = .init(passage: $0, isNew: false) },
                     onRemove: { conversation.removeQuote($0) }
                 )
                 .padding(.horizontal, 12)
@@ -1290,11 +1300,11 @@ private struct TrailingButton: View {
         // A note for a helper; with nothing typed, the button is what it'd be without one.
         if conversation.canSteerHelper { return .send }
         if conversation.isWorking {
-            let hasContent = conversation.hasDraftText || !conversation.attachments.isEmpty || !conversation.files.isEmpty
+            let hasContent = conversation.hasDraftText || conversation.replyingTo.hasComments || !conversation.attachments.isEmpty || !conversation.files.isEmpty
             return hasContent || conversation.draftCommand != nil || conversation.editingQueued != nil ? .send : .stop
         }
         // A file alone is something to send too.
-        if conversation.hasDraftText || !conversation.attachments.isEmpty || !conversation.files.isEmpty || !conversation.skills.isEmpty
+        if conversation.hasDraftText || conversation.replyingTo.hasComments || !conversation.attachments.isEmpty || !conversation.files.isEmpty || !conversation.skills.isEmpty
             || conversation.draftCommand != nil || onVoiceMode == nil { return .send }
         // Stopped with messages waiting: Send sends the first.
         if conversation.canSendQueued || conversation.editingQueued != nil { return .send }

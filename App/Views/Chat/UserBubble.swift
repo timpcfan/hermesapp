@@ -28,8 +28,10 @@ struct UserBubble: View {
 
     /// Every quote, in order, with whose it was when this device remembers.
     private func spokenQuotes(_ quoted: QuotedReply) -> String {
-        quoted.spokenQuotes { QuoteMemory.source(of: $0, chat: quoteActions.chat)?.author }
-            .formatted(.list(type: .and))
+        let quotes = quoted.spokenQuotes { QuoteMemory.source(of: $0, chat: quoteActions.chat)?.author }
+        return quotes.enumerated().map { index, quote in
+            quoted.comments[index].isEmpty ? quote : "\(quote), \(quoted.comments[index])"
+        }.joined(separator: "; ")
     }
 
     /// What the message is made of: kept from when this app sent it, or read from text that
@@ -149,12 +151,17 @@ struct UserBubble: View {
             if let path = entry.voicePath {
                 // A voice message (`voiceMessage`, `docs/voice.md` §2): the transcript is its text.
                 VoiceMessageBubble(entry: entry, path: path, fill: fill)
-            } else if hasText || !parts.skills.isEmpty || !entry.fileNames.isEmpty {
+            } else if hasText || quoted != nil || !parts.skills.isEmpty || !entry.fileNames.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     if let quoted {
-                        ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { _, quote in
+                        ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
                             QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
                                 .padding(.horizontal, -6)
+                            if !quoted.comments[index].isEmpty {
+                                Text(quoted.comments[index])
+                                    .font(Theme.Typography.message)
+                                    .foregroundStyle(Theme.primaryText)
+                            }
                         }
                     }
                     if !parts.skills.isEmpty || !entry.fileNames.isEmpty {
@@ -207,7 +214,7 @@ struct UserBubble: View {
                             quoteActions.reply(.user(entry), String(localized: "You"), parts.plainText)
                         }
                     }
-                    Button("Copy", systemImage: "doc.on.doc") { Pasteboard.copy(parts.plainText) }
+                    Button("Copy", systemImage: "doc.on.doc") { Pasteboard.copy(quoted == nil ? parts.plainText : wholeParts.plainText) }
                     if let conversation, !entry.id.hasPrefix("local-") {
                         if conversation.canBranchFromPoint {
                             Button("Edit and Resend", systemImage: "pencil") { conversation.beginEditing(entry) }
@@ -217,7 +224,7 @@ struct UserBubble: View {
                             Button("Branch from Here", systemImage: "arrow.triangle.branch") { conversation.branch(at: .through(entry.id)) }
                         }
                     }
-                    ShareLink(item: parts.plainText)
+                    ShareLink(item: quoted == nil ? parts.plainText : wholeParts.plainText)
                 }
             }
         }
