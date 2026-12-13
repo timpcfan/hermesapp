@@ -41,8 +41,12 @@ class ReconstructionDraftTests(unittest.TestCase):
         start = workspace.index("        draft = ConversationModel(workspace: self)", workspace.index("    init(bot:"))
         end = workspace.index("        projects = ProjectsModel", start)
         cold_start = workspace[start:end]
+        start = workspace.index("            draftsByProfile = ProfileDraftBook()", workspace.index("    func update("))
+        end = workspace.index("            hasFetchedSessions = false", start)
+        gateway_reset = workspace[start:end]
         program = (STUBS + book + "\nfinal class Probe {\n" + FIELDS + methods
                    + "\nfunc coldStart() { let home = \"home\"\n" + cold_start + "}\n"
+                   + "\nfunc gatewayReset() {\n" + gateway_reset + "}\n"
                    + CHECKS + "\n}\nProbe().run()\n")
         with tempfile.TemporaryDirectory(prefix="draft-probe-", dir=os.environ.get("TMPDIR")) as temp:
             path = Path(temp) / "main.swift"
@@ -89,6 +93,7 @@ FIELDS = r'''
     var profileSessions = ProfileSessions()
     let id = UUID()
     let bot = Bot()
+    var homeProfileName: String { bot.profileName ?? "default" }
     var navigation = Navigation()
     var selectedProfile = "A"
     var preferredNewChatProfile: String? = "A"
@@ -105,6 +110,23 @@ FIELDS = r'''
 '''
 CHECKS = r'''
     func run() {
+        // Run the actual gateway-address reset statements with an existing foreign preference.
+        preferredNewChatProfile = "B"
+        selectedProfile = "B"
+        gatewayReset()
+        let resetOriginal = draft
+        precondition(resetOriginal.newChatProfile == "B")
+        precondition(draftsByProfile["B"] === resetOriginal && draftsByProfile["home"] == nil,
+                     "gateway-reset draft registered under the wrong profile")
+        resetOriginal.draft = "B after gateway reset"
+        selection = .session("B-history")
+        startReconstruction(profile: "B", prompt: "B reset prefill")
+        precondition(availableDrafts.contains { $0 === resetOriginal }, "gateway-reset original absent from B drafts")
+        openDraft(resetOriginal)
+        precondition(draft.draft == "B after gateway reset", "gateway-reset original cannot be reopened")
+        preferredNewChatProfile = nil
+        gatewayReset()
+        precondition(draftsByProfile["home"] === draft, "home fallback missing after gateway reset")
         preferredNewChatProfile = "B"
         selectedProfile = "B"
         coldStart()

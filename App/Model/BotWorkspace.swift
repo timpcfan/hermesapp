@@ -869,7 +869,7 @@ final class BotWorkspace: Identifiable {
             profileSessions.save(gatewayID: id)
             draftsByProfile = ProfileDraftBook()
             draft = ConversationModel(workspace: self)
-            draftsByProfile[homeProfileName] = draft
+            draftsByProfile[ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)] = draft
             hasFetchedSessions = false
             allSessions = []
             workingSince = [:]
