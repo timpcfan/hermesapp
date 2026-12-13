@@ -923,22 +923,22 @@ struct InboxTests {
         let parsed = try #require(QuotedReply.parse(reply.text))
         #expect(parsed.quotes == ["Back off and retry.", "Reopen on wake,\nthen resume.", "Both work."])
         #expect(parsed.message == "Do the first." && parsed.quote == "Back off and retry.")
-        // A fourth block quote is the person's own words: the most a reply quotes is three.
+        // Legacy block quotes are read without a count limit.
         let four = "> a\n\n> b\n\n> c\n\n> d\n\nok"
-        #expect(QuotedReply.parse(four)?.quotes == ["a", "b", "c"])
-        #expect(QuotedReply.parse(four)?.message == "> d\n\nok")
-        // Each quote is trimmed on its own, and a message of quotes alone is not a reply.
+        #expect(QuotedReply.parse(four)?.quotes == ["a", "b", "c", "d"])
+        #expect(QuotedReply.parse(four)?.message == "ok")
+        // Long quotes are kept intact, and a message of quotes alone is not a reply.
         let long = String(repeating: "word ", count: 100)
         let trimmedText = QuotedReply(quotes: [long, "short"], message: "ok").text
         let trimmed = try #require(QuotedReply.parse(trimmedText))
-        #expect(trimmed.quotes[0].count <= QuotedReply.maxQuote + 1 && trimmed.quotes[0].hasSuffix("…") && trimmed.quotes[1] == "short")
+        #expect(trimmed.quotes == [long, "short"])
         #expect(QuotedReply.parse("> a\n\n> b") == nil)
         #expect(QuotedReply.parse("> a\n\n>\n\nok") == nil)
         // A quote followed straight by words, with no blank line, still parses as before.
         #expect(QuotedReply.parse("> a\nok")?.quotes == ["a"] && QuotedReply.parse("> a\nok")?.message == "ok")
     }
 
-    @Test func theReplyBarHoldsUpToThreeQuotesEachOnce() throws {
+    @Test func theReplyBarHoldsMultipleQuotesEachOnce() throws {
         var draft = QuotedReply.Draft()
         #expect(draft.add(author: "Hermes", quote: "  first\n", rowID: "r1") == .added)
         #expect(draft.add(author: "Hermes", quote: "first", rowID: "r1") == .alreadyQuoted)
@@ -946,20 +946,72 @@ struct InboxTests {
         #expect(draft.add(author: "Ada", quote: "first", rowID: "r2") == .added)
         #expect(draft.add(author: "Hermes", quote: " \n ", rowID: "r3") == .empty)
         #expect(draft.add(author: "Hermes", quote: "third", rowID: "r3") == .added)
-        #expect(draft.isFull && !draft.showsLimit)
-        #expect(draft.add(author: "Hermes", quote: "fourth", rowID: "r4") == .full)
-        #expect(draft.count == 3 && draft.showsLimit)
-        #expect(draft.passages.map(\.quote) == ["first", "first", "third"])
-        // Removing one keeps the others in order and takes the limit note away.
+        #expect(!draft.isFull && !draft.showsLimit)
+        #expect(draft.add(author: "Hermes", quote: "fourth", rowID: "r4") == .added)
+        #expect(draft.count == 4 && !draft.showsLimit)
+        #expect(draft.passages.map(\.quote) == ["  first\n", "first", "third", "fourth"])
+        // Removing one keeps the others in order.
         draft.remove(draft.passages[1].id)
-        #expect(draft.passages.map(\.rowID) == ["r1", "r3"] && !draft.showsLimit)
+        #expect(draft.passages.map(\.rowID) == ["r1", "r3", "r4"] && !draft.showsLimit)
         let composed = try #require(draft.compose("Do it."))
-        #expect(composed.text == "> first\n\n> third\n\nDo it.")
+        #expect(QuotedReply.parse(composed.text)?.quotes == ["  first\n", "third", "fourth"])
         #expect(composed.shift == composed.text.utf16.count - "Do it.".utf16.count)
         // Never a message of quotes alone, and no quotes means nothing to compose.
         #expect(draft.compose("  \n") == nil)
         draft.removeAll()
         #expect(draft.isEmpty && draft.compose("Do it.") == nil)
+    }
+
+    @Test func passageCommentsRoundTripAndRestoreWithoutAnOverallMessage() throws {
+        let long = String(repeating: "很长 👨‍👩‍👧‍👦\n", count: 100)
+        let passages = ["same", "same", long, "  > nested\n\n```swift\nlet x = \"\\\"\n```\n", "last\r\nline"]
+        let comments = ["first", "second\n> more", "  ", "\"quoted\" \\ newline\nOverall request:\n", "尾声"]
+        var draft = QuotedReply.Draft()
+        for index in passages.indices {
+            #expect(draft.add(author: "Hermes", quote: passages[index], rowID: index < 2 ? "same-row" : "row-\(index)", comment: comments[index]) == .added)
+        }
+        let ids = draft.passages.map(\.id)
+        #expect(Set(ids).count == passages.count)
+        let composed = try #require(draft.compose(""))
+        let parsed = try #require(QuotedReply.parse(composed.text))
+        #expect(parsed.quotes == passages)
+        #expect(parsed.comments == comments)
+        #expect(parsed.message == "")
+        #expect(composed.shift == composed.text.utf16.count)
+        let opened = QuotedReply.Draft.opening(composed.text, fallbackAuthor: "Hermes") { _ in nil }
+        #expect(opened.draft.passages.map(\.quote) == passages)
+        #expect(opened.draft.passages.map(\.comment) == comments)
+        #expect(opened.draft.compose(opened.message)?.text == composed.text)
+        draft.setComment("edited", for: ids[1])
+        draft.remove(ids[0])
+        #expect(draft.passages.map(\.comment) == ["edited", "  ", comments[3], "尾声"])
+        #expect(draft.passages.map(\.quote) == Array(passages.dropFirst()))
+        #expect(draft.merging(draft).passages == draft.passages)
+        var changed = draft
+        changed.setComment("different edit", for: ids[1])
+        let merged = draft.merging(changed)
+        #expect(merged.passages.count == draft.count + 1)
+        #expect(merged.passages.last?.comment == "different edit")
+        #expect(Set(merged.passages.map(\.id)).count == merged.count)
+    }
+
+    @Test func passageCommentsPreserveOverallTextAndRejectMalformedVersions() throws {
+        let message = "  request 🦐\n> block\nOverall request:\n\n"
+        let reply = QuotedReply(quotes: ["original"], comments: ["change it"], message: message)
+        let parsed = try #require(QuotedReply.parse(reply.text))
+        #expect(parsed == reply)
+        #expect(reply.text.hasSuffix(message))
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2")) == nil)
+        #expect(QuotedReply.parse(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":1,\"unexpected\":true")) == nil)
+        #expect(QuotedReply.parse(String(reply.text.dropLast(message.count + 1))) == nil)
+        let opened = QuotedReply.Draft.opening(reply.text.replacingOccurrences(of: "\"version\":1", with: "\"version\":2"), fallbackAuthor: "Hermes") { _ in nil }
+        #expect(opened.draft.isEmpty)
+        #expect(opened.message.contains("\"version\":2"))
+        var empty = QuotedReply.Draft()
+        empty.add(author: "Hermes", quote: "quote", rowID: "one", comment: " \n")
+        #expect(empty.compose("") == nil)
+        #expect(empty.compose("  ") == nil)
+        #expect(empty.compose("overall") != nil)
     }
 
     @Test func aQueuedMessageOpensWithItsQuotesBackInTheBar() {
@@ -988,15 +1040,15 @@ struct InboxTests {
         stashed.add(author: "Hermes", quote: "no room", rowID: "r4")
         #expect(left.compose("") == nil)
         let merged = left.merging(stashed)
-        #expect(merged.passages.map(\.quote) == ["left behind", "set aside", "also set aside"])
-        // The stash was full too, so "no room" never joined it: nothing is lost, no note.
+        #expect(merged.passages.map(\.quote) == ["left behind", "set aside", "left behind", "also set aside", "no room"])
+        // Distinct identities are retained, even when they contain the same words.
         #expect(!merged.showsLimit)
         // Nothing left in the bar: the set-aside draft comes back as it was.
         let restored = QuotedReply.Draft().merging(stashed)
         #expect(restored.passages == stashed.passages && !restored.showsLimit)
     }
 
-    @Test func aSetAsideQuoteThatFindsTheBarFullShowsTheLimit() {
+    @Test func mergingKeepsAllIndependentQuotes() {
         var bar = QuotedReply.Draft()
         bar.add(author: "Ada", quote: "one", rowID: "r1")
         bar.add(author: "Hermes", quote: "two", rowID: "r2")
@@ -1004,12 +1056,12 @@ struct InboxTests {
         var stashed = QuotedReply.Draft()
         stashed.add(author: "Hermes", quote: "four", rowID: "r4")
         let merged = bar.merging(stashed)
-        #expect(merged.showsLimit)
-        #expect(merged.passages == bar.passages)
-        // A stashed quote already in the full bar is no loss: no note.
+        #expect(!merged.showsLimit)
+        #expect(merged.passages.map(\.quote) == ["one", "two", "three", "four"])
+        // A separately created quote retains its own identity.
         var same = QuotedReply.Draft()
         same.add(author: "Hermes", quote: "two", rowID: "r2")
-        #expect(!bar.merging(same).showsLimit)
+        #expect(bar.merging(same).count == 4)
     }
 
     @Test func eachQuoteInAFullerBarSaysWhereItSits() {
@@ -1147,12 +1199,12 @@ struct InboxTests {
         #expect(QuotedReply.trimmed(Self.selected(reply, from: "the run", through: "Either")) == "the run\nEither")
     }
 
-    @Test func aLongSelectionIsCutAtAWord() {
+    @Test func aLongSelectionIsPreserved() {
         let paragraph = Array(repeating: "retry with backoff", count: 30).joined(separator: " ")
         let words = Self.selected(paragraph + "\n\nAfter.", from: "retry", through: "After.")
         let quote = QuotedReply.Passage(author: "Hermes", quote: words, rowID: "turn-1").quote
-        #expect(quote.count <= QuotedReply.maxQuote + 1 && quote.hasSuffix("…"))
-        #expect(!quote.hasSuffix(" …") && paragraph.hasPrefix(String(quote.dropLast())))
+        #expect(quote == words)
+        #expect(quote.count > QuotedReply.maxQuote)
     }
 
     @Test func selectedWordsJoinTheBarForTheirRow() {

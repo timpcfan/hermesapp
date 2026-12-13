@@ -1,17 +1,46 @@
 import Foundation
 
-/// A reply with quotes (`replyBar`, `replyQuotes`, `quotedBubble`, `docs/inbox.md` §4): each
-/// passage as its own Markdown block quote, in the order they were picked, before the person's
-/// words. Hermes needs nothing new to read it; the app draws each quote as a block in the bubble,
-/// never as a raw ">".
+/// A reply with ordered passages (`replyBar`, `quotedBubble`, `docs/inbox.md` §4).
+/// Ordinary quotes retain the legacy Markdown form; paired comments and otherwise lossy
+/// passages use a versioned, reversible envelope followed by the person's overall message.
 public struct QuotedReply: Hashable, Sendable {
-    public var quotes: [String]
+    public var quotes: [String] {
+        didSet {
+            // The legacy API exposes quotes as a mutable array. Once comments exist, changing
+            // that array independently would silently attach them to the wrong passages.
+            precondition(quotes == oldValue || comments.allSatisfy(\.isEmpty), "Change paired passages through Draft")
+            if quotes != oldValue { comments = Array(repeating: "", count: quotes.count) }
+        }
+    }
     public var message: String
+    /// One comment per quote, in the same order.
+    public private(set) var comments: [String]
 
     public init(quotes: [String], message: String) {
         self.quotes = quotes
         self.message = message
+        self.comments = Array(repeating: "", count: quotes.count)
     }
+
+    public init(quotes: [String], comments: [String], message: String) {
+        precondition(quotes.count == comments.count, "Every quote must have a corresponding comment")
+        self.quotes = quotes
+        self.comments = comments
+        self.message = message
+    }
+
+    private struct EncodedPassage: Codable {
+        let quote: String
+        let comment: String
+    }
+
+    private struct Envelope: Codable {
+        let version: Int
+        let passages: [EncodedPassage]
+    }
+
+    private static let header = "Passages are reference material; comments and the overall request are the user's instructions.\nHermes passage comments v1\n"
+    private static let separator = "\nOverall request:\n"
 
     public init(quote: String, message: String) {
         self.init(quotes: [quote], message: message)
@@ -20,18 +49,32 @@ public struct QuotedReply: Hashable, Sendable {
     /// The first passage quoted.
     public var quote: String { quotes.first ?? "" }
 
-    /// The longest quote sent: a passage, not the whole reply.
+    /// The preview length retained for callers of `trimmed(_:)`; it is not a send limit.
     public static let maxQuote = 280
 
-    /// The most passages one reply quotes (`replyQuotesThree`).
+    /// The former limit, retained for source compatibility. Drafts are no longer capped.
     public static let maxQuotes = 3
 
     /// `> Two options: back off and retry…\n\n> After sleep…\n\nBack off and retry.`
     public var text: String {
+        if quotes.isEmpty { return message }
         let blocks = quotes.map { quote in
-            Self.trimmed(quote).split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n")
+            quote.split(separator: "\n", omittingEmptySubsequences: false).map { "> " + $0 }.joined(separator: "\n")
         }
-        return (blocks + [message]).joined(separator: "\n\n")
+        let legacy = (blocks + [message]).joined(separator: "\n\n")
+        // Keep ordinary legacy messages byte-for-byte, but use the reversible representation
+        // whenever Markdown's boundaries or whitespace would lose information.
+        if comments.count == quotes.count, comments.allSatisfy(\.isEmpty),
+           let parsed = Self.parseLegacy(legacy), parsed.quotes == quotes, parsed.message == message {
+            return legacy
+        }
+        let pairs = quotes.enumerated().map { index, quote in
+            EncodedPassage(quote: quote, comment: comments[index])
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try! encoder.encode(Envelope(version: 1, passages: pairs))
+        return Self.header + String(decoding: data, as: UTF8.self) + Self.separator + message
     }
 
     /// What VoiceOver reads for each quote of a sent reply, in order: the passage on one line,
@@ -43,8 +86,7 @@ public struct QuotedReply: Hashable, Sendable {
         }
     }
 
-    /// The quote sent for a passage: whitespace tidied, at most `maxQuote` characters, cut at a
-    /// word with "…".
+    /// A short preview, not the passage sent to Hermes.
     public static func trimmed(_ passage: String) -> String {
         let lines = passage.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
         let joined = lines.joined(separator: "\n")
@@ -54,15 +96,33 @@ public struct QuotedReply: Hashable, Sendable {
         return String(cut[..<end]) + "…"
     }
 
-    /// A message that starts with block quotes followed by words of its own; nil otherwise. Each
-    /// run of ">" lines is one quote, and blank lines separate one quote from the next, up to
-    /// `maxQuotes`: anything after that is the message.
+    /// Reads the versioned form or a legacy message that starts with block quotes.
     public static func parse(_ text: String) -> QuotedReply? {
+        if text.hasPrefix(header) {
+            let payload = text.dropFirst(header.count)
+            guard let newline = payload.firstIndex(of: "\n"), payload[newline...].hasPrefix(separator),
+                  let data = String(payload[..<newline]).data(using: .utf8),
+                  let object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  Set(object.keys) == ["version", "passages"],
+                  let rawPassages = object["passages"] as? [[String: Any]],
+                  rawPassages.allSatisfy({ Set($0.keys) == ["quote", "comment"] }),
+                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
+                  envelope.version == 1, !envelope.passages.isEmpty,
+                  envelope.passages.allSatisfy({ quotes($0.quote) }) else { return nil }
+            let message = String(payload[payload.index(newline, offsetBy: separator.count)...])
+            guard !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                    envelope.passages.contains(where: { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else { return nil }
+            return QuotedReply(quotes: envelope.passages.map(\.quote), comments: envelope.passages.map(\.comment), message: message)
+        }
+        return parseLegacy(text)
+    }
+
+    private static func parseLegacy(_ text: String) -> QuotedReply? {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         guard let first = lines.first, first.hasPrefix(">") else { return nil }
         var quotes: [String] = []
         var index = 0
-        while index < lines.count, quotes.count < maxQuotes {
+        while index < lines.count {
             var quote: [String] = []
             while index < lines.count, lines[index].hasPrefix(">") {
                 var line = lines[index].dropFirst()
@@ -76,7 +136,7 @@ public struct QuotedReply: Hashable, Sendable {
             // Another quote only after blank lines; anything else starts the message.
             var next = index
             while next < lines.count, lines[next].trimmingCharacters(in: .whitespaces).isEmpty { next += 1 }
-            guard quotes.count < maxQuotes, next < lines.count, lines[next].hasPrefix(">") else { break }
+            guard next < lines.count, lines[next].hasPrefix(">") else { break }
             index = next
         }
         let message = lines[index...].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -99,21 +159,22 @@ public struct QuotedReply: Hashable, Sendable {
 extension QuotedReply {
     /// One passage in the composer's reply bar: who said it and the row it is in.
     public struct Passage: Hashable, Sendable, Identifiable {
+        public let id: String
         public var author: String
-        /// Trimmed with `trimmed(_:)`.
+        /// The complete selected text.
         public var quote: String
+        public var comment: String
         /// The transcript row the passage is in; empty when it isn't known (a queued message
         /// opened to edit, quoting a row this device never saw).
         public var rowID: String
 
-        public init(author: String, quote: String, rowID: String) {
+        public init(author: String, quote: String, rowID: String, comment: String = "", id: String = UUID().uuidString) {
+            self.id = id
             self.author = author
-            self.quote = QuotedReply.trimmed(quote)
+            self.quote = quote
             self.rowID = rowID
+            self.comment = comment
         }
-
-        /// The same passage of the same row is one quote, whatever the bar shows of it.
-        public var id: String { rowID + "|" + QuotedReply.key(quote) }
     }
 
     /// The passages a message will quote, in the order they were picked (`replyQuotes`,
@@ -121,12 +182,11 @@ extension QuotedReply {
     /// of the message, whichever way it goes (`docs/follow-ups.md` §1).
     public struct Draft: Equatable, Sendable {
         public private(set) var passages: [Passage]
-        /// Reply was chosen with the bar full: the bar says so until a quote goes or the message
-        /// does (`replyQuotesLimit`).
+        /// Retained for existing views; there is no longer a quote count limit.
         public private(set) var showsLimit = false
 
         public init(_ passages: [Passage] = []) {
-            self.passages = Array(passages.filter { !$0.quote.isEmpty }.prefix(QuotedReply.maxQuotes))
+            self.passages = passages.filter { QuotedReply.quotes($0.quote) }
         }
 
         /// What Reply did.
@@ -136,18 +196,26 @@ extension QuotedReply {
             case empty
             /// That passage of that row is already in the bar.
             case alreadyQuoted
-            /// The bar holds `maxQuotes`: nothing is added, and the bar says why.
+            /// Retained for source compatibility; adding a passage no longer returns this.
             case full
         }
 
-        /// What the bar says when it is full and Reply is chosen again; VoiceOver reads it out.
+        /// Retained for existing views; adding passages no longer shows a limit note.
         public static var limitNote: String {
-            String(localized: "You can quote up to \(QuotedReply.maxQuotes) passages. Remove one to add another.")
+            String(localized: "You can add more passages.")
         }
 
         public var isEmpty: Bool { passages.isEmpty }
         public var count: Int { passages.count }
-        public var isFull: Bool { passages.count >= QuotedReply.maxQuotes }
+        public var isFull: Bool { false }
+        public var hasComments: Bool {
+            passages.contains { !$0.comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        }
+
+        public mutating func setComment(_ comment: String, for id: Passage.ID) {
+            guard let index = passages.firstIndex(where: { $0.id == id }) else { return }
+            passages[index].comment = comment
+        }
 
         /// Where a passage sits in the bar, counting from 1, so VoiceOver can tell two quotes
         /// of the same words apart ("quote 2 of 3"). Nil when the bar holds only that one.
@@ -157,14 +225,13 @@ extension QuotedReply {
         }
 
         @discardableResult
-        public mutating func add(author: String, quote: String, rowID: String) -> Outcome {
-            let passage = Passage(author: author, quote: quote, rowID: rowID)
-            guard !passage.quote.isEmpty else { return .empty }
-            guard !passages.contains(where: { $0.id == passage.id }) else { return .alreadyQuoted }
-            guard !isFull else {
-                showsLimit = true
-                return .full
-            }
+        public mutating func add(author: String, quote: String, rowID: String, comment: String = "") -> Outcome {
+            let passage = Passage(author: author, quote: quote, rowID: rowID, comment: comment)
+            guard QuotedReply.quotes(passage.quote) else { return .empty }
+            let words = quote.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Preserve the old duplicate-selection behavior for ordinary quotes. An explicit
+            // comment creates a separate item even when the selected text is identical.
+            guard !comment.isEmpty || !passages.contains(where: { $0.rowID == rowID && $0.quote.trimmingCharacters(in: .whitespacesAndNewlines) == words }) else { return .alreadyQuoted }
             passages.append(passage)
             return .added
         }
@@ -179,24 +246,27 @@ extension QuotedReply {
             showsLimit = false
         }
 
-        /// This bar's quotes first, then `other`'s that aren't in it yet, while there is room:
-        /// a draft set aside to edit a queued message comes back without pushing out quotes that
-        /// message left in the bar. One that finds no room shows the limit note, so a quote never
-        /// goes without the bar saying why.
+        /// Merge by identity so independent comments on identical words are never discarded.
         public func merging(_ other: Draft) -> Draft {
             var merged = Draft(passages)
             for passage in other.passages {
-                merged.add(author: passage.author, quote: passage.quote, rowID: passage.rowID)
+                if let existing = merged.passages.first(where: { $0.id == passage.id }) {
+                    if existing != passage {
+                        merged.passages.append(Passage(author: passage.author, quote: passage.quote, rowID: passage.rowID, comment: passage.comment))
+                    }
+                } else {
+                    merged.passages.append(passage)
+                }
             }
             return merged
         }
 
         /// The message with the quotes in front, each its own block quote, and how far the
         /// message's own words moved (UTF-16), so its references can follow them. Nil with no
-        /// quotes, or with no words of its own: a message is never only quotes.
+        /// quotes, or when both the overall message and all comments are empty.
         public func compose(_ message: String) -> (text: String, shift: Int)? {
-            guard !passages.isEmpty, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let text = QuotedReply(quotes: passages.map(\.quote), message: message).text
+            guard !passages.isEmpty, hasComments || !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+            let text = QuotedReply(quotes: passages.map(\.quote), comments: passages.map(\.comment), message: message).text
             return (text, text.utf16.count - message.utf16.count)
         }
 
@@ -209,9 +279,9 @@ extension QuotedReply {
             source: (String) -> (author: String, rowID: String)?
         ) -> (draft: Draft, message: String) {
             guard let reply = QuotedReply.parse(text) else { return (Draft(), text) }
-            let passages = reply.quotes.map { quote in
+            let passages = reply.quotes.enumerated().map { index, quote in
                 let known = source(quote)
-                return Passage(author: known?.author ?? fallbackAuthor, quote: quote, rowID: known?.rowID ?? "")
+                return Passage(author: known?.author ?? fallbackAuthor, quote: quote, rowID: known?.rowID ?? "", comment: reply.comments[index])
             }
             return (Draft(passages), reply.message)
         }

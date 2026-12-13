@@ -493,7 +493,7 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
     the words selects them in place ([chat.md](chat.md) §3), and Reply comes first in the edit
     menu, before Copy and the system's items, for a selection that isn't only spaces. Reply quotes
     the selected words from that reply, clears the selection and puts the cursor in the composer;
-    selecting more and choosing Reply again adds another quote, up to three. A streaming reply and
+    selecting more and choosing Reply again adds another quote. A streaming reply and
     your own messages aren't selectable in place: their long press opens the message menu, as a
     long press off the words does (a code block, a table, an image, the margin) and as "…" and
     VoiceOver's actions do. Select Text and Reply to Words… stay in that menu.
@@ -512,25 +512,27 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   the chat counts a row as visible only once 40% of it shows, so a tall reply read near its top
   would otherwise count as off screen. At the end of the chat, the bar's own height lifts the last
   lines by that much.
-- **Several quotes:** each Reply adds a passage to the bar, up to three, in the order they were
+- **Several quotes:** each Reply adds a passage to the bar, in the order they were
   picked (`QuotedReply.Draft`, `replyQuotes`). The same passage of the same message is added once
-  (it flashes again). Two or three show under "Replying with N quotes", each with its own ✕; on a
+  (it flashes again). Several show under "Replying with N quotes", each with its own ✕; on a
   short iPhone screen the list stops at 120 points and scrolls, and iPhone landscape with the
-  keyboard up shows only the head. With three in the bar, Reply adds nothing and the bar says "You
-  can quote up to 3 passages. Remove one to add another." (`replyQuotesLimit`) until one is
-  removed. The bar says the same when a draft set aside to edit a queued message comes back to a
-  bar with no room for all its quotes.
-- **Sent:** each quote as its own `> quote` lines, in order, each followed by a blank line, then
-  your words (`QuotedReply`, at most 280 characters per quote). Quotes go only with words of
+  keyboard up shows only the head.
+- **Sent:** ordinary quotes go as `> quote` lines, in order, each followed by a blank line, then
+  your words. Complete selected text is kept; where block quotes would not round-trip without loss,
+  `QuotedReply` uses a versioned JSON envelope followed by the overall message. Quotes go only with words of
   your own: without them they stay in the bar. Every way a message goes takes the bar's quotes
   and empties it: Send, and while Hermes works Steer, Redirect, Send Next, Ask Aside and Run in
   Background, and a queued message edited and sent again ([follow-ups.md](follow-ups.md) §1).
   Hermes needs nothing new.
 - **Shown:** leading block quotes are drawn as quote blocks (`QuotedBlock`), one per quote, never
-  as ">". Up to three leading block quotes separated by blank lines are read as quotes, so a
+  as ">". Leading block quotes separated by blank lines are read as quotes, so a
   message whose own words open with a block quote shows it as one more quote block. This device remembers each quote's author and row by a hash of the quote
   (`QuoteMemory`); tapping one goes back to its passage. Elsewhere the quotes show without an
   author.
+
+The data model also stores an independent comment per passage in the versioned envelope, including
+when the overall message is empty. The composer, sending routes, and transcript have not yet been
+connected to that comment feature; model support alone does not make comments usable in the app.
 
 ### Mac
 
@@ -718,10 +720,9 @@ loading rows while it's open and loading.
   it.". The count rolls to its new value; with Reduce Motion it just changes.
 - The open chat's activity line is announced at most every 10 s, never the words as they stream.
 - With one quote the reply bar reads "Replying to Hermes", then the passage, and its ✕ reads
-  "Stop replying". With two or three its head is a heading ("Replying with 2 quotes"), and each
+  "Stop replying". With several its head is a heading ("Replying with 2 quotes"), and each
   quote says where it sits, so the same words twice can be told apart: "Quote 2 of 3, from
-  Hermes: the passage" and "Remove quote 2 of 3, from Hermes: the passage". The limit note reads
-  as one line, and a Reply refused for the limit announces it. A sent bubble reads every quote in
+  Hermes: the passage" and "Remove quote 2 of 3, from Hermes: the passage". A sent bubble reads every quote in
   order, with whose it was when this device knows: "You, quoting Hermes, “the first passage” and
   “the second”: your words".
 - On the Mac, the list of the mode that isn't shown (§5) is out of reach: its scroll view is
@@ -793,8 +794,8 @@ region, `snooze.py`, or `--no-snooze` without its plugin) and a real Hermes:
 - On the Mac, a sideways scroll on a reply scrolls the chat like any other scroll, and a mouse
   drag over a reply selects its words: neither quotes it. Reply and Reply to Words… in the
   message's menu, the Reply beside a selection and ⇧⌘R do.
-- Reply to three messages: the bar says "Replying with 3 quotes"; a fourth Reply shows the limit
-  note, and ✕ on one removes only that one. Sent, the bubble shows the quotes in the order picked,
+- Reply to four messages: the bar says "Replying with 4 quotes", and ✕ on one removes only that
+  one. Sent, the bubble shows the quotes in the order picked,
   each jumping back to its own passage. While a turn runs ("approve", "slow"), quote and send
   with each mode: the bar empties every time, and the queued row, the steer bubble, the aside and
   the background bubble carry the quotes.
