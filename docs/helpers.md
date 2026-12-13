@@ -32,18 +32,20 @@ Hermes names come from the gateway source: `tui_gateway/contracts/events.py`
 | Live line, tools | `subagent.tool`, `subagent.progress` | `tool_name`, `tool_preview`, `tool_count` |
 | Thinking | `subagent.thinking` | `text`; a running row's live line when no tool is running, and part of the saved tree |
 | Finished | `subagent.complete` | `status` (completed / failed / error / timeout / interrupted), `summary`, `text` (the reason when it failed), `duration_seconds`, `input_tokens`, `output_tokens`, `reasoning_tokens`, `api_calls`, `files_read`, `files_written`, `output_tail[]` (`tool`, `preview`, `is_error`) |
-| Snapshot on open or resume | `subagent.list {session_id}` | `subagents[]`: live helpers (`status`, `started_at`, `tool_count`, `last_tool`, `accepting_steer`); `delegations[]`: failed background delegations of the last day (`delegation_id`, `task_index`, `goal`, `status`, `error`, `dispatched_at`, `completed_at`) |
-| Sidebar live-work counts | `subagent.roster {profile}` | `sessions[]` (`session_id`, `subagents`, `background`): per-conversation counts of running top-level helpers and background processes in one profile, polled by `LiveActivity` (`LiveWorkRoster`) without an attached session |
-| Live transcript | `subagent.tail {session_id, subagent_id}` | `available`, `text` (the last 16 KB, may start mid-line), `truncated`. Polled every 2 s while a live helper's detail is open |
-| Stop or cancel one | `subagent.interrupt {session_id, subagent_id}` | `found: false` means it had already finished: the app says "It had already finished." |
-| Steer one | `subagent.steer {session_id, subagent_id, text}` | `status`: `queued` or `rejected` (§4) |
+| Snapshot on open, resume, and live poll | `subagent.list {session_id, profile?}` | `subagents[]`: live helpers (`status`, `started_at`, `tool_count`, `last_tool`, `accepting_steer`); `delegations[]`: failed background delegations of the last day (`delegation_id`, `task_index`, `goal`, `status`, `error`, `dispatched_at`, `completed_at`). Polled every 5 s while any helper is live and the chat is on screen (every 30 s off-screen while the app is in use), in Bot Chats too, so a lost `subagent.complete` still converges |
+| Sidebar live-work counts | `subagent.roster {profile}` | `sessions[]` (`session_id`, `subagents`, `background`): per-conversation counts of running top-level helpers and background processes in one profile, polled by `LiveActivity` (`LiveWorkRoster`) without an attached session; a fresh lower count also prompts an attached chat to reconcile |
+| Live transcript | `subagent.tail {session_id, subagent_id, profile?}` | `available`, `text` (the last 16 KB, may start mid-line), `truncated`. Polled every 2 s while a live helper's detail is open |
+| Stop or cancel one | `subagent.interrupt {session_id, subagent_id, profile?}` | `found: false` means it had already finished: the app says "It had already finished.", marks it finished unseen, and reconciles `subagent.list` |
+| Steer one | `subagent.steer {session_id, subagent_id, text, profile?}` | `status`: `queued` or `rejected` (§4) |
 | Pause new helpers | `delegation.pause {paused}`, `delegation.status` | `paused`, `max_concurrent_children` (default 10), `max_spawn_depth`, `active[]` |
 | A finished run | `spawn_tree.save`, `spawn_tree.list {session_id, limit: 50}`, `spawn_tree.load {path}` | §1.2 |
 
-`session_id` in `subagent.*` calls is the parent's **runtime** session, and the socket that owns
-it must make the call (4001 "session not found or not owned by this transport" otherwise).
-`delegation.*` and `spawn_tree.*` are gateway-wide and take no profile. Unknown parameters are
-rejected (4000). A gateway without `subagent.list` (-32601) simply has no snapshot.
+`session_id` in `subagent.*` calls is the parent's **runtime** session, and on multiplexed Session
+Authority gateways `profile` routes the call to that Bot's authority (falling back without
+`profile` if an older gateway rejects it with 4000). Reconciling covers all teams in the chat even
+when reconnects or compression rotations mint a new `runtimeSessionID`. `delegation.*` and
+`spawn_tree.*` are gateway-wide and take no profile. A gateway without `subagent.list` (-32601)
+simply has no snapshot.
 
 **Waiting:** a helper the delegation named that hasn't started yet, usually because
 `max_concurrent_children` are already running, shows "Waiting for a free slot".
