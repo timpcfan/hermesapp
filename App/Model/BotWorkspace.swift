@@ -792,7 +792,7 @@ final class BotWorkspace: Identifiable {
         profileSessions = ProfileSessionMemory.load(gatewayID: bot.id)
         railHiddenProfiles = HiddenProfiles.load(gatewayID: bot.id)
         draft = ConversationModel(workspace: self)
-        draftsByProfile[home] = draft
+        draftsByProfile[ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)] = draft
         projects = ProjectsModel(workspace: self)
         settled = SettledChats(workspace: self)
         snoozed = SnoozedChats(workspace: self)

@@ -38,7 +38,12 @@ class ReconstructionDraftTests(unittest.TestCase):
         self.assertIn('workspace.availableDrafts', view)
         self.assertIn('workspace.openDraft(item)', view)
         self.assertIn('chat.drafts', view)
-        program = STUBS + book + "\nfinal class Probe {\n" + FIELDS + methods + "\n" + CHECKS + "\n}\nProbe().run()\n"
+        start = workspace.index("        draft = ConversationModel(workspace: self)", workspace.index("    init(bot:"))
+        end = workspace.index("        projects = ProjectsModel", start)
+        cold_start = workspace[start:end]
+        program = (STUBS + book + "\nfinal class Probe {\n" + FIELDS + methods
+                   + "\nfunc coldStart() { let home = \"home\"\n" + cold_start + "}\n"
+                   + CHECKS + "\n}\nProbe().run()\n")
         with tempfile.TemporaryDirectory(prefix="draft-probe-", dir=os.environ.get("TMPDIR")) as temp:
             path = Path(temp) / "main.swift"
             path.write_text(program)
@@ -56,7 +61,7 @@ final class ConversationModel {
     var pendingUser: String? = nil
     var sessionID: String? = nil
     init(_ text: String) { draft = text }
-    init(workspace: Probe) { draft = "" }
+    init(workspace: Probe) { draft = ""; newChatProfile = workspace.preferredNewChatProfile }
     func sendMessage(_ text: String) { fatalError("prefill sent a message") }
 }
 enum Selection: Equatable { case session(String) }
@@ -86,6 +91,7 @@ FIELDS = r'''
     let bot = Bot()
     var navigation = Navigation()
     var selectedProfile = "A"
+    var preferredNewChatProfile: String? = "A"
     var waitingChats: [WaitingChat] = []
     var conversations: [String: ConversationModel] = [:]
     var conversationAskedAt: [String: Date] = [:]
@@ -99,6 +105,20 @@ FIELDS = r'''
 '''
 CHECKS = r'''
     func run() {
+        preferredNewChatProfile = "B"
+        selectedProfile = "B"
+        coldStart()
+        let restored = draft
+        restored.draft = "B cold-start original"
+        selection = .session("B-history")
+        startReconstruction(profile: "B", prompt: "B prefill")
+        precondition(availableDrafts.contains { $0 === restored }, "cold-start original absent from B drafts")
+        openDraft(restored)
+        precondition(draft.draft == "B cold-start original", "cold-start original cannot be reopened")
+        draftsByProfile = ProfileDraftBook<ConversationModel>()
+        preferredNewChatProfile = "A"
+        selection = nil
+        selectedProfile = "A"
         let original = ConversationModel("A original")
         let other = ConversationModel("B original")
         other.newChatProfile = "B"

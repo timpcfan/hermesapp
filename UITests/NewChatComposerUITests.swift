@@ -11,6 +11,67 @@ final class NewChatComposerUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// The restored new-chat profile can differ from the gateway's home profile.
+    @MainActor
+    func testColdRestoredProfileKeepsOriginalDraftWhenReconstructing() throws {
+        var app = launch(["-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"])
+        if app.textViews.firstMatch.waitForExistence(timeout: 3) {
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
+        let rail = app.buttons.matching(NSPredicate(format: "label == 'researcher' OR label BEGINSWITH 'researcher,'")).firstMatch
+        XCTAssertTrue(rail.waitForExistence(timeout: 60))
+        rail.tap()
+        let compose = app.tabBars.buttons.matching(NSPredicate(format: "label BEGINSWITH 'New Chat'")).firstMatch
+        XCTAssertTrue(compose.waitForExistence(timeout: 15))
+        compose.tap()
+        let menuChoice = app.buttons["newChat.profile.researcher"].firstMatch
+        if menuChoice.waitForExistence(timeout: 3) { menuChoice.tap() }
+        let history = "Cold Profile History"
+        let first = try composerField(in: app)
+        first.tap()
+        first.typeText(history)
+        app.buttons["Send"].firstMatch.tap()
+        XCTAssertTrue(app.buttons["More"].firstMatch.waitForExistence(timeout: 60))
+        XCTAssertTrue(app.buttons["Stop"].firstMatch.waitForNonExistence(timeout: 60))
+        let pencil = app.buttons["New chat"].firstMatch
+        XCTAssertTrue(pencil.waitForExistence(timeout: 15))
+        pencil.tap()
+        let researcher = app.buttons["newChat.profile.researcher"].firstMatch
+        if researcher.waitForExistence(timeout: 3) { researcher.tap() }
+        XCTAssertTrue(chatHeader(in: app).waitForExistence(timeout: 15))
+        try expect(timeout: 15, "new chat did not choose researcher") { chatHeader(in: app).label.contains("researcher") }
+        app.terminate()
+
+        app = launch(["-AppleLanguages", "(en-US)", "-AppleLocale", "en_US", "-HERMES_OPEN", "draft"])
+        defer { app.terminate() }
+        let field = try composerField(in: app)
+        try expect(timeout: 15, "cold-start draft is not in researcher") { chatHeader(in: app).label.contains("researcher") }
+        field.tap()
+        field.typeText("B-COLD-ORIGINAL")
+        let drawer = app.buttons["Show sidebar"].firstMatch
+        if drawer.exists { drawer.tap() } else { app.navigationBars.buttons.element(boundBy: 0).tap() }
+        // The mock labels its newly created researcher sessions Untitled until renamed.
+        let row = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Untitled, desktop · researcher'")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 30))
+        row.tap()
+        try waitForSent(history, in: app)
+        let more = app.buttons["More"].firstMatch
+        XCTAssertTrue(more.waitForExistence(timeout: 30))
+        more.tap()
+        let action = app.buttons["Reconstruct chat from here"].firstMatch
+        XCTAssertTrue(action.waitForExistence(timeout: 15))
+        XCTAssertTrue(action.isEnabled)
+        action.tap()
+        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("来源会话："))
+        let drafts = app.buttons["chat.drafts"].firstMatch
+        XCTAssertTrue(drafts.waitForExistence(timeout: 15))
+        drafts.tap()
+        let original = app.buttons.matching(NSPredicate(format: "label CONTAINS 'B-COLD-ORIGINAL'")).firstMatch
+        XCTAssertTrue(original.waitForExistence(timeout: 15))
+        original.tap()
+        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("B-COLD-ORIGINAL"))
+    }
+
     @MainActor
     func testReconstructionPrefillsAndDraftsCanBeReopened() throws {
         let app = launch(["-HERMES_SEND", "hello there"])

@@ -51,6 +51,8 @@ struct RootView: View {
                         }
                         // `-HERMES_OPEN tasks|skills|learned|bot:<name>` opens a page (screenshots).
                         switch UserDefaults.standard.string(forKey: "HERMES_OPEN") {
+                        // UI tests can show the restored draft without creating or registering another one.
+                        case "draft": workspace.showSelection()
                         case "tasks": workspace.openPanel(.tasks)
                         case "skills": workspace.openPanel(.skills)
                         case "learned":
