@@ -135,6 +135,23 @@ public struct ProcessTracker: Equatable, Sendable {
     public private(set) var hasListed = false
     /// Calls that started processes, by process id, kept for processes not seen yet.
     private var links: [String: Link] = [:]
+    /// Processes created solely from `agent.terminal.output` that have never been confirmed by
+    /// `process.list` or a `tool.complete` link. Giving them `unconfirmedMissThreshold` consecutive
+    /// successful list misses avoids killing a just-started process on an in-flight older list while
+    /// still guaranteeing bounded convergence.
+    private var eventOnlyUnconfirmed: Set<String> = []
+    private var unconfirmedMisses: [String: Int] = [:]
+
+    /// Consecutive successful `process.list` responses omitting an event-only unconfirmed process
+    /// before marking it `.ended`.
+    public static let unconfirmedMissThreshold = 2
+
+    /// True when at least one running process was created solely from output events and has never
+    /// been confirmed by `process.list` yet (so the caller should follow up promptly rather than
+    /// waiting out an off-screen interval).
+    public var hasUnconfirmedRunning: Bool {
+        processes.contains { $0.isRunning && eventOnlyUnconfirmed.contains($0.id) }
+    }
 
     struct Link: Equatable, Sendable {
         var turnID: String?
@@ -173,6 +190,10 @@ public struct ProcessTracker: Equatable, Sendable {
         apply(links[id], to: &process, botName: { _ in nil })
         process.output.append(chunk)
         processes.append(process)
+        if links[id] == nil {
+            eventOnlyUnconfirmed.insert(id)
+            unconfirmedMisses[id] = 0
+        }
         return true
     }
 
@@ -189,6 +210,8 @@ public struct ProcessTracker: Equatable, Sendable {
             guard let id = row["session_id"]?.stringValue ?? row["process_id"]?.stringValue ?? row["id"]?.stringValue,
                   !id.isEmpty, !cleared.contains(id) else { continue }
             listed.insert(id)
+            eventOnlyUnconfirmed.remove(id)
+            unconfirmedMisses.removeValue(forKey: id)
             let index: Int
             let wasRunning: Bool
             if let found = processes.firstIndex(where: { $0.id == id }) {
@@ -207,21 +230,103 @@ public struct ProcessTracker: Equatable, Sendable {
             }
         }
         for index in processes.indices where !listed.contains(processes[index].id) && processes[index].isRunning {
+            let id = processes[index].id
+            if eventOnlyUnconfirmed.contains(id), !processes[index].isStopping {
+                let misses = (unconfirmedMisses[id] ?? 0) + 1
+                if misses < Self.unconfirmedMissThreshold {
+                    unconfirmedMisses[id] = misses
+                    continue
+                }
+            }
+            eventOnlyUnconfirmed.remove(id)
+            unconfirmedMisses.removeValue(forKey: id)
             processes[index].state = processes[index].isStopping ? .stopped : .ended
             processes[index].isStopping = false
             processes[index].finishedAt = processes[index].finishedAt ?? now
-            endings.append(Ending(id: processes[index].id, state: processes[index].state))
+            endings.append(Ending(id: id, state: processes[index].state))
         }
         hasListed = true
         return endings
     }
 
+    /// Reconciles every locally running process as ended when the gateway authoritatively reports
+    /// that the session is gone or no longer owns any running processes (e.g., after a gateway
+    /// restart or unrecoverable `not_found` after re-attach).
+    @discardableResult
+    public mutating func settleAfterSessionLost(now: Date = .now) -> [Ending] {
+        var endings: [Ending] = []
+        for index in processes.indices where processes[index].isRunning {
+            let id = processes[index].id
+            eventOnlyUnconfirmed.remove(id)
+            unconfirmedMisses.removeValue(forKey: id)
+            processes[index].state = processes[index].isStopping ? .stopped : .ended
+            processes[index].isStopping = false
+            processes[index].finishedAt = processes[index].finishedAt ?? now
+            endings.append(Ending(id: id, state: processes[index].state))
+        }
+        return endings
+    }
+
+    /// Applies an immediate terminal result from `process.kill` (`killed`, `already_exited`, or a
+    /// `process_not_found` refusal) so Stop doesn't bounce back to Running while waiting on a poll.
+    @discardableResult
+    public mutating func applyKillOutcome(_ id: String, result: JSONValue?, notFound: Bool = false,
+                                          now: Date = .now) -> Ending? {
+        guard let index = processes.firstIndex(where: { $0.id == id }) else { return nil }
+        let wasRunning = processes[index].isRunning
+        if notFound {
+            eventOnlyUnconfirmed.remove(id)
+            unconfirmedMisses.removeValue(forKey: id)
+            processes[index].state = processes[index].isStopping ? .stopped : .ended
+            processes[index].isStopping = false
+            processes[index].finishedAt = processes[index].finishedAt ?? now
+            return wasRunning ? Ending(id: id, state: processes[index].state) : nil
+        }
+        guard let status = result?["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              status == "killed" || status == "already_exited" || status == "not_found" else { return nil }
+        eventOnlyUnconfirmed.remove(id)
+        unconfirmedMisses.removeValue(forKey: id)
+        processes[index].isStopping = false
+        if let code = result?["exit_code"]?.truncatedIntValue { processes[index].exitCode = code }
+        let reason = result?["completion_reason"]?.stringValue
+        if let reason, !reason.isEmpty { processes[index].completionReason = reason }
+        processes[index].finishedAt = processes[index].finishedAt ?? now
+        if status == "killed" || reason == "killed" {
+            processes[index].state = .stopped
+        } else if status == "not_found" {
+            processes[index].state = .ended
+        } else {
+            let resolvedReason = reason?.lowercased()
+            if resolvedReason == "lost" || resolvedReason == "failed_start" {
+                processes[index].state = .failed
+            } else {
+                processes[index].state = (processes[index].exitCode ?? 0) == 0 ? .finished : .failed
+            }
+        }
+        return wasRunning && !processes[index].isRunning ? Ending(id: id, state: processes[index].state) : nil
+    }
+
+    private static let runningStatusWords: Set<String> = [
+        "running", "active", "started", "alive", "in_progress", "pending", "queued",
+    ]
+    private static let stoppedStatusWords: Set<String> = [
+        "killed", "stopped", "cancelled", "canceled", "terminated",
+    ]
+    private static let failedStatusWords: Set<String> = [
+        "failed", "error", "lost", "failed_start", "dead", "timeout", "timed_out", "crashed",
+    ]
+
     static func update(_ process: inout BackgroundProcess, from row: JSONValue, now: Date, botName: (String) -> String?) {
         if let command = row["command"]?.stringValue ?? row["cmd"]?.stringValue {
             process.setCommand(command, botName: botName)
         }
-        // Whole seconds: kept unless it moved, so times and the chip don't jitter between looks.
-        if let uptime = row["uptime_seconds"]?.doubleValue {
+        // Session Authority (`gateway/session_ancillary.py`) sends `started_epoch` with no
+        // `uptime_seconds`; legacy `tui_gateway` sends `uptime_seconds`. Prefer `started_epoch`
+        // when present so network latency never jitters the start time.
+        if let epoch = row["started_epoch"]?.doubleValue, epoch > 0 {
+            let started = Date(timeIntervalSince1970: epoch)
+            if process.startedAt.map({ abs($0.timeIntervalSince(started)) > 2 }) ?? true { process.startedAt = started }
+        } else if let uptime = row["uptime_seconds"]?.doubleValue {
             let started = now.addingTimeInterval(-uptime)
             if process.startedAt.map({ abs($0.timeIntervalSince(started)) > 2 }) ?? true { process.startedAt = started }
         }
@@ -232,7 +337,26 @@ public struct ProcessTracker: Equatable, Sendable {
         if process.output.text.isEmpty, let tail = row["output_tail"]?.stringValue ?? row["output_preview"]?.stringValue {
             process.output = ProcessOutput(cleaning: tail)
         }
-        guard row["status"]?.stringValue == "exited" else {
+        let rawStatus = row["status"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let code = row["exit_code"]?.truncatedIntValue
+        let reason = row["completion_reason"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nonEmptyReason = (reason?.isEmpty == false) ? reason : nil
+        let exitedAtEpoch = row["exited_at"]?.doubleValue
+        let hasExitedAt = (exitedAtEpoch ?? 0) > 0
+        let hasExplicitExitBool = row["exited"]?.boolValue == true || row["running"]?.boolValue == false
+        let hasExitEvidence = hasExitedAt || code != nil || nonEmptyReason != nil || hasExplicitExitBool
+        let isExplicitRunning = rawStatus.map { Self.runningStatusWords.contains($0) } ?? false
+        let isTerminal: Bool
+        if let rawStatus, !rawStatus.isEmpty {
+            // Any status outside the known running words (e.g. "exited", "completed", "killed",
+            // "failed", "stopped", "lost") is terminal; even a "running" label yields to explicit
+            // exit metadata (`exited_at` / `exit_code` / `completion_reason`).
+            isTerminal = !isExplicitRunning || hasExitEvidence
+        } else {
+            // Missing status: treat as terminal whenever exit evidence is present.
+            isTerminal = hasExitEvidence
+        }
+        guard isTerminal else {
             // Listed as running after an earlier list missed it: it runs. (An exit is final: a
             // stale list that still says running doesn't undo one.)
             if process.state == .ended {
@@ -241,22 +365,24 @@ public struct ProcessTracker: Equatable, Sendable {
             }
             return
         }
-        let code = row["exit_code"]?.truncatedIntValue
-        let reason = row["completion_reason"]?.stringValue
         process.exitCode = code
-        process.completionReason = reason
+        process.completionReason = nonEmptyReason
         process.isStopping = false
         // Hermes writes 0 while it doesn't know yet (a failed start, the moment between exit and
         // its move to finished).
-        if let exited = row["exited_at"]?.doubleValue, exited > 0 {
-            process.finishedAt = Date(timeIntervalSince1970: exited)
+        if let exitedAtEpoch, exitedAtEpoch > 0 {
+            process.finishedAt = Date(timeIntervalSince1970: exitedAtEpoch)
         } else if process.finishedAt == nil {
             process.finishedAt = now
         }
-        switch reason {
-        case "killed": process.state = .stopped
-        case "lost", "failed_start": process.state = .failed
-        default: process.state = (code ?? 0) == 0 ? .finished : .failed
+        let lowerReason = nonEmptyReason?.lowercased()
+        if lowerReason == "killed" || rawStatus.map(Self.stoppedStatusWords.contains) == true {
+            process.state = .stopped
+        } else if lowerReason == "lost" || lowerReason == "failed_start"
+                    || rawStatus.map(Self.failedStatusWords.contains) == true {
+            process.state = .failed
+        } else {
+            process.state = (code ?? 0) == 0 ? .finished : .failed
         }
     }
 
@@ -280,6 +406,8 @@ public struct ProcessTracker: Equatable, Sendable {
     /// `started`: the call just finished here, so the process runs now, before any list says so.
     public mutating func link(_ id: String, turnID: String?, toolCallID: String?, name: String?, command: String?,
                               started: Bool = false, now: Date = .now, botName: (String) -> String? = { _ in nil }) {
+        eventOnlyUnconfirmed.remove(id)
+        unconfirmedMisses.removeValue(forKey: id)
         let link = Link(turnID: turnID, toolCallID: toolCallID, name: name, command: command)
         if links[id] != link {
             links[id] = link
@@ -318,6 +446,57 @@ public struct ProcessTracker: Equatable, Sendable {
         for index in processes.indices {
             processes[index].rename(botName: botName)
         }
+    }
+}
+
+/// `process.list` and `process.kill` wire calls, carrying `profile` for multiplexed Session
+/// Authority gateways (`gateway/session_controls.py` `_sibling_for`) while falling back cleanly
+/// if an older gateway rejects `profile` with `invalid_params` (4000).
+public enum ProcessRPC {
+    public typealias Transport = @Sendable (_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue
+
+    public static func listParams(sessionID: String, profile: String?) -> [String: JSONValue] {
+        var params: [String: JSONValue] = ["session_id": .string(sessionID)]
+        if let profile = normalizedProfile(profile) { params["profile"] = .string(profile) }
+        return params
+    }
+
+    public static func killParams(sessionID: String, processID: String, profile: String?) -> [String: JSONValue] {
+        var params: [String: JSONValue] = ["session_id": .string(sessionID), "process_id": .string(processID)]
+        if let profile = normalizedProfile(profile) { params["profile"] = .string(profile) }
+        return params
+    }
+
+    public static func list(sessionID: String, profile: String?, transport: Transport) async throws -> JSONValue {
+        try await requestWithProfileFallback(
+            "process.list",
+            params: listParams(sessionID: sessionID, profile: profile),
+            transport: transport
+        )
+    }
+
+    public static func kill(sessionID: String, processID: String, profile: String?, transport: Transport) async throws -> JSONValue {
+        try await requestWithProfileFallback(
+            "process.kill",
+            params: killParams(sessionID: sessionID, processID: processID, profile: profile),
+            transport: transport
+        )
+    }
+
+    private static func requestWithProfileFallback(_ method: String, params: [String: JSONValue],
+                                                   transport: Transport) async throws -> JSONValue {
+        do {
+            return try await transport(method, params)
+        } catch let error as GatewayRPCError where error.isInvalidParams && params["profile"] != nil {
+            var withoutProfile = params
+            withoutProfile.removeValue(forKey: "profile")
+            return try await transport(method, withoutProfile)
+        }
+    }
+
+    private static func normalizedProfile(_ profile: String?) -> String? {
+        guard let trimmed = profile?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else { return nil }
+        return trimmed
     }
 }
 

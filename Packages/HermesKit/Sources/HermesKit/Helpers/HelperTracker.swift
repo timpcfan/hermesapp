@@ -185,31 +185,54 @@ public struct HelperTracker: Hashable, Sendable {
 
     // MARK: Snapshots
 
-    /// Reconciles with `subagent.list` (on open and on resume): live helpers it lists are running;
-    /// helpers this chat thought live that it doesn't list finished while nobody watched; failed
-    /// background delegations it reports are marked failed.
+    /// Reconciles with `subagent.list` (on open, resume and periodic polls): live helpers it lists
+    /// are running; helpers this chat thought live that it doesn't list finished while nobody
+    /// watched; failed background delegations it reports are marked failed.
+    ///
+    /// Every team in a `HelperTracker` belongs to the same chat, even when reconnects or
+    /// compression rotations mint a new `runtimeSessionID`, so reconciliation always covers all
+    /// teams in this tracker rather than skipping teams tagged with an earlier runtime id.
     public mutating func reconcile(list result: JSONValue, sessionID: String?, now: Date = .now) {
         var live: Set<String> = []
         if case .array(let rows)? = result["subagents"] {
             for row in rows {
                 guard let id = row["subagent_id"]?.stringValue, !id.isEmpty else { continue }
-                live.insert(id)
+                let status = HelperStatus(wire: row["status"]?.stringValue)
                 let teamID = teamID(for: id, payload: row, sessionID: sessionID, now: now)
                 guard var team = teams[teamID] else { continue }
-                var helper = team.helpers[id] ?? Helper(id: id, goal: row["goal"]?.stringValue ?? "", taskIndex: Self.index(fromID: id) ?? 0, status: .running)
+                let existingConfirmedTerminal = team.helpers[id].map { $0.status.isFinished && !$0.endedUnseen } ?? false
+                if status.isLive && !existingConfirmedTerminal {
+                    live.insert(id)
+                }
+                var helper = team.helpers[id] ?? Helper(id: id, goal: row["goal"]?.stringValue ?? "", taskIndex: Self.index(fromID: id) ?? 0, status: status)
                 fill(&helper, from: row)
                 if helper.taskIndex == 0, let index = Self.index(fromID: id) { helper.taskIndex = index }
-                helper.status = HelperStatus(wire: row["status"]?.stringValue)
+                if !existingConfirmedTerminal {
+                    helper.status = status
+                    if status.isFinished {
+                        helper.finishedAt = helper.finishedAt ?? now
+                        helper.currentTool = nil
+                        helper.acceptingSteer = false
+                        helper.endedUnseen = false
+                    }
+                }
                 if let started = row["started_at"]?.doubleValue { helper.startedAt = Date(timeIntervalSince1970: started) }
-                if let last = row["last_tool"]?.stringValue, !last.isEmpty { helper.currentTool = last }
-                if let accepting = row["accepting_steer"]?.boolValue { helper.acceptingSteer = accepting }
+                if helper.status.isLive, let last = row["last_tool"]?.stringValue, !last.isEmpty { helper.currentTool = last }
+                if let accepting = row["accepting_steer"]?.boolValue {
+                    helper.acceptingSteer = helper.status.isLive ? accepting : false
+                }
                 team.upsert(helper)
-                team.finishedAt = nil
+                if team.isLive {
+                    team.finishedAt = nil
+                    if let sessionID, !sessionID.isEmpty { team.sessionID = sessionID }
+                } else if team.isFinished, team.finishedAt == nil {
+                    team.finishedAt = now
+                }
                 teams[teamID] = team
             }
         }
         for teamID in teamOrder {
-            guard var team = teams[teamID], sessionID == nil || team.sessionID == nil || team.sessionID == sessionID else { continue }
+            guard var team = teams[teamID] else { continue }
             var changed = false
             // Hermes lists a helper once it runs; one waiting for a slot waits on a running
             // sibling, so with none of its team listed it isn't waiting any more either.
@@ -272,6 +295,49 @@ public struct HelperTracker: Hashable, Sendable {
 
     public mutating func markSaved(teamID: String, path: String) {
         teams[teamID]?.savedPath = path
+    }
+
+    /// Marks one helper finished unseen when the gateway explicitly reports it is already gone
+    /// (for example `subagent.interrupt` answering `found: false`).
+    @discardableResult
+    public mutating func markEndedUnseen(helperID: String, now: Date = .now) -> Bool {
+        guard let teamID = helperTeam[helperID], var team = teams[teamID],
+              var helper = team.helpers[helperID], helper.status.isLive else { return false }
+        helper.status = .completed
+        helper.endedUnseen = true
+        helper.finishedAt = helper.finishedAt ?? now
+        helper.currentTool = nil
+        helper.acceptingSteer = false
+        team.helpers[helperID] = helper
+        if team.isFinished, team.finishedAt == nil { team.finishedAt = now }
+        teams[teamID] = team
+        return true
+    }
+
+    /// Reconciles every live helper as finished unseen when the gateway authoritatively reports
+    /// the parent session is gone (for example after a gateway restart or unrecoverable `not_found`).
+    @discardableResult
+    public mutating func settleAllLive(now: Date = .now) -> Bool {
+        var anyChanged = false
+        for teamID in teamOrder {
+            guard var team = teams[teamID] else { continue }
+            var changed = false
+            for (id, var helper) in team.helpers where helper.status.isLive {
+                helper.status = .completed
+                helper.endedUnseen = true
+                helper.finishedAt = helper.finishedAt ?? now
+                helper.currentTool = nil
+                helper.acceptingSteer = false
+                team.helpers[id] = helper
+                changed = true
+            }
+            if changed {
+                if team.isFinished, team.finishedAt == nil { team.finishedAt = now }
+                teams[teamID] = team
+                anyChanged = true
+            }
+        }
+        return anyChanged
     }
 
     /// After `subagent.steer` answered: a rejected helper won't read anything more.

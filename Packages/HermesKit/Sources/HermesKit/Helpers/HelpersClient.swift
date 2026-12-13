@@ -1,10 +1,12 @@
 import Foundation
 
-/// The gateway's helper calls (`tui_gateway/methods_subagents.py`, `methods_session.py`).
+/// The gateway's helper calls (`tui_gateway/methods_subagents.py`, `methods_session.py`,
+/// `gateway/session_ancillary.py`).
 ///
-/// `subagent.*` calls are scoped by the parent's runtime session and the socket that owns it
-/// (4001 otherwise); `delegation.*` and `spawn_tree.*` are gateway-wide and ignore the profile, so
-/// none of these send one. Unknown parameters are rejected (4000).
+/// `subagent.*` calls are scoped by the parent's runtime session and, on multiplexed Session
+/// Authority gateways, by `profile` (without `profile`, secondary profiles answer 4001
+/// `not_found`). When an older gateway rejects `profile` with 4000 (`invalid_params`), the call
+/// retries once without `profile`.
 public struct HelpersClient: Sendable {
     public typealias Transport = @Sendable (_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue
 
@@ -17,8 +19,8 @@ public struct HelpersClient: Sendable {
     // MARK: Helpers of a session
 
     /// Live helpers of a running session, and its failed background delegations of the last day.
-    public func list(sessionID: String) async throws -> JSONValue {
-        try await transport("subagent.list", ["session_id": .string(sessionID)])
+    public func list(sessionID: String, profile: String? = nil) async throws -> JSONValue {
+        try await requestSession("subagent.list", sessionID: sessionID, profile: profile)
     }
 
     /// Per-conversation counts of live top-level helpers and running background processes stored in
@@ -43,8 +45,9 @@ public struct HelpersClient: Sendable {
     }
 
     /// The last 16 KB of a live helper's transcript.
-    public func tail(sessionID: String, helperID: String) async throws -> HelperTail {
-        let result = try await transport("subagent.tail", ["session_id": .string(sessionID), "subagent_id": .string(helperID)])
+    public func tail(sessionID: String, helperID: String, profile: String? = nil) async throws -> HelperTail {
+        let result = try await requestSession("subagent.tail", sessionID: sessionID, profile: profile,
+                                              extra: ["subagent_id": .string(helperID)])
         return HelperTail(
             available: result["available"]?.boolValue ?? false,
             text: result["text"]?.stringValue ?? "",
@@ -53,17 +56,33 @@ public struct HelpersClient: Sendable {
     }
 
     /// Stops one helper. False when it had already finished (or isn't this client's).
-    public func interrupt(sessionID: String, helperID: String) async throws -> Bool {
-        let result = try await transport("subagent.interrupt", ["session_id": .string(sessionID), "subagent_id": .string(helperID)])
+    public func interrupt(sessionID: String, helperID: String, profile: String? = nil) async throws -> Bool {
+        let result = try await requestSession("subagent.interrupt", sessionID: sessionID, profile: profile,
+                                              extra: ["subagent_id": .string(helperID)])
         return result["found"]?.boolValue ?? false
     }
 
     /// Sends a helper a note it reads after its current step.
-    public func steer(sessionID: String, helperID: String, text: String) async throws -> HelperSteerResult {
-        let result = try await transport("subagent.steer", [
-            "session_id": .string(sessionID), "subagent_id": .string(helperID), "text": .string(text),
-        ])
+    public func steer(sessionID: String, helperID: String, text: String, profile: String? = nil) async throws -> HelperSteerResult {
+        let result = try await requestSession("subagent.steer", sessionID: sessionID, profile: profile,
+                                              extra: ["subagent_id": .string(helperID), "text": .string(text)])
         return HelperSteerResult(rawValue: result["status"]?.stringValue ?? "") ?? .rejected
+    }
+
+    private func requestSession(_ method: String, sessionID: String, profile: String?,
+                                extra: [String: JSONValue] = [:]) async throws -> JSONValue {
+        var params = extra
+        params["session_id"] = .string(sessionID)
+        if let trimmed = profile?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            params["profile"] = .string(trimmed)
+            do {
+                return try await transport(method, params)
+            } catch let error as GatewayRPCError where error.isInvalidParams {
+                params.removeValue(forKey: "profile")
+                return try await transport(method, params)
+            }
+        }
+        return try await transport(method, params)
     }
 
     // MARK: Gateway-wide

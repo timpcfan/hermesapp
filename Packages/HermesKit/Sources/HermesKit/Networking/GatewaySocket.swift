@@ -134,6 +134,30 @@ public struct GatewayRPCError: Error, Sendable, Equatable, LocalizedError {
         return message == "session not found"
     }
 
+    /// An ancillary projection (`process.list`, `subagent.list`, `subagent.tail`) refused because
+    /// the runtime session is no longer live, its route moved on (`stale_generation`), or the
+    /// legacy dispatcher no longer binds it to this transport.
+    public var isStaleSessionProjection: Bool {
+        if isSessionNotFound { return true }
+        guard code == 4001 else { return false }
+        if let reason = refusalReason {
+            return reason == "stale_generation" || reason == "permission_denied"
+        }
+        return message.localizedCaseInsensitiveContains("session not found")
+            || message.localizedCaseInsensitiveContains("not owned by this transport")
+    }
+
+    /// `process.kill` couldn't find the process in this session (legacy 4044, authority 4001
+    /// `process_not_found`): it is already gone or no longer owned here.
+    public var isProcessNotFound: Bool {
+        code == 4044 || (code == 4001 && refusalReason == "process_not_found")
+    }
+
+    /// Parameter validation refusal (legacy 4000, authority 4001 `invalid_params`).
+    public var isInvalidParams: Bool {
+        code == 4000 || (code == 4001 && refusalReason == "invalid_params")
+    }
+
     /// The requested profile doesn't exist on this Hermes backend.
     public var isProfileNotFound: Bool { code == 4064 }
 
