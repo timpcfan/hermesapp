@@ -146,3 +146,16 @@ cb8d419 Docs: 记录 issue #17 Inspector 与 Helper 终态同步根因审计
 ```
 
 `git status --short`（未追踪临时脚本与证据均在 `_brief/`，已由 `.gitignore` 或隔离目录管理，工作树无多余改动）。
+
+---
+
+## 8. Rebase 后复验（父代理追加，2026-12-14 00:0x）
+
+派单期间主干前进了 8 个提交（`68d8a87`「划词逐条评价」，同样修改 `ConversationModel.swift`）。本任务分支已 rebase 到 `68d8a87`，无冲突。
+
+- **最终代码提交**：`c83720d`；本文件追加为 docs-only 提交。
+- **全量测试**（rebase 后）：`HermesMarkdownTests` 97 + `HermesKitTests` **2,789**（主干新增 20 个测试）= **2,886 passed，0 failed**。
+- **双端构建**（rebase 后）：macOS Debug 与 iOS Simulator Debug 均 `** BUILD SUCCEEDED **`，`Scripts/check-build-warnings.sh` 均为 `No warnings in our code.`。
+- **iOS E2E**（rebase 后、最终代码树重跑）：3 个场景全部通过——`scenario1_processes.converged=true`、`scenario2_helpers_drop_complete.converged_without_complete_event=true`、`scenario3_gateway_restart.converged_after_restart=true`。
+- **macOS 行为实测仍缺失**：宿主机屏幕锁定，`cua-driver` 无法驱动 GUI；macOS 仅有构建与共享模型代码的测试覆盖，需解锁后在真实多 profile 网关上补一次。
+
