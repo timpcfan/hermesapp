@@ -176,7 +176,31 @@ extension QuotedReply {
             var ambiguous: Bool
         }
         private var records: [String: Record] = [:]
+        private struct BoundRecord: Codable, Sendable {
+            var messageKey: String
+            var record: Record
+        }
+        // Optional so indexes written by older builds remain readable.
+        private var rows: [String: BoundRecord]?
         public init() {}
+
+        /// Bind only when the gateway explicitly identifies the row of this device's send.
+        public mutating func bind(message: String, passages: [Passage], rowID: String) {
+            let key = MessageParts.storageKey(message)
+            guard !rowID.isEmpty, !passages.isEmpty else { return }
+            let items = passages.map { Item(quoteKey: QuotedReply.key($0.quote), source: Source(author: $0.author, rowID: $0.rowID)) }
+            let record = Record(items: items, ambiguous: false)
+            if rows == nil { rows = [:] }
+            guard rows?[rowID] == nil else { return }
+            rows?[rowID] = BoundRecord(messageKey: key, record: record)
+        }
+
+        public func source(quote: String, message: String, position: Int, rowID: String) -> Source? {
+            guard let bound = rows?[rowID], bound.messageKey == MessageParts.storageKey(message),
+                  !bound.record.ambiguous, bound.record.items.indices.contains(position),
+                  bound.record.items[position].quoteKey == QuotedReply.key(quote) else { return nil }
+            return bound.record.items[position].source
+        }
 
         public mutating func remember(message: String, passages: [Passage]) {
             let key = MessageParts.storageKey(message)

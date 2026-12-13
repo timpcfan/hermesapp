@@ -2381,6 +2381,8 @@ final class ConversationModel: Identifiable {
         replyingTo.remove(id)
     }
 
+    @ObservationIgnored private var turnQuote: (id: UUID, text: String, passages: [QuotedReply.Passage])?
+
     /// Puts the bar's quotes in front of the message's own words, each its own block quote, and
     /// empties the bar. Every way a message goes uses it (Send, Steer, Redirect, Send Next, Ask
     /// Aside, Run in Background, a queued message edited), so no Send leaves its quotes behind
@@ -2504,6 +2506,7 @@ final class ConversationModel: Identifiable {
             return
         }
         addTypedReferences(to: &parts)
+        let localPassages = replyingTo.passages
         applyQuotes(to: &parts)
         let images = attachments
         let documents = files
@@ -2523,7 +2526,7 @@ final class ConversationModel: Identifiable {
             sentPast(passing)
             return
         }
-        start(text: parts.body, images: images, files: documents, skills: parts.skills, parts: parts)
+        start(text: parts.body, images: images, files: documents, skills: parts.skills, parts: parts, quotePassages: localPassages)
         sentPast(passing)
         ChatSounds.play(.sent)
     }
@@ -4102,7 +4105,8 @@ final class ConversationModel: Identifiable {
 
     /// `id` is the message's own: a queued one keeps its id, so Hermes knows it again if it already
     /// has it (`PromptSubmitContract`).
-    private func start(id: UUID = UUID(), text: String, images: [ImageAttachment], files: [FileAttachment], skills: [String] = [], prompt: String? = nil, parts: MessageParts? = nil, voice: VoiceTurn? = nil, hidden: Bool = false) {
+    private func start(id: UUID = UUID(), text: String, images: [ImageAttachment], files: [FileAttachment], skills: [String] = [], prompt: String? = nil, parts: MessageParts? = nil, voice: VoiceTurn? = nil, hidden: Bool = false, quotePassages: [QuotedReply.Passage] = []) {
+        turnQuote = quotePassages.isEmpty ? nil : (id, text, quotePassages)
         recoveryTask?.cancel() // a new turn: whatever an earlier one left uncertain shows with it
         settleBackgroundRuns()
         hasUndoneMessage = false
@@ -4125,6 +4129,9 @@ final class ConversationModel: Identifiable {
         let voice = files.first { VoiceMessageFile.isVoiceMessage($0.name) }
         var entry = UserEntry(id: "local-\(UUID().uuidString)", text: text, timestamp: .now,
                               fileNames: files.map(\.name).filter { !VoiceMessageFile.isVoiceMessage($0) }, skillNames: skills)
+        if let quote = turnQuote {
+            QuoteMemory.bind(message: quote.text, passages: quote.passages, localRowID: entry.id, chat: inboxKey)
+        }
         entry.voicePath = voice?.name
         entry.isHidden = hidden
         turnHidden = hidden
@@ -4817,6 +4824,9 @@ final class ConversationModel: Identifiable {
         storedReplyWait?.cancel()
         // What was on screen, in order, to hand its identities to the stored rows.
         let shownRows = (shownPendingUser.map { [TranscriptItem.user($0)] } ?? []) + redirectedParts + [.assistant(finished.turn)]
+        if !isRemoteTurn, let pendingUser, let quote = turnQuote, pendingUser.text == quote.text {
+            QuoteMemory.bind(message: quote.text, passages: quote.passages, rowID: finished.persisted?.userRowID, chat: inboxKey)
+        }
         // Hermes can write the turn's rows a moment after it says the turn ended. A transcript
         // without them would swap your message for its stored copy as a new row (it left and came
         // back) and drop the reply: ask again for up to about 2 s, then keep what's on screen.
@@ -5935,6 +5945,9 @@ extension ConversationModel {
                 // The session authority's receipt says only that it took it: sent here with no turn
                 // seen, the turn that comes is this message's.
                 let outcome = SubmitAnswer(result: answer)
+                if outcome.ownsTheNextTurn, let quote = turnQuote, quote.id == messageID, quote.text == text {
+                    QuoteMemory.bind(message: text, passages: quote.passages, rowID: outcome.userRowID, chat: inboxKey)
+                }
                 guard outcome.ownsTheNextTurn else {
                     hermesTook(outcome, item: QueuedFollowUp(
                         id: messageID, text: text, parts: turnParts?.hasStructure == true ? turnParts : nil, skills: turnSkills, images: images, files: files

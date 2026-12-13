@@ -526,9 +526,11 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   Hermes needs nothing new.
 - **Shown:** leading block quotes are drawn as quote blocks (`QuotedBlock`), one per quote, never
   as ">". Up to three legacy leading block quotes are read as quotes, so a
-  message whose own words open with a block quote shows it as one more quote block. This device remembers each quote's author and row by a hash of the quote
-  (`QuoteMemory`); tapping one goes back to its passage. Elsewhere the quotes show without an
-  author.
+  message whose own words open with a block quote shows it as one more quote block. For a direct
+  send, this device stores each quote's author and source row against the message row identified by
+  the gateway's receipt or persisted-turn event (`QuoteMemory`); tapping it goes back to its passage.
+  Messages without a known row identity, including older records and messages from another device,
+  show their quotes without a source link.
 
 Reply opens an editor for the selected passage. Save adds it to the bar, where its comment can be
 edited or removed with the passage; Cancel leaves the draft unchanged. Each comment is stored with

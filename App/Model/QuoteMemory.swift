@@ -13,9 +13,21 @@ enum QuoteMemory {
         if let data = try? JSONEncoder().encode(index) { UserDefaults.standard.set(data, forKey: key(chat)) }
     }
 
-    static func source(of quote: String, chat: String?, message: String? = nil, position: Int? = nil) -> Source? {
-        guard let chat, let message, let position else { return nil }
-        return load(chat).source(quote: quote, message: message, position: position)
+    static func bind(message: String, passages: [QuotedReply.Passage], rowID: Int?, chat: String?) {
+        guard let chat, let rowID else { return }
+        bind(message: message, passages: passages, localRowID: "m\(rowID)", chat: chat)
+    }
+
+    static func bind(message: String, passages: [QuotedReply.Passage], localRowID: String, chat: String?) {
+        guard let chat else { return }
+        var index = load(chat)
+        index.bind(message: message, passages: passages, rowID: localRowID)
+        if let data = try? JSONEncoder().encode(index) { UserDefaults.standard.set(data, forKey: key(chat)) }
+    }
+
+    static func source(of quote: String, chat: String?, message: String?, position: Int?, rowID: String?) -> Source? {
+        guard let chat, let message, let position, let rowID else { return nil }
+        return load(chat).source(quote: quote, message: message, position: position, rowID: rowID)
     }
 
     private static func load(_ chat: String) -> QuotedReply.SourceIndex {

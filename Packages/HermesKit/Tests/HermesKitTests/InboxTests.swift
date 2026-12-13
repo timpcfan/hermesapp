@@ -1034,6 +1034,22 @@ struct InboxTests {
         #expect(index.source(quote: "same", message: "message two", position: 0) == nil)
     }
 
+    @Test func sourceRequiresAStoredRowIdentityEvenForIdenticalMessages() throws {
+        let passage = QuotedReply.Passage(author: "Ada", quote: "same", rowID: "source-a")
+        var index = QuotedReply.SourceIndex()
+        index.remember(message: "same message", passages: [passage])
+        index.bind(message: "same message", passages: [passage], rowID: "m42")
+        index = try JSONDecoder().decode(QuotedReply.SourceIndex.self, from: JSONEncoder().encode(index))
+        #expect(index.source(quote: "same", message: "same message", position: 0, rowID: "m42")?.rowID == "source-a")
+        #expect(index.source(quote: "same", message: "same message", position: 0, rowID: "m43") == nil)
+        #expect(index.source(quote: "same", message: "changed", position: 0, rowID: "m42") == nil)
+        #expect(index.source(quote: "other", message: "same message", position: 0, rowID: "m42") == nil)
+        let second = QuotedReply.Passage(author: "Bob", quote: "same", rowID: "source-b")
+        index.bind(message: "same message", passages: [second], rowID: "m43")
+        #expect(index.source(quote: "same", message: "same message", position: 0, rowID: "m42")?.rowID == "source-a")
+        #expect(index.source(quote: "same", message: "same message", position: 0, rowID: "m43")?.rowID == "source-b")
+    }
+
     @Test func quotedSendGateBlocksHelperEditingAndCommands() {
         #expect(QuotedReply.allowsSending(hasQuotes: true, toHelper: false, editing: false, command: false))
         #expect(!QuotedReply.allowsSending(hasQuotes: true, toHelper: true, editing: false, command: false))

@@ -157,7 +157,7 @@ struct UserBubble: View {
                 VStack(alignment: .leading, spacing: 8) {
                     if let quoted {
                         ForEach(Array(quoted.quotes.enumerated()), id: \.offset) { index, quote in
-                            QuotedBlock(quote: quote, chat: quoteActions.chat) { quoteActions.jump($0) }
+                            QuotedBlock(quote: quote, chat: quoteActions.chat, message: entry.parts?.body ?? entry.text, position: index, rowID: entry.id) { quoteActions.jump($0) }
                                 .padding(.horizontal, -6)
                             if !quoted.comments[index].isEmpty {
                                 Text(quoted.comments[index])

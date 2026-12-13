@@ -415,8 +415,8 @@ struct QuotedBlock: View {
 
     /// A sent quote: whose it was and the row it links back to, as this device remembers them
     /// for the chat. One it doesn't remember shows only the words.
-    init(quote: String, chat: String?, message: String? = nil, position: Int? = nil, fill: Color = Theme.canvas.opacity(0.7), jump: @escaping (String) -> Void) {
-        let source = QuoteMemory.source(of: quote, chat: chat, message: message, position: position)
+    init(quote: String, chat: String?, message: String? = nil, position: Int? = nil, rowID: String? = nil, fill: Color = Theme.canvas.opacity(0.7), jump: @escaping (String) -> Void) {
+        let source = QuoteMemory.source(of: quote, chat: chat, message: message, position: position, rowID: rowID)
         self.init(quote: quote, author: source?.author, fill: fill, onTap: source.flatMap { source in
             source.rowID.isEmpty ? nil : { jump(source.rowID) }
         })
