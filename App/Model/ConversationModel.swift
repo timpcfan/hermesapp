@@ -317,6 +317,13 @@ final class ConversationModel: Identifiable {
     @ObservationIgnored private var processGeneration = 0
     @ObservationIgnored private var processRefreshing = false
     @ObservationIgnored private var processRefreshAgain = false
+    /// Consecutive transient `process.list` failures (for bounded backoff without giving up).
+    @ObservationIgnored private var processListFailures = 0
+    /// The gateway answered `-32601` for `process.list`: stop polling until reconnect.
+    @ObservationIgnored private var processListUnsupported = false
+    /// Short follow-up look when a `process.list` response omitted an event-only unconfirmed
+    /// process once, so bounded convergence doesn't wait out a 30 s off-screen cycle.
+    @ObservationIgnored private var processConfirmTask: Task<Void, Never>?
     /// The stored chat has process steps the gateway hasn't been asked about yet.
     @ObservationIgnored private var needsProcessList = false
     /// Background prompts (`/bg`) by task id, for their result cards.
@@ -351,15 +358,23 @@ final class ConversationModel: Identifiable {
         let pending = pendingOutput
         pendingOutput = [:]
         var tracker = processTracker
-        for (id, text) in pending { tracker.receiveOutput(text, for: id) }
+        var revivedEnded = false
+        for (id, text) in pending {
+            if tracker[id]?.state == .ended { revivedEnded = true }
+            tracker.receiveOutput(text, for: id)
+        }
         processTracker = tracker
         publishProcesses()
         for id in pending.keys { inspector.processOutput(id) }
-        // Output for a process a list had missed (`ended` → `running`) revives it, but nothing
-        // is watching it this device again: look at once, and the 5 s watch resumes from there
-        // (§1). A running process's later output never re-triggers this.
+        // Output for a process a list had missed (`ended` → `running`) revives it: look at once
+        // even when `processWatch` is already running for another process, and resume the 5 s watch
+        // if it had stopped (§1).
         if tracker.processes.contains(where: { $0.isRunning && pending[$0.id] != nil }) {
-            watchProcesses(lookingNow: true)
+            if processWatch == nil {
+                watchProcesses(lookingNow: true)
+            } else if revivedEnded {
+                Task { await refreshProcesses() }
+            }
         }
     }
 
@@ -927,6 +942,13 @@ final class ConversationModel: Identifiable {
     private var gatewayRoster: BotRoster? { roster ?? workspace?.roster }
     /// The socket helper calls go over (`HelperStore`).
     var gatewayRosterForHelpers: BotRoster? { gatewayRoster }
+    /// Whether this chat is currently shown on screen (drives 5 s vs 30 s helper polling).
+    var isOnScreenForHelpers: Bool { isOnScreen }
+    /// Re-attaches the chat when an ancillary read (`subagent.list` / `process.list`) hits a stale
+    /// runtime session (`4001 not_found` / `stale_generation`).
+    func reattachForAncillary() async -> Bool {
+        await attachGatewayChat() != nil
+    }
 
     // MARK: Helpers (docs/helpers.md)
 
@@ -2945,33 +2967,104 @@ final class ConversationModel: Identifiable {
         if generation == processGeneration { watchProcesses() }
     }
 
-    private func listProcesses() async {
-        guard let roster = gatewayRoster, let runtime = runtimeSessionID,
-              let result = try? await roster.request("process.list", ["session_id": .string(runtime)]),
-              case .array(let rows)? = result["processes"] else { return }
-        flushOutput()
-        needsProcessList = false
+    private func listProcesses(allowReattach: Bool = true) async {
+        guard let roster = gatewayRoster, let runtime = runtimeSessionID else { return }
+        let profile = gatewayProfile
+        do {
+            let result = try await ProcessRPC.list(sessionID: runtime, profile: profile) { method, params in
+                try await roster.request(method, params)
+            }
+            guard case .array(let rows)? = result["processes"] else { return }
+            processListFailures = 0
+            processListUnsupported = false
+            flushOutput()
+            needsProcessList = false
+            var tracker = processTracker
+            // Names again once the Bots' names are in ("Message to Ada").
+            tracker.rename(botName: { self.botTitle($0) })
+            let endings = tracker.apply(list: rows, ignoring: clearedProcesses, botName: { self.botTitle($0) })
+            processTracker = tracker
+            lastProcessListAt = .now
+            workspace?.noteDeliveries(tracker.processes)
+            for ending in endings where ending.state == .finished { showJustFinished(ending.id) }
+            if endings.contains(where: { $0.state == .failed }) { failureFeedback() }
+            publishProcesses(force: true)
+            scheduleUnconfirmedProcessCheckIfNeeded()
+        } catch let error as GatewayRPCError where error.isMethodNotFound {
+            processListUnsupported = true
+            processConfirmTask?.cancel()
+            processConfirmTask = nil
+        } catch let error as GatewayRPCError where error.isStaleSessionProjection {
+            // The runtime id is stale (e.g. reaped, rotated, or moved on): re-attach once and retry
+            // on the fresh runtime id. If the gateway is connected and still authoritatively says
+            // the session isn't live, settle any locally running rows instead of sticking in Running.
+            if allowReattach, sessionID != nil, roster.isConnected, await attachGatewayChat() != nil {
+                await listProcesses(allowReattach: false)
+                return
+            }
+            if roster.isConnected, !allowReattach || sessionID == nil {
+                settleLostProcesses()
+            } else {
+                processListFailures += 1
+            }
+        } catch {
+            processListFailures += 1
+        }
+    }
+
+    private func settleLostProcesses() {
         var tracker = processTracker
-        // Names again once the Bots' names are in ("Message to Ada").
-        tracker.rename(botName: { self.botTitle($0) })
-        let endings = tracker.apply(list: rows, ignoring: clearedProcesses, botName: { self.botTitle($0) })
+        let endings = tracker.settleAfterSessionLost()
+        guard !endings.isEmpty else { return }
         processTracker = tracker
         lastProcessListAt = .now
-        workspace?.noteDeliveries(tracker.processes)
-        for ending in endings where ending.state == .finished { showJustFinished(ending.id) }
-        if endings.contains(where: { $0.state == .failed }) { failureFeedback() }
+        processConfirmTask?.cancel()
+        processConfirmTask = nil
         publishProcesses(force: true)
+    }
+
+    private func scheduleUnconfirmedProcessCheckIfNeeded() {
+        guard processTracker.hasUnconfirmedRunning else {
+            processConfirmTask?.cancel()
+            processConfirmTask = nil
+            return
+        }
+        guard processConfirmTask == nil else { return }
+        let generation = processGeneration
+        processConfirmTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2))
+            guard let self, !Task.isCancelled, generation == self.processGeneration else { return }
+            self.processConfirmTask = nil
+            guard self.processTracker.hasUnconfirmedRunning else { return }
+            await self.refreshProcesses()
+        }
     }
 
     /// Stops one process (`process.kill`). Never `process.stop`: that stops every process on the
     /// gateway. "Stopping…" until the list says it exited.
     func stopProcess(_ id: String) {
         guard let roster = gatewayRoster, let runtime = runtimeSessionID, processTracker[id]?.isRunning == true else { return }
+        let profile = gatewayProfile
         processTracker.stopRequested(id)
         publishProcesses(force: true)
         Task {
-            let result = try? await roster.request("process.kill", ["session_id": .string(runtime), "process_id": .string(id)])
-            if result == nil || result?["status"]?.stringValue == "error" {
+            do {
+                let result = try await ProcessRPC.kill(sessionID: runtime, processID: id, profile: profile) { method, params in
+                    try await roster.request(method, params)
+                }
+                if result["status"]?.stringValue == "error" {
+                    processTracker.stopFailed(id)
+                    publishProcesses(force: true)
+                } else if processTracker.applyKillOutcome(id, result: result) != nil {
+                    lastProcessListAt = .now
+                    publishProcesses(force: true)
+                }
+            } catch let error as GatewayRPCError where error.isProcessNotFound {
+                if processTracker.applyKillOutcome(id, result: nil, notFound: true) != nil {
+                    lastProcessListAt = .now
+                    publishProcesses(force: true)
+                }
+            } catch {
                 processTracker.stopFailed(id)
                 publishProcesses(force: true)
             }
@@ -2989,7 +3082,15 @@ final class ConversationModel: Identifiable {
             // Loaded in the background after a relaunch: what waits in Up Next goes now it's opened.
             if loadState == .loaded, !isFetching { drainQueueIfIdle(afterLoad: true) }
         }
-        guard shown, processTracker.processes.contains(where: \.isRunning) else { return }
+        guard shown else { return }
+        let hasRunningProcesses = processTracker.processes.contains(where: \.isRunning)
+        let hasLiveHelpers = helpersIfLoaded?.hasLiveHelpers == true
+        if runtimeSessionID == nil, usesGateway, sessionID != nil, (hasRunningProcesses || hasLiveHelpers || needsProcessList) {
+            Task { _ = await attachGatewayChat() }
+            return
+        }
+        if hasLiveHelpers { helpersIfLoaded?.screenShown() }
+        guard hasRunningProcesses else { return }
         // Back at the 5 s pace, starting with a look now.
         processWatch?.cancel()
         processWatch = nil
@@ -2997,20 +3098,22 @@ final class ConversationModel: Identifiable {
     }
 
     private func watchProcesses(lookingNow: Bool = false) {
-        guard processWatch == nil, processTracker.processes.contains(where: \.isRunning) else { return }
+        guard processWatch == nil, !processListUnsupported, processTracker.processes.contains(where: \.isRunning) else { return }
         processWatchID += 1
         let id = processWatchID
         processWatch = Task { [weak self] in
             var looksNow = lookingNow
             while !Task.isCancelled {
                 if !looksNow {
-                    let interval: Double = self?.isOnScreen == true ? 5 : 30
+                    let base: Double = self?.isOnScreen == true ? 5 : 30
+                    let failures = self?.processListFailures ?? 0
+                    let interval = failures > 0 ? min(base * Double(1 << min(failures, 3)), 30) : base
                     try? await Task.sleep(for: .seconds(interval))
                 }
                 looksNow = false
                 guard let self, !Task.isCancelled else { return }
                 if Self.isInUse { await self.refreshProcesses() }
-                guard self.processTracker.processes.contains(where: \.isRunning) else { break }
+                guard !self.processListUnsupported, self.processTracker.processes.contains(where: \.isRunning) else { break }
             }
             // A newer loop may have taken over meanwhile: leave it be.
             if self?.processWatchID == id { self?.processWatch = nil }
@@ -5533,7 +5636,11 @@ final class ConversationModel: Identifiable {
         quietTurnWatch = nil
         processWatch?.cancel()
         processWatch = nil
+        processConfirmTask?.cancel()
+        processConfirmTask = nil
+        processListFailures = 0
         processGeneration += 1
+        helpersIfLoaded?.cancelWatch()
         midTurnWatch?.cancel()
         notifiedCatchUp?.cancel()
         quietRetry?.cancel()
@@ -5708,8 +5815,10 @@ extension ConversationModel {
             // Attached on this socket now: the app's browser registers on it too (`docs/web.md` §6.2).
             inspectorIfLoaded?.browserIfLoaded?.chatReattached(runtime: runtime)
             if let info = LiveWorkspace(info: snapshot["info"]) { liveWorkspace = info }
-            // Helpers that ran on while nobody watched (`subagent.list`).
-            if !isBotChat { Task { await helpers.reconcile() } }
+            processListUnsupported = false
+            processListFailures = 0
+            // Helpers that ran on while nobody watched (`subagent.list`), in Bot Chats too.
+            Task { await helpers.reconcile() }
             let running = snapshot["running"]?.boolValue ?? false
             // Only the time Hermes reports: without one, a lost send counts as taken (`LostPrompt`).
             attachedTurnStartedAt = running ? HermesDate.fromEpoch(snapshot["turn_started_at"]?.doubleValue) : nil
@@ -6705,6 +6814,16 @@ extension ConversationModel {
             appliedRunSettings = nil
             if !items.isEmpty {
                 addReceipt(String(localized: "This chat was resting · it picks up where you left off"), symbol: "moon.zzz")
+            }
+            // Don't leave locally tracked processes or helpers frozen in Running with a nil runtime
+            // id: re-attach immediately if on screen, otherwise mark for refresh on next open.
+            let hasRunningProcesses = processTracker.processes.contains(where: \.isRunning)
+            let hasLiveHelpers = helpersIfLoaded?.hasLiveHelpers == true
+            if hasRunningProcesses || hasLiveHelpers {
+                needsProcessList = true
+                if isOnScreen, sessionID != nil, gatewayRoster?.isConnected == true {
+                    Task { _ = await attachGatewayChat() }
+                }
             }
             return
         }

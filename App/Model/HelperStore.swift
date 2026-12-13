@@ -50,6 +50,13 @@ final class HelperStore {
 
     @ObservationIgnored private weak var conversation: ConversationModel?
     @ObservationIgnored private var tailTasks: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var watchTask: Task<Void, Never>?
+    @ObservationIgnored private var watchID = 0
+    @ObservationIgnored private var reconcileGeneration = 0
+    @ObservationIgnored private var reconciling = false
+    @ObservationIgnored private var reconcileAgain = false
+    @ObservationIgnored private var consecutiveReconcileFailures = 0
+    @ObservationIgnored private var listUnsupported = false
     @ObservationIgnored private var listedTrees = false
     @ObservationIgnored private var listing: Task<Void, Never>?
     @ObservationIgnored private var treeLoads: [String: Task<Void, Never>] = [:]
@@ -81,6 +88,7 @@ final class HelperStore {
     }
 
     private var sessionID: String? { conversation?.runtimeSessionID }
+    private var profile: String? { conversation?.chatProfile }
 
     /// The gateway socket is up: helper calls can go out.
     var isConnected: Bool { conversation?.gatewayRosterForHelpers?.isConnected ?? false }
@@ -130,6 +138,7 @@ final class HelperStore {
         if let helperID { updateNotes(helperID: helperID, type: event.type) }
         schedulePublish()
         if let team = staged.team(containing: helperID ?? ""), team.isFinished { save(team) }
+        if staged.hasLiveHelpers { watchHelpers() }
     }
 
     /// The parent turn's `delegate_task` call: where the team card goes.
@@ -141,6 +150,7 @@ final class HelperStore {
             staged.delegationReturned(callID: callID, result: event.payload["result"], sessionID: event.sessionID.isEmpty ? sessionID : event.sessionID)
         }
         schedulePublish()
+        if staged.hasLiveHelpers { watchHelpers() }
     }
 
     private func schedulePublish() {
@@ -197,18 +207,102 @@ final class HelperStore {
 
     // MARK: Snapshots
 
-    /// `subagent.list` for the chat's live session: on open and on every resume.
+    /// `subagent.list` for the chat's live session: on open, on every resume, and periodically while
+    /// any helper is live so a lost `subagent.complete` still converges cleanly.
     func reconcile() async {
+        guard !reconciling else {
+            reconcileAgain = true
+            return
+        }
+        reconciling = true
+        defer { reconciling = false }
+        let generation = reconcileGeneration
+        repeat {
+            reconcileAgain = false
+            await reconcileOnce(allowReattach: true)
+        } while reconcileAgain && generation == reconcileGeneration
+        if generation == reconcileGeneration, staged.hasLiveHelpers { watchHelpers() }
+    }
+
+    private func reconcileOnce(allowReattach: Bool) async {
         guard let client, let sessionID else { return }
         do {
-            let list = try await client.list(sessionID: sessionID)
+            let list = try await client.list(sessionID: sessionID, profile: profile)
+            consecutiveReconcileFailures = 0
+            listUnsupported = false
             staged.reconcile(list: list, sessionID: sessionID)
             lastEventAt = .now
             publishNow()
             for team in staged.orderedTeams where team.isFinished { save(team) }
+        } catch let error as GatewayRPCError where error.isMethodNotFound {
+            // An older gateway has no `subagent.list` (-32601).
+            listUnsupported = true
+        } catch let error as GatewayRPCError where error.isStaleSessionProjection {
+            // A gone or rotated runtime session: re-attach once and retry against the new runtime
+            // id. If the gateway is connected and still reports it gone, settle locally live rows.
+            if allowReattach, isConnected, await conversation?.reattachForAncillary() == true {
+                await reconcileOnce(allowReattach: false)
+                return
+            }
+            if isConnected, !allowReattach {
+                if staged.settleAllLive() {
+                    lastEventAt = .now
+                    publishNow()
+                    for team in staged.orderedTeams where team.isFinished { save(team) }
+                }
+            } else {
+                consecutiveReconcileFailures += 1
+            }
         } catch {
-            // An older gateway has no `subagent.list` (-32601); a gone session answers 4001.
+            consecutiveReconcileFailures += 1
         }
+    }
+
+    /// The chat came on screen: return to the 5 s reconcile pace and look now when helpers are live.
+    func screenShown() {
+        guard staged.hasLiveHelpers else { return }
+        watchTask?.cancel()
+        watchTask = nil
+        watchHelpers(lookingNow: true)
+    }
+
+    /// Cancels periodic helper reconciliation (`ConversationModel.cancelAll`).
+    func cancelWatch() {
+        watchTask?.cancel()
+        watchTask = nil
+        reconcileGeneration += 1
+        consecutiveReconcileFailures = 0
+        listUnsupported = false
+    }
+
+    private func watchHelpers(lookingNow: Bool = false) {
+        guard watchTask == nil, !listUnsupported, staged.hasLiveHelpers else { return }
+        watchID += 1
+        let id = watchID
+        watchTask = Task { [weak self] in
+            var looksNow = lookingNow
+            while !Task.isCancelled {
+                if !looksNow {
+                    let base: Double = self?.conversation?.isOnScreenForHelpers == true ? 5 : 30
+                    let failures = self?.consecutiveReconcileFailures ?? 0
+                    let interval = failures > 0 ? min(base * Double(1 << min(failures, 3)), 30) : base
+                    try? await Task.sleep(for: .seconds(interval))
+                }
+                looksNow = false
+                guard let self, !Task.isCancelled else { return }
+                if Self.isInUse { await self.reconcile() }
+                guard !self.listUnsupported, self.staged.hasLiveHelpers else { break }
+            }
+            if self?.watchID == id { self?.watchTask = nil }
+        }
+    }
+
+    private static var isInUse: Bool {
+        #if os(iOS)
+        UIApplication.shared.applicationState != .background
+        #else
+        true
+        #endif
     }
 
     func loadStatus() async {
@@ -221,10 +315,19 @@ final class HelperStore {
     /// Stops one helper (`subagent.interrupt`); a waiting one is cancelled the same way.
     func stop(_ helper: Helper) {
         guard let client, let sessionID else { return }
+        let profile = profile
         Task {
             do {
-                let found = try await client.interrupt(sessionID: sessionID, helperID: helper.id)
-                if !found { message = String(localized: "It had already finished.") }
+                let found = try await client.interrupt(sessionID: sessionID, helperID: helper.id, profile: profile)
+                if !found {
+                    message = String(localized: "It had already finished.")
+                    if staged.markEndedUnseen(helperID: helper.id) {
+                        lastEventAt = .now
+                        publishNow()
+                        if let team = staged.team(containing: helper.id), team.isFinished { save(team) }
+                    }
+                    await reconcile()
+                }
             } catch {
                 message = error.localizedDescription
             }
@@ -241,10 +344,11 @@ final class HelperStore {
             notes[helper.id, default: []].append(note)
             return
         }
+        let profile = profile
         notes[helper.id, default: []].append(note)
         let id = note.id
         Task {
-            let result = (try? await client.steer(sessionID: sessionID, helperID: helper.id, text: trimmed)) ?? .rejected
+            let result = (try? await client.steer(sessionID: sessionID, helperID: helper.id, text: trimmed, profile: profile)) ?? .rejected
             if result == .rejected {
                 staged.steerRejected(helperID: helper.id)
                 publishNow()
@@ -292,7 +396,7 @@ final class HelperStore {
             while !Task.isCancelled {
                 guard let self else { return }
                 if let client = self.client, let sessionID = self.sessionID, self.helper(helperID)?.status.isLive == true,
-                   let tail = try? await client.tail(sessionID: sessionID, helperID: helperID) {
+                   let tail = try? await client.tail(sessionID: sessionID, helperID: helperID, profile: self.profile) {
                     if tail.available || self.tails[helperID] == nil { self.tails[helperID] = tail }
                 }
                 try? await Task.sleep(for: .seconds(2))

@@ -484,6 +484,39 @@ final class LiveActivity {
         if nextRoster != liveWorkRoster {
             liveWorkRoster = nextRoster
             refresh()
+            reconcileStaleAttachedWork(in: workspace)
+        }
+    }
+
+    /// When a fresh `subagent.roster` read reports fewer running processes or helpers than an
+    /// attached chat's older local state, ask that chat to reconcile its Terminal / Team snapshot
+    /// immediately instead of waiting out a missed event or off-screen interval.
+    private func reconcileStaleAttachedWork(in workspace: BotWorkspace) {
+        let home = homeProfile(in: workspace)
+        let sessionsByKey = workspace.sessionsByKey
+        for (key, conversation) in workspace.attachedConversations {
+            let snapshot: LiveWorkRoster.Snapshot?
+            if key.hasPrefix("bot:"), let roster = workspace.roster {
+                let botName = String(key.dropFirst(4))
+                let canonical = roster.bot(named: botName)?.canonicalSession
+                let ids = [canonical?.id, canonical?.resolvedID].compactMap { $0 }
+                snapshot = ids.isEmpty ? nil : liveWorkRoster.read(storedIDs: ids, profile: botName)
+            } else {
+                snapshot = liveWorkRoster.read(forKey: key, sessionsByKey: sessionsByKey, homeProfile: home)
+            }
+            guard let snapshot else { continue }
+            let localProcesses = conversation.runningProcessCount
+            let processState = conversation.liveWorkProcessEventState
+            if localProcesses > snapshot.counts.processes, processState == nil || snapshot.at > processState!.at {
+                Task { await conversation.refreshProcesses() }
+            }
+            if let helperStore = conversation.helpersIfLoaded, helperStore.hasLiveHelpers {
+                let helperState = helperStore.liveWorkEventState
+                let localHelpers = helperStore.teams.reduce(0) { $0 + $1.runningCount + $1.waitingCount }
+                if localHelpers > snapshot.counts.subagents, helperState == nil || snapshot.at > helperState!.at {
+                    Task { await helperStore.reconcile() }
+                }
+            }
         }
     }
 

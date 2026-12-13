@@ -213,7 +213,10 @@ struct TeamView: View {
         #if os(iOS)
         .toolbarTitleDisplayMode(style == .page ? .large : .inline)
         #endif
-        .task { await store.loadStatus() }
+        .task {
+            await store.loadStatus()
+            await store.reconcile()
+        }
         .alert(store.message ?? "", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
             Button("OK", role: .cancel) {}
         }
