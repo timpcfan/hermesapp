@@ -54,8 +54,27 @@ LOCK = threading.Lock()
 PROCS = {}  # process id -> {stored, command, cwd, pid, started, running, exit_code, exited_at, reason, output, notify, persist}
 # Hermes 0.22 starts `message_agent`'s delivery without `persist_on_release`, so it stops with the sender's chat.
 DELIVERIES = {"persist": False}
+# Mock-only controls for testing failure/recovery and Session Authority's minimal row shape.
+FAIL_LIST = {"count": 0}
+SHAPE = {"authority_only": False}
 HOME = os.path.expanduser("~")
 MARKER = "__HERMES_CWD_3fa9c2d1e0b4__"
+
+
+def check_authority_profile(params):
+    """Under --session-authority, `gateway/session_controls.py` routes by `profile` (defaulting to
+    launch profile), so querying a secondary profile's session without `profile` answers 4001 not_found."""
+    if not B["CONFIG"].get("session_authority"):
+        return
+    sid = params.get("session_id") or ""
+    runtime = B["RUNTIME"].get(sid)
+    if runtime is None:
+        raise B["RPCError"](4001, "not_found", {"reason": "not_found"})
+    wanted = params.get("profile") or "default"
+    if wanted not in B["PROFILES"]:
+        raise B["RPCError"](4001, "profile_mismatch", {"reason": "profile_mismatch"})
+    if wanted != runtime["profile"]:
+        raise B["RPCError"](4001, "not_found", {"reason": "not_found"})
 
 
 def install(backend_globals, gateway_module, chats_module):
@@ -65,6 +84,11 @@ def install(backend_globals, gateway_module, chats_module):
     previous_list, previous_kill = methods.get("process.list"), methods.get("process.kill")
 
     def process_list(params):
+        check_authority_profile(params)
+        with LOCK:
+            if FAIL_LIST["count"] > 0:
+                FAIL_LIST["count"] -= 1
+                raise B["RPCError"](5001, "storage_unavailable", {"reason": "storage_unavailable"})
         stored = stored_for(params.get("session_id") or "")
         with LOCK:
             # Hermes's registry lets go of a finished process after a while: the list no longer has it.
@@ -73,6 +97,7 @@ def install(backend_globals, gateway_module, chats_module):
         return {"processes": mine + others}
 
     def process_kill(params):
+        check_authority_profile(params)
         pid = params.get("process_id") or ""
         if not pid:
             raise B["RPCError"](4012, "process_id required")
@@ -105,6 +130,9 @@ def install(backend_globals, gateway_module, chats_module):
     routes[("POST", "/api/mock/processes/reset")] = lambda query, body: (200, {"ok": True, "forgot": reset()})
     routes[("POST", "/api/mock/processes/deliveries")] = mock_deliveries
     routes[("POST", "/api/mock/processes/reveal")] = mock_reveal
+    routes[("POST", "/api/mock/processes/fail-list")] = mock_fail_list
+    routes[("POST", "/api/mock/processes/shape")] = mock_shape
+    routes[("POST", "/api/mock/processes/emit-output")] = mock_emit_output
 
     original_bot = B["run_turn"]
 
@@ -156,8 +184,21 @@ def sid_for(stored):
 
 
 def entry(pid, p):
+    if SHAPE["authority_only"]:
+        # `gateway/session_ancillary.py::process_snapshot`: no uptime_seconds, cwd, pid, output_preview.
+        return {
+            "session_id": pid,
+            "command": p["command"][:200],
+            "status": "running" if p["running"] else "exited",
+            "exit_code": p["exit_code"],
+            "started_epoch": p["started"],
+            "exited_at": p["exited_at"] or None,
+            "completion_reason": p["reason"] if not p["running"] else None,
+            "output_tail": p["output"][-32768:],
+        }
     row = {"session_id": pid, "command": p["command"][:200], "cwd": p["cwd"], "pid": p["pid"],
            "started_at": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(p["started"])),
+           "started_epoch": p["started"],
            "uptime_seconds": int(time.time() - p["started"]), "status": "running" if p["running"] else "exited",
            "output_preview": p["output"][-200:], "output_tail": p["output"][-4000:]}
     if p["notify"]:
@@ -545,8 +586,40 @@ def mock_reveal(query, body):
     return 200, {"ok": True, "process": pid}
 
 
+def mock_fail_list(query, body):
+    with LOCK:
+        FAIL_LIST["count"] = max(0, int((body or {}).get("count") or 0))
+        count = FAIL_LIST["count"]
+    return 200, {"ok": True, "count": count}
+
+
+def mock_shape(query, body):
+    with LOCK:
+        SHAPE["authority_only"] = bool((body or {}).get("authority_only"))
+        authority_only = SHAPE["authority_only"]
+    return 200, {"ok": True, "authority_only": authority_only}
+
+
+def mock_emit_output(query, body):
+    body = body or {}
+    pid = str(body.get("process_id") or f"proc_{uuid.uuid4().hex[:12]}")
+    chunk = str(body.get("chunk") or "unlisted output\n")
+    sid = body.get("session_id")
+    stored = body.get("stored")
+    if not sid and stored:
+        sid = sid_for(stored)
+    if not sid:
+        sid = next(reversed(list(B["RUNTIME"])), None)
+    if not sid:
+        return 404, {"detail": "No runtime session"}
+    B["emit"](sid, "agent.terminal.output", {"process_id": pid, "chunk": chunk})
+    return 200, {"ok": True, "session_id": sid, "process_id": pid}
+
+
 def reset():
     with LOCK:
         count = len(PROCS)
         PROCS.clear()
+        FAIL_LIST["count"] = 0
+        SHAPE["authority_only"] = False
     return count

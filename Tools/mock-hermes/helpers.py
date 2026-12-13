@@ -33,7 +33,7 @@ C = None  # chats.py module
 
 LOCK = threading.RLock()
 HELPERS = {}        # subagent_id -> helper state
-STATE = {"paused": False}
+STATE = {"paused": False, "drop_complete": False}
 TREES = {}          # session key -> [entry]
 TREE_FILES = {}     # path -> saved JSON
 MAX_CONCURRENT = 3
@@ -49,6 +49,7 @@ def install(backend_globals, gateway_module, chats_module):
         "subagent.steer": subagent_steer, "delegation.status": delegation_status, "delegation.pause": delegation_pause,
         "spawn_tree.save": spawn_tree_save, "spawn_tree.list": spawn_tree_list, "spawn_tree.load": spawn_tree_load,
     })
+    B["HTTP_ROUTES"][("POST", "/api/mock/helpers/drop-complete")] = mock_drop_complete
     original = C.run_chat_turn
 
     def run_chat_turn(sid, text):
@@ -69,9 +70,23 @@ def rpc_error(code, message):
 
 def runtime_owned(params):
     sid = params.get("session_id") or ""
-    if sid not in B["RUNTIME"]:
-        raise rpc_error(4001, "session not found or not owned by this transport")
+    runtime = B["RUNTIME"].get(sid)
+    if runtime is None:
+        raise rpc_error(4001, "not_found" if B["CONFIG"].get("session_authority") else "session not found or not owned by this transport")
+    if B["CONFIG"].get("session_authority"):
+        wanted = params.get("profile") or "default"
+        if wanted not in B["PROFILES"]:
+            raise B["RPCError"](4001, "profile_mismatch", {"reason": "profile_mismatch"})
+        if wanted != runtime["profile"]:
+            raise B["RPCError"](4001, "not_found", {"reason": "not_found"})
     return sid
+
+
+def mock_drop_complete(query, body):
+    with LOCK:
+        STATE["drop_complete"] = bool((body or {}).get("drop", True))
+        dropped = STATE["drop_complete"]
+    return 200, {"ok": True, "drop": dropped}
 
 
 # ---------------------------------------------------------------- the team
@@ -310,7 +325,10 @@ def finish(helper, status, text, extra=None):
     log(helper, "final", f"status={status} duration={duration}s summary: {text[:160]}")
     helper["status"] = status
     helper["result"] = payload
-    emit(helper, "subagent.complete", payload)
+    with LOCK:
+        drop = STATE["drop_complete"]
+    if not drop:
+        emit(helper, "subagent.complete", payload)
 
 
 def run_lead(lead, scale):
