@@ -117,6 +117,7 @@ final class FileEditorModel {
     var text = ""
     private(set) var original = ""
     private(set) var language: String?
+    private(set) var byteSize = 0
     private(set) var isTruncated = false
     private(set) var isBinary = false
     private(set) var isLoading = false
@@ -129,6 +130,9 @@ final class FileEditorModel {
     var caretLine = 1
     /// Manual file-tree visibility override for this File tab (`nil` follows the width threshold).
     var showsFileTreeOverride: Bool?
+    /// Requested view mode for Markdown files in this tab: defaults to rendered preview so
+    /// opening a `.md` file reads cleanly while keeping per-tab source switches across tab hops.
+    var markdownMode: MarkdownFilePreview.Mode = .preview
     /// Saved this session, so the status line says Hermes sees it next turn.
     private(set) var savedOnce = false
 
@@ -140,6 +144,24 @@ final class FileEditorModel {
     var name: String { ProjectPath.lastComponent(path) }
     var isEdited: Bool { hasLoaded && text != original }
     var isEditable: Bool { hasLoaded && !isTruncated && !isBinary }
+    var isMarkdownFile: Bool { MarkdownFilePreview.isMarkdownFile(path: path) }
+
+    /// Why a Markdown file cannot render in Preview mode right now, or `nil` when it can.
+    var markdownFallbackReason: MarkdownFilePreview.FallbackReason? {
+        guard hasLoaded, !isBinary, isMarkdownFile else { return nil }
+        return MarkdownFilePreview.fallbackReason(text: text, isTruncated: isTruncated)
+    }
+
+    /// Actual display mode for this tab once loaded (falls back to `.source` for non-Markdown,
+    /// binary, truncated, or oversized files).
+    var effectiveMarkdownMode: MarkdownFilePreview.Mode {
+        guard hasLoaded else { return .source }
+        return MarkdownFilePreview.effectiveMode(
+            path: path, requested: markdownMode, text: text, isTruncated: isTruncated, isBinary: isBinary
+        )
+    }
+
+    var showsMarkdownPreview: Bool { effectiveMarkdownMode == .preview }
 
     /// Lines changed since the file was opened or saved.
     var changedLines: Int {
@@ -160,6 +182,7 @@ final class FileEditorModel {
         do {
             let file = try await backend.readText(path, profile: inspector?.profile)
             language = file.language
+            byteSize = file.byteSize
             isTruncated = file.truncated
             isBinary = file.binary
             original = file.text

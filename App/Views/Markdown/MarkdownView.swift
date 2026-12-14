@@ -674,6 +674,7 @@ private struct MarkdownImage: View {
     @Environment(\.gatewayHosts) private var gatewayHosts
     @Environment(\.references) private var references
     @Environment(\.mediaViewer) private var viewer
+    @Environment(\.markdownBasePath) private var markdownBasePath
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var decoded: PlatformImage?
     @State private var failed = false
@@ -752,13 +753,20 @@ private struct MarkdownImage: View {
     }
 
     /// A picture file on the gateway the image names: only a picture's extension, so a reply
-    /// that names a log or an archive doesn't download it.
+    /// that names a log or an archive doesn't download it. When previewing a Markdown file in the
+    /// Inspector (`markdownBasePath`), safe relative image paths under that file's folder resolve
+    /// through the same gateway image loader (`MarkdownFilePreview.resolveRelativeImagePath`).
     private var gatewayPicture: String? {
-        guard let path = GatewayFileLink.path(fromLink: source),
-              let dot = path.lastIndex(of: "."),
-              Self.pictureExtensions.contains(path[path.index(after: dot)...].lowercased())
-        else { return nil }
-        return path
+        if let path = GatewayFileLink.path(fromLink: source),
+           let dot = path.lastIndex(of: "."),
+           Self.pictureExtensions.contains(path[path.index(after: dot)...].lowercased()) {
+            return path
+        }
+        if let basePath = markdownBasePath,
+           let resolved = MarkdownFilePreview.resolveRelativeImagePath(source, relativeToDocumentPath: basePath) {
+            return resolved
+        }
+        return nil
     }
 
     private static let pictureExtensions: Set<String> = ["png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "tif", "tiff", "bmp"]
@@ -932,4 +940,7 @@ extension EnvironmentValues {
     /// any other waits for a tap (`WebLink.isOnGateway`). Empty where no gateway is known, so
     /// every picture waits.
     @Entry var gatewayHosts: Set<String> = []
+    /// The gateway path of the Markdown file being previewed in the Inspector, so safe relative
+    /// image paths under its folder resolve through `GatewayFileImage`. Nil in chats.
+    @Entry var markdownBasePath: String? = nil
 }
