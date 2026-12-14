@@ -323,7 +323,7 @@ struct AssistantTurnView: View, Equatable {
             Button("Reply", systemImage: "arrowshape.turn.up.left") {
                 quoteActions.reply(.assistant(turn), quoteActions.assistantName, turn.copyableText)
             }
-            Button("Reply to Words…", systemImage: "text.quote") {
+            Button("Quote Words…", systemImage: "text.quote") {
                 quoteActions.choose(.assistant(turn), quoteActions.assistantName, turn.copyableText)
             }
             Divider()

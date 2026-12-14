@@ -325,7 +325,7 @@ struct ComposerView: View {
             if id != nil { focused.wrappedValue = true }
         }
         #if os(macOS)
-        // Reply to Selection puts the cursor here every time, the same words quoted again too —
+        // Quote Selection puts the cursor here every time, the same words quoted again too —
         // unless its comment editor is up: that popover takes the keys (`QuoteCommentEditor`).
         .modifier(QuoteEditorFocus(conversation: conversation, focused: focused))
         #endif
@@ -1675,7 +1675,7 @@ private struct QuoteCommentEditor: ViewModifier {
     }
 }
 
-/// Where the cursor goes when Reply quotes words (`docs/inbox.md` §4): the field, every time, the
+/// Where the cursor goes when Quote quotes words (`docs/inbox.md` §4): the field, every time, the
 /// same words quoted again too — unless its comment editor is up, which takes the keys instead.
 private struct QuoteEditorFocus: ViewModifier {
     let conversation: ConversationModel

@@ -476,7 +476,7 @@ struct HermesCommands: Commands {
 
             #if os(macOS)
             // Words selected in a finished reply quote into the composer (`docs/inbox.md` §4).
-            Button("Reply to Selection") {
+            Button("Quote Selection") {
                 conversation?.selectedWords.reply()
             }
             .keyboardShortcut("r", modifiers: [.command, .shift])

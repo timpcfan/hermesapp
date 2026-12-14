@@ -684,7 +684,7 @@ final class ReplyUIKitTextView: UITextView, ReplyBlockOwner, UITextViewDelegate 
         guard let replyQuote = environment.values.replyQuote, QuotedReply.quotes(passage) else {
             return UIMenu(children: suggestedActions)
         }
-        let reply = UIAction(title: String(localized: "Reply"), image: UIImage(systemName: "arrowshape.turn.up.left")) { [weak self] _ in
+        let reply = UIAction(title: String(localized: "Quote"), image: UIImage(systemName: "text.quote")) { [weak self] _ in
             replyQuote.quote(passage)
             self?.clearSelection()
         }

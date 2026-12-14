@@ -474,29 +474,29 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
 
 ### Reply with a quote
 
-- **Start:** the message menu's Reply (on replies and your messages), Reply to Words… (a sheet
+- **Start:** the message menu's Reply (on replies and your messages), Quote Words… (a sheet
   where you select the words), or, on iPhone and iPad, a swipe left on a message. The Mac never
   swipes one: a drag there selects words (below). Replies with code blocks or tables scroll
   sideways themselves, so they take Reply from the menu.
   - On the Mac, words selected in a finished reply quote in one step (`selectionReplyButton`).
-    Reply floats 6 points under the selection's end, kept inside the reply's column, or 6 points
+    Quote floats 6 points under the selection's end, kept inside the reply's column, or 6 points
     above its first line when below would reach the composer or the chat's faded edges
     (`QuotedReply.SelectionPlacement`). It shows once the drag that selects ends, and steps aside
     while the selection is empty or only spaces, while the chat scrolls, while a reply streams and
     while the selection's menu is open. The selection's own menu puts Reply above the system's
-    items (macOS may still add Ask Siri at the very top), and Chat → Reply to Selection (⇧⌘R)
+    items (macOS may still add Ask Siri at the very top), and Chat → Quote Selection (⇧⌘R)
     does the same from the keyboard; it is dimmed when no words in a finished reply are selected.
-    Reply clears the selection and opens the passage editor. Right-click outside the
-    selection still opens the message menu. Reply to Words… stays, for picking words from the
+    Quote clears the selection and opens the passage editor. Right-click outside the
+    selection still opens the message menu. Quote Words… stays, for picking words from the
     whole reply.
   - On iPhone and iPad, words selected in a finished reply quote in one step too. A long press on
-    the words selects them in place ([chat.md](chat.md) §3), and Reply comes first in the edit
-    menu, before Copy and the system's items, for a selection that isn't only spaces. Reply quotes
+    the words selects them in place ([chat.md](chat.md) §3), and Quote comes first in the edit
+    menu, before Copy and the system's items, for a selection that isn't only spaces. Quote quotes
     the selected words from that reply, clears the selection and opens the passage editor;
-    selecting more and choosing Reply again adds another quote. A streaming reply and
+    selecting more and choosing Quote again adds another quote. A streaming reply and
     your own messages aren't selectable in place: their long press opens the message menu, as a
     long press off the words does (a code block, a table, an image, the margin) and as "…" and
-    VoiceOver's actions do. Select Text and Reply to Words… stay in that menu.
+    VoiceOver's actions do. Select Text and Quote Words… stay in that menu.
   - On iPhone and iPad the swipe is a UIKit pan that begins only on a drag to the left
     (`SidewaysSwipe`): a SwiftUI drag on each reply took the chat's vertical drags, and the chat
     stopped scrolling under a finger that started on a reply. A drag to the right from the
@@ -504,9 +504,9 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
     touched down (`SidewaysSwipe.travel`), so it replies when let go 64 points to the left of
     there, and a shorter swipe springs back.
   - On the Mac neither a mouse drag nor a sideways scroll quotes a message: a drag selects the
-    words (the selection's Reply then floats beside them), and a sideways scroll scrolls the chat
-    as any other scroll does. Reply comes from the message menu, Reply to Words…, the selection's
-    Reply or Chat → Reply to Selection (⇧⌘R).
+    words (the selection's Quote then floats beside them), and a sideways scroll scrolls the chat
+    as any other scroll does. Quote comes from the message menu, Quote Words…, the selection's
+    Quote or Chat → Quote Selection (⇧⌘R).
 - **Composing:** the reply bar ("Replying to Hermes", the quote, ✕) sits in the composer and the
   passage flashes where it is. Quoting never scrolls the chat to the passage (`QuotedReply.Flash`):
   the chat counts a row as visible only once 40% of it shows, so a tall reply read near its top
@@ -534,13 +534,13 @@ shimmering, one line per Bot, at most two, then "+1 more" (`RoomTranscript.think
   left unlinked. Older records and messages from another device without such a link show their
   quotes without a source link.
 
-Reply opens an editor for the selected passage, including while the composer is collapsed. Save
-adds it to the bar and reopens a collapsed composer, where its comment can be edited or removed with
-the passage; Cancel leaves the draft unchanged. Each comment is stored with
+Quote opens an editor for the selected passage, including while the composer is collapsed. Save
+(⌘Return too) adds it to the bar and reopens a collapsed composer, where its comment can be edited or
+removed with the passage; Cancel leaves the draft unchanged. Each comment is stored with
 its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
-On the Mac the editor is a popover, a window of its own: it takes the keys while it shows, and the
-composer's field lets go of them until it closes, or taking them back would close the editor's caret
-as it appeared.
+On the Mac the editor is a popover, a window of its own: it takes the keys as it opens, so Quote can
+be followed by typing, and the composer's field lets go of them until it closes, or taking them back
+would close the editor's caret as it appeared.
 The same form carries four or more passages, while legacy messages retain their three-quote boundary.
 Sent bubbles show each comment beneath its passage; queued messages open back into the composer.
 Old block quotes and version 1 and 2 envelopes remain readable. Version 1 has no boundary after the
@@ -807,8 +807,8 @@ region, `snooze.py`, or `--no-snooze` without its plugin) and a real Hermes:
   right from the edge goes back to the list on iPhone. The message keeps under the finger from
   touch-down: let go 64 points left of it and it replies, short of that and it springs back.
 - On the Mac, a sideways scroll on a reply scrolls the chat like any other scroll, and a mouse
-  drag over a reply selects its words: neither quotes it. Reply and Reply to Words… in the
-  message's menu, the Reply beside a selection and ⇧⌘R do.
+  drag over a reply selects its words: neither quotes it. Quote and Quote Words… in the
+  message's menu, the Quote beside a selection and ⇧⌘R do.
 - Reply to four messages: the bar says "Replying with 4 quotes", and ✕ on one removes only that
   one. Sent, the bubble shows the quotes in the order picked,
   each jumping back to its own passage. While a turn runs ("approve", "slow"), quote and send

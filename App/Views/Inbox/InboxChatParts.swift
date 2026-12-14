@@ -385,27 +385,118 @@ struct PassageCommentEditor: View {
                     .textSelection(.enabled)
             }
             .frame(maxHeight: 180)
+            #if os(macOS)
+            CommentField(text: $comment, onSave: { onSave(comment) })
+                .frame(minHeight: 100, maxHeight: 220)
+            #else
             TextEditor(text: $comment)
                 .font(.body)
                 .focused($focused)
                 .frame(minHeight: 100, maxHeight: 220)
                 .accessibilityLabel("Comment")
+            #endif
             HStack {
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
                 Spacer()
-                Button("Save") { onSave(comment) }.keyboardShortcut(.defaultAction)
+                Button("Save") { onSave(comment) }
+                    .keyboardShortcut(.defaultAction)
+                    .help("Save (⌘↩)")
             }
         }
         .padding(20)
         .frame(minWidth: 280, idealWidth: 420)
+        #if os(iOS)
         .task {
             // The popover's window takes the keys a moment after it shows; asking for the
             // editor's before that is undone when it does.
             try? await Task.sleep(for: .milliseconds(80))
             focused = true
         }
+        #endif
     }
 }
+
+#if os(macOS)
+/// The comment's field on the Mac: an NSTextView that asks for the keys as the popover appears, so
+/// Quote can be followed by typing, and saves with ⌘Return. SwiftUI's TextEditor leaves the first to
+/// the popover's window and turns the second into a newline (`docs/inbox.md` §4).
+struct CommentField: NSViewRepresentable {
+    @Binding var text: String
+    let onSave: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.drawsBackground = false
+        scroll.hasVerticalScroller = true
+        scroll.borderType = .noBorder
+        let view = CommentTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
+        view.delegate = context.coordinator
+        view.font = .preferredFont(forTextStyle: .body)
+        view.textColor = .labelColor
+        view.isRichText = false
+        view.allowsUndo = true
+        view.isAutomaticQuoteSubstitutionEnabled = false
+        view.isAutomaticDashSubstitutionEnabled = false
+        view.isHorizontallyResizable = false
+        view.isVerticallyResizable = true
+        view.autoresizingMask = [.width]
+        view.minSize = NSSize(width: 0, height: 0)
+        view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        view.textContainer?.widthTracksTextView = true
+        view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
+        view.textContainerInset = NSSize(width: 4, height: 6)
+        view.string = text
+        view.onSave = onSave
+        view.setAccessibilityLabel("Comment")
+        scroll.documentView = view
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        context.coordinator.parent = self
+        guard let view = scroll.documentView as? CommentTextView else { return }
+        view.onSave = onSave
+        if view.string != text { view.string = text }
+    }
+
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var parent: CommentField
+
+        init(_ parent: CommentField) { self.parent = parent }
+
+        func textDidChange(_ notification: Notification) {
+            guard let view = notification.object as? NSTextView else { return }
+            parent.text = view.string
+        }
+    }
+}
+
+/// The text view behind `CommentField`: Save is ⌘Return, and it takes the keys once its window is on
+/// screen.
+final class CommentTextView: NSTextView {
+    var onSave: (() -> Void)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let window = self.window else { return }
+            window.makeFirstResponder(self)
+        }
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Return and the keypad's Enter, with ⌘: Save, as the button says.
+        if event.keyCode == 36 || event.keyCode == 76, event.modifierFlags.contains(.command) {
+            onSave?()
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+#endif
 
 /// The quote at the top of a reply (`quotedBubble`): who said it and one line of it. Tapping it
 /// goes back to the passage when this device knows where it was.
@@ -504,7 +595,7 @@ struct ChooseQuoteSheet: View {
                 .padding(.horizontal, 12)
                 // Selecting only: the words stay as they were.
                 .onChange(of: editable) { _, now in if now != text { editable = text } }
-                .navigationTitle("Reply to \(author)")
+                .navigationTitle("Quote from \(author)")
                 #if os(iOS)
                 .navigationBarTitleDisplayMode(.inline)
                 #endif
@@ -513,7 +604,7 @@ struct ChooseQuoteSheet: View {
                         Button("Cancel") { dismiss() }
                     }
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Reply") {
+                        Button("Quote") {
                             onReply(chosen.isEmpty ? text : chosen)
                             dismiss()
                         }
@@ -619,7 +710,7 @@ private struct ReadOnlyText: UIViewRepresentable {
 /// iPhone and iPad only. There the drag is UIKit's, begun only by a drag to the left: a SwiftUI
 /// drag on each reply took the chat's vertical drags too, and the chat stopped scrolling. On the
 /// Mac a drag selects words and a sideways scroll scrolls the chat, so neither ever swipes a
-/// message: Reply comes from the message's menu, Reply to Words…, the selection's Reply or ⇧⌘R.
+/// message: Quote comes from the message's menu, Quote Words…, the selection's Quote or ⇧⌘R.
 struct SwipeToReply: ViewModifier {
     let isEnabled: Bool
     let action: () -> Void

@@ -1033,8 +1033,8 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         guard let menu = super.menu(for: event) else { return nil }
         Self.disableEditing(in: menu)
         if let words = environment.values.selectionReply?.words, words.canReply {
-            // The shortcut is shown, not handled here: Chat → Reply to Selection owns ⇧⌘R.
-            let reply = NSMenuItem(title: "Reply", action: #selector(replyToSelection(_:)), keyEquivalent: "r")
+            // The shortcut is shown, not handled here: Chat → Quote Selection owns ⇧⌘R.
+            let reply = NSMenuItem(title: "Quote", action: #selector(replyToSelection(_:)), keyEquivalent: "r")
             reply.keyEquivalentModifierMask = [.command, .shift]
             reply.target = self
             menu.insertItem(.separator(), at: 0)
@@ -1737,7 +1737,7 @@ extension EnvironmentValues {
 }
 
 /// Words selected in one of a chat's finished replies (`docs/inbox.md` §4): what Reply beside
-/// them and Chat → Reply to Selection quote, and where Reply floats.
+/// them and Chat → Quote Selection quote, and where Quote floats.
 @Observable
 final class SelectedReplyWords {
     /// Words that can be quoted are selected.
@@ -1752,7 +1752,7 @@ final class SelectedReplyWords {
     var buttonSize = CGSize(width: 76, height: 28)
     /// The selection's menu is open.
     private(set) var menuOpen = false
-    /// Counts Reply to Selection, so the composer takes the cursor every time, even when the
+    /// Counts Quote Selection, so the composer takes the cursor every time, even when the
     /// same words of the same message are quoted again and the quote itself doesn't change.
     private(set) var replies = 0
     /// The chat is scrolling, or a reply is streaming: Reply steps aside until it settles.
@@ -1762,7 +1762,7 @@ final class SelectedReplyWords {
     @ObservationIgnored private weak var owner: ReplyNSTextView?
     @ObservationIgnored private var quote: (@MainActor (String) -> Void)?
     @ObservationIgnored private var passage = ""
-    /// The overlay Reply floats in, flipped, over the whole chat.
+    /// The overlay Quote floats in, flipped, over the whole chat.
     @ObservationIgnored weak var canvas: NSView?
     @ObservationIgnored private var scrollWatch: (any NSObjectProtocol)?
     @ObservationIgnored private var relocating = false
@@ -1777,7 +1777,7 @@ final class SelectedReplyWords {
         return CGRect(origin: origin, size: buttonSize)
     }
 
-    /// Reply to Selection: quotes the selected words into the composer and clears the selection.
+    /// Quote Selection: quotes the selected words into the composer and clears the selection.
     func reply() {
         guard canReply, let owner, let quote else { return }
         let passage = self.passage
@@ -1871,12 +1871,12 @@ struct SelectionReplyOverlay: View {
         ZStack(alignment: .topLeading) {
             SelectionCanvas(words: words)
             Button { words.reply() } label: {
-                Label("Reply", systemImage: "arrowshape.turn.up.left")
+                Label("Quote", systemImage: "text.quote")
                     .font(.system(size: 13, weight: .medium))
             }
             .glassButton()
-            .help("Reply (⇧⌘R)")
-            .accessibilityHint("Quotes the selected words in your reply")
+            .help("Quote (⇧⌘R)")
+            .accessibilityHint("Quotes the selected words in your message")
             .fixedSize()
             .onGeometryChange(for: CGSize.self) { $0.size } action: { words.buttonSize = $0 }
             .offset(x: origin.x, y: origin.y)

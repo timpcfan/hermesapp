@@ -214,7 +214,7 @@ final class SelectedWordsUITests: XCTestCase {
         XCTAssertTrue(reply.waitForExistence(timeout: 30), "no finished reply")
         revealReply(reply, in: app)
         word(at: 75, in: reply).press(forDuration: 1.2)
-        let menuReply = app.menuItems["Reply"].firstMatch
+        let menuReply = app.menuItems["Quote"].firstMatch
         XCTAssertTrue(menuReply.waitForExistence(timeout: 5))
         menuReply.tap()
         let editor = app.textViews["Comment"]
@@ -255,10 +255,10 @@ final class SelectedWordsUITests: XCTestCase {
     @MainActor
     private func quote(_ word: XCUICoordinate, in app: XCUIApplication, named name: String) {
         word.press(forDuration: 1.2)
-        let reply = app.menuItems["Reply"].firstMatch
-        XCTAssertTrue(reply.waitForExistence(timeout: 5), "no Reply in the edit menu")
+        let reply = app.menuItems["Quote"].firstMatch
+        XCTAssertTrue(reply.waitForExistence(timeout: 5), "no Quote in the edit menu")
         // The edit menu, not the message menu, which also starts with Reply.
-        let messageMenu = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Reply to Words…'")).firstMatch
+        let messageMenu = app.descendants(matching: .any).matching(NSPredicate(format: "label == 'Quote Words…'")).firstMatch
         XCTAssertFalse(messageMenu.exists, "the long press opened the message menu")
         attach(name)
         reply.tap()

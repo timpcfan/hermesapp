@@ -230,7 +230,7 @@ final class ConversationModel: Identifiable {
     var quoteEdit: QuoteEdit?
     #if os(macOS)
     /// Words selected in one of this chat's finished replies, for Reply beside them and Chat →
-    /// Reply to Selection (`docs/inbox.md` §4).
+    /// Quote Selection (`docs/inbox.md` §4).
     let selectedWords = SelectedReplyWords()
     #endif
     /// A row to flash in the transcript (the passage just quoted, or a quote's source): bumped
