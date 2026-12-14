@@ -1407,4 +1407,19 @@ public enum TranscriptWindow {
     public static func dropsOnlyBelow(firstGoingTop: Double, screenBottom: Double) -> Bool {
         firstGoingTop >= screenBottom
     }
+
+    /// Sub-point rounding tolerance when comparing the reading column width saved for `aboveRoom`
+    /// against the current width.
+    public static let widthMatchTolerance: Double = 0.5
+
+    /// Whether placeholder room measured for rows dropped above the screen (`aboveRoom`) still
+    /// matches the current reading column width. After a window or sidebar resize, dropped rows
+    /// re-wrap to different heights, so bringing them back must discard the stale room and anchor
+    /// the first visible row instead.
+    public static func keepsDroppedAboveRoom(measuredAt: Double?, currentWidth: Double) -> Bool {
+        guard let measuredAt, measuredAt.isFinite, currentWidth.isFinite, currentWidth > 0 else {
+            return false
+        }
+        return abs(measuredAt - currentWidth) < widthMatchTolerance
+    }
 }

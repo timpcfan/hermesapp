@@ -65,4 +65,15 @@ struct TranscriptScrollTests {
         // Counted from rows a page had pushed far above the view.
         #expect(!TranscriptWindow.dropsOnlyBelow(firstGoingTop: 2322, screenBottom: 11514))
     }
+
+    @Test("Dropped-above placeholder room is kept only while the reading width matches")
+    func droppedAboveRoomWidthCheck() {
+        #expect(TranscriptWindow.keepsDroppedAboveRoom(measuredAt: 760, currentWidth: 760))
+        #expect(TranscriptWindow.keepsDroppedAboveRoom(measuredAt: 760, currentWidth: 760.2))
+        #expect(!TranscriptWindow.keepsDroppedAboveRoom(measuredAt: 760, currentWidth: 580))
+        #expect(!TranscriptWindow.keepsDroppedAboveRoom(measuredAt: 580, currentWidth: 760))
+        #expect(!TranscriptWindow.keepsDroppedAboveRoom(measuredAt: nil, currentWidth: 580))
+        #expect(!TranscriptWindow.keepsDroppedAboveRoom(measuredAt: 580, currentWidth: 0))
+        #expect(!TranscriptWindow.keepsDroppedAboveRoom(measuredAt: .nan, currentWidth: 580))
+    }
 }
