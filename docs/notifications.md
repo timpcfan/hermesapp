@@ -243,7 +243,7 @@ read them, and they reach Apple through our relay."
 | Question: `on_human_input_request` `clarify` | "Hermes has a question" · chat · the first question | `QUESTION`: up to 3 choices (for a single, single-select question), Reply… | Time Sensitive | session | `notificationQuestion`, `notificationExpandedQuestion`, `notificationActionsQuestion`, `notificationReplyField` |
 | Password: `on_human_input_request` for `sudo`, secrets and other value prompts | "Hermes needs a password" · chat · "For `<command>`" for sudo (never the value) | `PASSWORD` (`OPEN` on the wire): no actions; opens the chat with its card docked | Time Sensitive | session | `notificationApproval` text variant |
 | Turn finished: `pre_llm_call` → `on_session_end`, completed with text, when the turn ran at least the Replies threshold (30 s) or this device was watching the chat when it started and has left since | chat title (or the Bot) · the reply's first 4 lines | `REPLY`: Reply… | Active | session | `notification` |
-| Scheduled task delivered (`deliver: apppush`, `failure_deliver: apppush:fail`) | task name · "Failed" when it failed · the result's first lines | `TASK`: Open | Passive (Active if failed) | `task:<job id>` | `notificationTask`, `notificationTaskFailed` |
+| Scheduled task delivered (`deliver: apppush`, `failure_deliver: apppush:fail`) | task name · "Failed" when it failed · the result's first lines. When a succeeded task also delivers to one Bot Chat (`deliver: local:<session>,apppush`), it is sent as a `reply` for that chat (opening that chat on tap instead of Tasks); failures intentionally remain `task_failed` and open Tasks | `TASK`: Open (`REPLY` when delivered to a Bot Chat) | Passive (Active if failed or delivered to a Bot Chat) | `task:<job id>` (session when delivered to a Bot Chat) | `notificationTask`, `notificationTaskFailed` |
 | Bot message in a group chat: `on_room_member_activity` `message.delta`, settled after 5 s of quiet | Bot name · room · the message's first lines | `MESSAGE`: Reply… (a communication notification) | Active | `room:<id>` | `notificationBot` |
 | Board card needs you (`kanban_task_blocked`, waiting on a person), is ready for review or stopped (the watcher: `review_requested`, `gave_up`, `crashed`), is done (`kanban_task_completed`) | "Ada needs you on “…”" with the question; "Ready for review"; "Stopped"; "Done" | `CARD`: Reply…, Open (needs you); `BOARD`: Open | Time Sensitive for needs-you; Active for review and stopped; Passive for done | `board:<board>` | `notificationApproval` with card copy ([board.md](board.md)) |
 | A widget request: a reply (`on_session_end`) with an `approval`, `choice` or `form` that isn't resolved (`hermes-app-widgets`: a directive whose widget is in its store, or an inline block), whatever the Replies threshold | "Hermes needs your OK" ("Ops needs your OK") · chat · the widget's title; a private one says only "Hermes sent a request" | `OPEN` only (kind `widget`): answered on its card, where Face ID and the signature are ([widgets.md](widgets.md) §12). Its claim (`pre_tool_call` on `widget` claim or resolve) withdraws it | Time Sensitive for approvals, else Active | session | `notificationApproval` with widget copy |
@@ -265,7 +265,10 @@ it and the app hides it in the chat, so the plugin sends no reply for it either 
 Rules:
 
 - **Grouping.** `threadIdentifier` is the chat (session), room, task, board or profile, so a chat's
-  notifications stack (`notificationStack`); the chat title is the subtitle.
+  notifications stack (`notificationStack`); the chat title is the subtitle. Scheduled tasks that
+  also deliver to a single Bot Chat (`local:<session>`) group under that session, collapse per job,
+  and still follow the Scheduled tasks setting (`tasks=all`, via `origin: "routine"`), without the
+  Replies turn-duration threshold.
 - **One per request.** `apns-collapse-id` is the request id, so a repeat replaces, never duplicates.
   Replies collapse per chat, task results per job, card news per card, tidies per profile.
 - **Size.** The relay and APNs take 4096 bytes. The plugin clips each text by UTF-8 bytes (a command
