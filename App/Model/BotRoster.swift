@@ -189,6 +189,7 @@ final class BotRoster {
     @ObservationIgnored private var rosterRecheck: Task<Void, Never>?
     @ObservationIgnored private var sessionsTick: Task<Void, Never>?
     @ObservationIgnored private var sessionsTickedAt = Date.distantPast
+    @ObservationIgnored private var pendingSessionChangeNotice: SessionsChangedNotice?
     @ObservationIgnored private var rosterRecheckedAt = Date.distantPast
     @ObservationIgnored private var sharingRead: Set<String> = []
     @ObservationIgnored private var readThrottle = ReadThrottle()
@@ -1041,6 +1042,7 @@ final class BotRoster {
         rosterRecheck = nil
         sessionsTick?.cancel()
         sessionsTick = nil
+        pendingSessionChangeNotice = nil
         busyClearing?.cancel()
         busyClearing = nil
         FaceImageCache.stopRefetching(scope: botID.uuidString)
@@ -1413,7 +1415,7 @@ final class BotRoster {
         // No Projects screens in this build (`docs/projects.md`): their change event has no reader.
         if event.type == "projects.changed" { return }
         if event.type == "sessions.changed" {
-            sessionsChanged()
+            sessionsChanged(SessionsChangedNotice(payload: event.payload))
             return
         }
         // The Bot Screen's control moved (`display.lease`, to every client).
@@ -1764,7 +1766,13 @@ final class BotRoster {
     /// that is often the busy process on its machine. One tick serves them all: a quarter second
     /// after the first change, then at most every 3 s while changes keep coming (every 30 s while
     /// the Mac app is behind other apps).
-    private func sessionsChanged() {
+    private func sessionsChanged(_ notice: SessionsChangedNotice) {
+        if var pending = pendingSessionChangeNotice {
+            pending.merge(notice)
+            pendingSessionChangeNotice = pending
+        } else {
+            pendingSessionChangeNotice = notice
+        }
         guard sessionsTick == nil else { return }
         let spacing: Double = AppPresence.isInBack ? 30 : 3
         let wait = max(0.25, spacing - Date.now.timeIntervalSince(sessionsTickedAt))
@@ -1773,12 +1781,14 @@ final class BotRoster {
             guard let self, !Task.isCancelled else { return }
             self.sessionsTick = nil
             self.sessionsTickedAt = .now
+            let notice = self.pendingSessionChangeNotice ?? SessionsChangedNotice(fullRefresh: true)
+            self.pendingSessionChangeNotice = nil
             // Read marks (another device may have just read a Bot or a chat), the roster (a Bot may
             // have written where nothing streamed here), and the chat list's live lines.
             self.readMayHaveMoved()
             self.rosterMayHaveMoved()
             self.workspace?.unread.sessionsMayHaveMoved()
-            self.workspace?.activity.sessionsChanged()
+            self.workspace?.activity.sessionsChanged(notice)
             // A chat that appeared anywhere is the app's too (`docs/widgets.md` §11).
             self.workspace?.widgets.markKnownChats()
         }
@@ -1947,7 +1957,7 @@ final class BotRoster {
         var stored: [SessionMessage]?
         await withTaskGroup(of: OwnTurnRead.self) { group in
             group.addTask { .stored(try? await client.transcript(storedSessionID: chat, profile: name, limit: 12).messages) }
-            group.addTask { .running(await self.gatewayHoldsTurn(in: chat, within: limit)) }
+            group.addTask { .running(await self.gatewayHoldsTurn(in: chat, profile: name, within: limit)) }
             group.addTask {
                 try? await Task.sleep(for: .seconds(limit))
                 return .timedOut
@@ -1974,9 +1984,9 @@ final class BotRoster {
     /// Hermes lists the sessions of its own process (`tui_gateway`, where Bot Chats run): a turn in
     /// another Hermes process, a terminal's `--resume`, reads as not running, as it does for the
     /// chat's attach (`session.resume`'s `running`).
-    private func gatewayHoldsTurn(in chat: String, within limit: TimeInterval) async -> Bool? {
+    private func gatewayHoldsTurn(in chat: String, profile: String, within limit: TimeInterval) async -> Bool? {
         guard isConnected else { return nil }
-        let client = ProjectsClient(profile: nil) { [weak self] method, params in
+        let client = ProjectsClient(profile: profile) { [weak self] method, params in
             guard let self else { throw CancellationError() }
             return try await self.request(method, params, timeout: .seconds(limit))
         }
@@ -2074,6 +2084,7 @@ final class BotRoster {
             profiles = fresh
             index = Dictionary(fresh.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
             reorder()
+            workspace?.activity.profilesListUpdated()
         }
         guard fromGateway else { return }
         if !load.hasLiveList { load.gatewayAnswered() }

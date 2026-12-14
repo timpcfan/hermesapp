@@ -1371,6 +1371,12 @@ final class ConversationModel: Identifiable {
     private(set) var isWorking = false {
         didSet { if isWorking != oldValue { watchStuckTurn() } }
     }
+    /// When this conversation last transitioned out of a working turn locally. Used by
+    /// `LiveActivity` to ignore a stale `session.active_list` snapshot sent before the turn ended
+    /// without suppressing fresher remote turns (`ActiveSessionsRoster.mergeLine`).
+    @ObservationIgnored private(set) var lastTurnEndedAt: Date?
+    /// True while this conversation holds an active socket subscription on the connected gateway.
+    var isLiveSubscribed: Bool { runtimeSessionID != nil && gatewayRoster?.isConnected == true }
     private(set) var pendingApproval: ApprovalRequest?
     private(set) var liveStatus: String?
     /// The running turn's plan (the Inspector's Plan).
@@ -1441,6 +1447,7 @@ final class ConversationModel: Identifiable {
         if replying != isReplying { isReplying = replying }
         if working, isResting { isResting = false }
         if working != isWorking {
+            if !working { lastTurnEndedAt = .now }
             isWorking = working
             // This Turn's base, and Hermes's ink dots going out when it's done.
             if working, usesGateway, !isBotChat { inspector.turnStarted() }

@@ -1225,12 +1225,29 @@ final class BotWorkspace: Identifiable {
     }
 
     /// The inbox key of a stored session Hermes names (`session.active_list`): a Bot's chat, or
-    /// one of this gateway's chats (by its stable key, which survives compression).
-    func unreadKey(forStoredSession id: String) -> String {
-        if let roster, let bot = roster.profiles.first(where: { $0.canonicalSession?.id == id || $0.canonicalSession?.resolvedID == id }) {
-            return UnreadStore.botKey(bot.name)
+    /// one of this gateway's chats (by its stable key, which survives compression and scopes
+    /// non-home profiles via `ProfileRowKey`).
+    func unreadKey(forStoredSession id: String, profile: String? = nil) -> String {
+        let home = LiveWorkRoster.resolveHomeProfile(
+            configured: bot.profileName,
+            firstHomeSessionProfile: allSessions.first(where: { LiveWorkRoster.normalizedProfile($0.keyProfile) == nil })?.profile,
+            defaultRosterProfile: roster?.profiles.first(where: \.isDefault)?.name
+        )
+        let bots = (roster?.profiles ?? []).map {
+            ActiveSessionsRoster.BotIdentity(
+                name: $0.name,
+                canonicalID: $0.canonicalSession?.id,
+                resolvedID: $0.canonicalSession?.resolvedID
+            )
         }
-        return allSessions.first { $0.id == id || $0.stableID == id }?.stableID ?? id
+        return ActiveSessionsRoster.resolveKey(
+            sessionKey: id,
+            rowProfile: nil,
+            queriedProfile: profile,
+            homeProfile: home,
+            sessions: allSessions,
+            bots: bots
+        )
     }
 
     /// The sidebar's rows in order: the group chats and Bots in Bots mode, else the chats.
@@ -1420,6 +1437,7 @@ final class BotWorkspace: Identifiable {
         }
         if profileSwitched {
             skillsGeneration += 1
+            activity.selectedProfileChanged()
         }
         if isForeign(target) {
             Task { await loadModelOptions(for: target) }
