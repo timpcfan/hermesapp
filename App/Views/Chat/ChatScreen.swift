@@ -1443,9 +1443,34 @@ private struct CollapsedComposerBar: View {
         GlassEffectContainer(spacing: 12) {
             HStack(alignment: .bottom, spacing: 0) {
                 jumpButton
+                    .anchorPreference(key: CollapsedBadgeAnchors.self, value: .bounds) { [.jump: $0] }
                 Spacer(minLength: 0)
                 replyButton
+                    .anchorPreference(key: CollapsedBadgeAnchors.self, value: .bounds) { [.reply: $0] }
             }
+        }
+        // Badges live outside `GlassEffectContainer`: the container hoists its glass surfaces
+        // above all non-glass siblings inside it, including `ZStack` layers drawn after a button.
+        // Anchoring each button's bounds keeps the badges aligned to their corners over the glass.
+        .overlayPreferenceValue(CollapsedBadgeAnchors.self) { anchors in
+            GeometryReader { proxy in
+                if unreadCount > 0, let anchor = anchors[.jump] {
+                    let rect = proxy[anchor]
+                    Color.clear
+                        .frame(width: rect.width, height: rect.height)
+                        .overlay(alignment: .topTrailing) { unreadBadge.fixedSize() }
+                        .position(x: rect.midX, y: rect.midY)
+                }
+                if hasDraftBadge, let anchor = anchors[.reply] {
+                    let rect = proxy[anchor]
+                    Color.clear
+                        .frame(width: rect.width, height: rect.height)
+                        .overlay(alignment: .topTrailing) { draftBadge.fixedSize() }
+                        .position(x: rect.midX, y: rect.midY)
+                }
+            }
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
         }
         .padding(.horizontal, 16)
         // Sunk to the bottom edge, clear of the home indicator: the two buttons sit on the
@@ -1453,63 +1478,51 @@ private struct CollapsedComposerBar: View {
         .padding(.bottom, 8)
     }
 
-    /// The jump button with its unread count. The count is drawn over the button from outside its
-    /// glass: a `.glassButton()` renders the system's glass layer above anything an `overlay` adds
-    /// to it, which left the badge under the button.
     private var jumpButton: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onJump) {
-                Image(systemName: "arrow.down")
-                    .font(.system(size: 16, weight: .semibold))
-                    .frame(width: 30, height: 30)
-            }
-            .foregroundStyle(Theme.primaryText)
-            .glassButton()
-            .buttonBorderShape(.circle)
-            .glassEffectID("collapsedJump", in: glass)
-            .accessibilityLabel(jumpAccessibilityLabel)
-            .accessibilityIdentifier("chat.collapsedJump")
-
-            if unreadCount > 0 {
-                Text(UnreadCounter.label(unreadCount))
-                    .font(.caption2.weight(.bold))
-                    .monospacedDigit()
-                    .foregroundStyle(Theme.inkForeground)
-                    .padding(.horizontal, 5)
-                    .frame(minWidth: 18, minHeight: 18)
-                    .background(Theme.ink, in: Capsule())
-                    .offset(x: 5, y: -5)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+        Button(action: onJump) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 16, weight: .semibold))
+                .frame(width: 30, height: 30)
         }
+        .foregroundStyle(Theme.primaryText)
+        .glassButton()
+        .buttonBorderShape(.circle)
+        .glassEffectID("collapsedJump", in: glass)
+        .accessibilityLabel(jumpAccessibilityLabel)
+        .accessibilityIdentifier("chat.collapsedJump")
     }
 
-    /// The reply button with its draft dot, drawn over the button from outside its glass.
-    private var replyButton: some View {
-        ZStack(alignment: .topTrailing) {
-            Button(action: onReply) {
-                Image(systemName: "bubble.left")
-                    .font(.system(size: 16, weight: .medium))
-                    .frame(width: 30, height: 30)
-            }
-            .foregroundStyle(Theme.primaryText)
-            .glassButton()
-            .buttonBorderShape(.circle)
-            .glassEffectID("collapsedReply", in: glass)
-            .accessibilityLabel(hasDraftBadge ? Text("Reply, draft waiting") : Text("Reply"))
-            .accessibilityIdentifier("chat.collapsedReply")
+    private var unreadBadge: some View {
+        Text(UnreadCounter.label(unreadCount))
+            .font(.caption2.weight(.bold))
+            .monospacedDigit()
+            .foregroundStyle(Theme.inkForeground)
+            .padding(.horizontal, 5)
+            .frame(minWidth: 18, minHeight: 18)
+            .background(Theme.ink, in: Capsule())
+            .offset(x: 5, y: -5)
+    }
 
-            if hasDraftBadge {
-                Circle()
-                    .fill(Theme.warning)
-                    .frame(width: 11, height: 11)
-                    .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-                    .offset(x: 2, y: -2)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
+    private var replyButton: some View {
+        Button(action: onReply) {
+            Image(systemName: "bubble.left")
+                .font(.system(size: 16, weight: .medium))
+                .frame(width: 30, height: 30)
         }
+        .foregroundStyle(Theme.primaryText)
+        .glassButton()
+        .buttonBorderShape(.circle)
+        .glassEffectID("collapsedReply", in: glass)
+        .accessibilityLabel(hasDraftBadge ? Text("Reply, draft waiting") : Text("Reply"))
+        .accessibilityIdentifier("chat.collapsedReply")
+    }
+
+    private var draftBadge: some View {
+        Circle()
+            .fill(Theme.warning)
+            .frame(width: 11, height: 11)
+            .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
+            .offset(x: 2, y: -2)
     }
 
     private var jumpAccessibilityLabel: Text {
@@ -1518,6 +1531,14 @@ private struct CollapsedComposerBar: View {
         case 1: Text("1 new message. Jump to it.")
         default: Text("\(unreadCount) new messages. Jump to the first one.")
         }
+    }
+}
+
+nonisolated private struct CollapsedBadgeAnchors: SwiftUI.PreferenceKey {
+    enum Slot: Hashable, Sendable { case jump, reply }
+    static let defaultValue: [Slot: Anchor<CGRect>] = [:]
+    static func reduce(value: inout [Slot: Anchor<CGRect>], nextValue: () -> [Slot: Anchor<CGRect>]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
     }
 }
 
