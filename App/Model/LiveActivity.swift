@@ -58,6 +58,13 @@ final class LiveActivity {
     /// Workspace-wide `session.active_list` snapshot bucketed per profile (Hermes 1.0 Session
     /// Authority) or as a single shared bucket (legacy `tui_gateway`).
     @ObservationIgnored private var activeRoster = ActiveSessionsRoster()
+    /// Detached internal-source ordinary sessions (`oneshot`, `cron`, `tool`, `kanban`) inferred
+    /// from their stored tail rows because they do not register in `session.active_list`.
+    @ObservationIgnored private var sessionElsewhere = SessionElsewhereTracker()
+    @ObservationIgnored private var sessionElsewhereReads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var sessionElsewhereGeneration = 0
+    @ObservationIgnored private var lastSessionElsewherePoll = Date.distantPast
+    @ObservationIgnored private let keptTurns = KeptTurns()
     @ObservationIgnored private var lastActivePoll = Date.distantPast
     @ObservationIgnored private var activeBackoff = LiveWorkRoster.Backoff()
     @ObservationIgnored private var skippedActiveProfiles: Set<String> = []
@@ -182,8 +189,11 @@ final class LiveActivity {
         visibleLists += 1
         if pollTask == nil {
             startPolling()
-        } else if workspace?.roster?.isConnected == true {
-            triggerActivePoll(force: true)
+        } else {
+            if workspace?.roster?.isConnected == true {
+                triggerActivePoll(force: true)
+            }
+            triggerSessionElsewherePoll(force: true)
         }
     }
 
@@ -255,8 +265,14 @@ final class LiveActivity {
         lastActivePoll = .distantPast
         activeRoster.markAllUnverified()
 
+        sessionElsewhereGeneration &+= 1
+        for task in sessionElsewhereReads.values { task.cancel() }
+        sessionElsewhereReads.removeAll()
+        lastSessionElsewherePoll = .distantPast
+
         triggerActivePoll(force: true)
         triggerRosterPoll()
+        triggerSessionElsewherePoll(force: true)
     }
 
     /// Bot Mode socket closed: stop any in-flight read and mark cached buckets unverified without
@@ -285,6 +301,11 @@ final class LiveActivity {
         skippedActiveProfiles.removeAll()
         lastActivePoll = .distantPast
         activeRoster.markAllUnverified()
+
+        sessionElsewhereGeneration &+= 1
+        for task in sessionElsewhereReads.values { task.cancel() }
+        sessionElsewhereReads.removeAll()
+        lastSessionElsewherePoll = .distantPast
     }
 
     /// App returned to the foreground: self-heal transient backoff / skipped profiles and refresh
@@ -309,21 +330,26 @@ final class LiveActivity {
             activeUnsupportedAt = nil
         }
         lastActivePoll = .distantPast
+        lastSessionElsewherePoll = .distantPast
 
         if pollTask != nil {
             startPolling()
-        } else if workspace?.roster?.isConnected == true {
-            triggerActivePoll(force: true)
-            triggerRosterPoll()
+        } else {
+            if workspace?.roster?.isConnected == true {
+                triggerActivePoll(force: true)
+                triggerRosterPoll()
+            }
+            triggerSessionElsewherePoll(force: true)
         }
     }
 
     /// The chat list changed: re-resolve cached active sessions and live-work counts against newly
     /// loaded rows (e.g. compressed lineages on cold launch) and poll any newly discovered profile.
     func sessionsListUpdated() {
-        if activeRoster.hasActiveSessions || liveWorkRoster.hasLiveWork || !liveWorkByKey.isEmpty {
+        if activeRoster.hasActiveSessions || liveWorkRoster.hasLiveWork || !liveWorkByKey.isEmpty || sessionElsewhere.hasActive {
             refresh()
         }
+        triggerSessionElsewherePoll(force: false)
         guard let workspace, workspace.roster?.isConnected == true else { return }
         let home = homeProfile(in: workspace)
         if !isActiveUnsupportedNow() {
@@ -446,6 +472,7 @@ final class LiveActivity {
         lineRefresh?.cancel()
         rosterTask?.cancel()
         activeTask?.cancel()
+        for task in sessionElsewhereReads.values { task.cancel() }
         pollTask = nil
         tickTask = nil
         pollSoon = nil
@@ -453,8 +480,12 @@ final class LiveActivity {
         lineRefresh = nil
         rosterTask = nil
         activeTask = nil
+        sessionElsewhereReads.removeAll()
+        sessionElsewhere.clearAll()
         rosterGeneration &+= 1
         activeGeneration &+= 1
+        sessionElsewhereGeneration &+= 1
+        lastSessionElsewherePoll = .distantPast
         isPollingRoster = false
         pendingForcedRosterPoll = false
         isPollingActive = false
@@ -474,11 +505,104 @@ final class LiveActivity {
             }
             await pollActiveSessions(force: forceRoster, notice: notice)
             await rosterPoll.value
-        } else if visibleLists > 0, Date.now.timeIntervalSince(lastListRefresh) >= 15 {
-            // No change events without Bot Mode: the list itself, now and then.
-            lastListRefresh = .now
-            await workspace.refreshSessions()
+            triggerSessionElsewherePoll(force: forceRoster)
+        } else {
+            if visibleLists > 0, Date.now.timeIntervalSince(lastListRefresh) >= 15 {
+                // No change events without Bot Mode: the list itself, now and then.
+                lastListRefresh = .now
+                await workspace.refreshSessions()
+            }
+            triggerSessionElsewherePoll(force: forceRoster)
         }
+    }
+
+    /// Inspects recent detached internal-source ordinary sessions (`oneshot`, `cron`, `tool`,
+    /// `kanban`) whose turns are not listed by `session.active_list`. Reads only bounded candidates'
+    /// 12-row tails, tip-deduplicating idle candidates and re-checking active ones on the 5 s poll
+    /// cadence (30 s when Mac is in the back) without creating `ConversationModel`s.
+    private func triggerSessionElsewherePoll(force: Bool) {
+        guard let workspace else { return }
+        let now = Date.now
+        let covered = sessionElsewhereCoveredKeys(in: workspace)
+        if sessionElsewhere.prune(keeping: workspace.allSessions, coveredKeys: covered, now: now) {
+            refresh()
+        }
+        let candidates = SessionElsewhereTracker.candidates(from: workspace.allSessions, now: now)
+        guard !candidates.isEmpty else { return }
+
+        let interval: TimeInterval = AppPresence.isInBack ? 30 : 5
+        let allowActiveRecheck = force || now.timeIntervalSince(lastSessionElsewherePoll) >= interval - 0.5
+        let defaultProfile = workspace.backendProfile ?? homeProfile(in: workspace)
+        let generation = sessionElsewhereGeneration
+        let gatewayID = workspace.bot.id.uuidString
+        var kickedActiveRecheck = false
+
+        for candidate in candidates {
+            let key = candidate.stableID
+            guard sessionElsewhere.needsRead(for: candidate, coveredKeys: covered) else { continue }
+            guard sessionElsewhereReads[key] == nil else { continue }
+            let isActiveRecheck = sessionElsewhere.active[key] != nil
+            if isActiveRecheck && !allowActiveRecheck { continue }
+            guard workspace.canFetchSessionTranscript(for: candidate) else { continue }
+            if isActiveRecheck { kickedActiveRecheck = true }
+
+            let sentAt = Date.now
+            let keptKey = "\(gatewayID)-\(key)"
+            sessionElsewhereReads[key] = Task { [weak self, weak workspace] in
+                guard let workspace else { return }
+                do {
+                    let transcript = try await workspace.fetchSessionTranscript(
+                        for: candidate,
+                        profile: defaultProfile,
+                        limit: SessionElsewhereTracker.tailLimit
+                    )
+                    guard let self, !Task.isCancelled, generation == self.sessionElsewhereGeneration else { return }
+                    self.sessionElsewhereReads[key] = nil
+                    let settledAt = self.keptTurns.turn(for: keptKey).stoppedAt
+                    let changed = self.sessionElsewhere.recordRead(
+                        for: candidate,
+                        messages: transcript.messages,
+                        sentAt: sentAt,
+                        now: .now,
+                        settledAt: settledAt
+                    )
+                    if changed { self.refresh() }
+                } catch is CancellationError {
+                    if let self, generation == self.sessionElsewhereGeneration {
+                        self.sessionElsewhereReads[key] = nil
+                    }
+                } catch {
+                    guard let self, !Task.isCancelled, generation == self.sessionElsewhereGeneration else { return }
+                    self.sessionElsewhereReads[key] = nil
+                    let (domain, code) = GatewaySocket.failureLogFields(error)
+                    Self.activeLog.debug("detached session tail read failed: \(domain, privacy: .public) \(code)")
+                    if self.sessionElsewhere.recordFailure(for: key) {
+                        self.refresh()
+                    }
+                }
+            }
+        }
+        if kickedActiveRecheck {
+            lastSessionElsewherePoll = now
+        }
+    }
+
+    private func sessionElsewhereCoveredKeys(in workspace: BotWorkspace) -> Set<String> {
+        let home = homeProfile(in: workspace)
+        let bots = (workspace.roster?.profiles ?? []).map {
+            ActiveSessionsRoster.BotIdentity(
+                name: $0.name,
+                canonicalID: $0.canonicalSession?.id,
+                resolvedID: $0.canonicalSession?.resolvedID
+            )
+        }
+        var covered = Set(
+            activeRoster.resolveLines(homeProfile: home, sessions: workspace.allSessions, bots: bots).keys
+        )
+        for (key, conversation) in workspace.attachedConversations where conversation.isWorking {
+            covered.insert(key)
+        }
+        return covered
     }
 
     /// Reads `session.active_list` across all known profiles on Hermes 1.0 Session Authority (or
@@ -952,7 +1076,10 @@ final class LiveActivity {
             knownSessions.append(contentsOf: snoozed.rows.values)
             if let revealed = snoozed.revealed { knownSessions.append(revealed) }
         }
-        let remoteResolved = activeRoster.resolveLines(homeProfile: home, sessions: knownSessions, bots: bots)
+        var remoteResolved = activeRoster.resolveLines(homeProfile: home, sessions: knownSessions, bots: bots)
+        for (key, resolved) in sessionElsewhere.resolvedLines(now: .now) where remoteResolved[key] == nil {
+            remoteResolved[key] = resolved
+        }
         var next: [String: ActivityLine] = remoteResolved.mapValues(\.line)
         var nextLiveWork: [String: LiveWorkCounts] = [:]
         var busy = false

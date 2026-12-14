@@ -2238,6 +2238,62 @@ final class BotWorkspace: Identifiable {
         }
     }
 
+    /// Whether this workspace currently has an active transport capable of reading `session`'s
+    /// stored transcript rows without creating a `ConversationModel`.
+    func canFetchSessionTranscript(for session: HermesSession) -> Bool {
+        if session.keyProfile != nil {
+            return roster?.isConnected == true && (roster?.boardClient != nil || roster?.backendClient != nil)
+        }
+        switch route(.sessions) {
+        case .backend:
+            return roster?.isConnected == true
+        case .legacy:
+            return client != nil
+        case .missing, .needsSignIn:
+            return false
+        }
+    }
+
+    /// Reads stored transcript rows for an ordinary session across profiles and routes
+    /// (dashboard backend or legacy API server) without creating a `ConversationModel`.
+    func fetchSessionTranscript(for session: HermesSession, profile: String? = nil, limit: Int) async throws -> SessionTranscript {
+        if let keyProfile = session.keyProfile {
+            // Another profile's chat: its rows come from its profile's dashboard (`docs/inbox.md` §9).
+            guard let backend = roster?.boardClient ?? roster?.backendClient else {
+                throw BackendCapabilities.Failure.needsSignIn(domain: .sessions)
+            }
+            return try await backend.transcript(storedSessionID: session.id, profile: keyProfile, limit: limit)
+        }
+        let profileName = profile ?? backendProfile ?? "default"
+        switch route(.sessions) {
+        case .backend:
+            guard let roster else { throw BackendCapabilities.Failure.needsSignIn(domain: .sessions) }
+            do {
+                let transcript = try await roster.transcript(storedSessionID: session.id, profile: profileName, limit: limit)
+                recordBackendSuccess(for: .sessions)
+                return transcript
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if case .legacy = recordBackendFailure(error, for: .sessions),
+                   hasLegacyAPIKey, let client {
+                    return try await client.transcript(sessionID: session.id, limit: limit)
+                }
+                throw error
+            }
+        case .legacy:
+            guard let client else { throw HermesError.missingAPIKey }
+            return try await client.transcript(sessionID: session.id, limit: limit)
+        case .missing:
+            throw BackendCapabilities.Failure.backendUpgradeRequired(
+                domain: .sessions,
+                detail: missingDetail(for: .sessions)
+            )
+        case .needsSignIn:
+            throw BackendCapabilities.Failure.needsSignIn(domain: .sessions)
+        }
+    }
+
     func refreshSessions() async {
         let limit = min(200, max(50, nextSessionOffset))
         let generation = listPaging.beginRefresh()

@@ -269,40 +269,7 @@ final class UnreadStore {
 
     private func fetchTranscript(for session: HermesSession, profile name: String, limit: Int) async throws -> SessionTranscript {
         guard let workspace else { throw CancellationError() }
-        if let keyProfile = session.keyProfile {
-            // Another profile's chat: its rows come from its profile's dashboard (`docs/inbox.md` §9).
-            guard let backend = workspace.roster?.boardClient ?? workspace.roster?.backendClient else {
-                throw BackendCapabilities.Failure.needsSignIn(domain: .sessions)
-            }
-            return try await backend.transcript(storedSessionID: session.id, profile: keyProfile, limit: limit)
-        }
-        switch workspace.route(.sessions) {
-        case .backend:
-            guard let roster = workspace.roster else { throw BackendCapabilities.Failure.needsSignIn(domain: .sessions) }
-            do {
-                let transcript = try await roster.transcript(storedSessionID: session.id, profile: name, limit: limit)
-                workspace.recordBackendSuccess(for: .sessions)
-                return transcript
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                if case .legacy = workspace.recordBackendFailure(error, for: .sessions),
-                   workspace.hasLegacyAPIKey, let client = workspace.client {
-                    return try await client.transcript(sessionID: session.id, limit: limit)
-                }
-                throw error
-            }
-        case .legacy:
-            guard let client = workspace.client else { throw HermesError.missingAPIKey }
-            return try await client.transcript(sessionID: session.id, limit: limit)
-        case .missing:
-            throw BackendCapabilities.Failure.backendUpgradeRequired(
-                domain: .sessions,
-                detail: workspace.missingDetail(for: .sessions)
-            )
-        case .needsSignIn:
-            throw BackendCapabilities.Failure.needsSignIn(domain: .sessions)
-        }
+        return try await workspace.fetchSessionTranscript(for: session, profile: name, limit: limit)
     }
 
     /// A chat whose turn is still running: only replies that end a turn count, so it's counted
