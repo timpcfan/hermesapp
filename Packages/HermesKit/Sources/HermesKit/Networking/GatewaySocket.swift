@@ -161,6 +161,13 @@ public struct GatewayRPCError: Error, Sendable, Equatable, LocalizedError {
     /// The requested profile doesn't exist on this Hermes backend.
     public var isProfileNotFound: Bool { code == 4064 }
 
+    /// The session authority refused the request because it does not serve that profile
+    /// (`gateway/session_controls.py` `profile_mismatch`).
+    public var isProfileMismatch: Bool { code == 4001 && refusalReason == "profile_mismatch" }
+
+    /// Authoritative refusal that this profile is not served by the connected backend.
+    public var isProfileUnavailable: Bool { isProfileNotFound || isProfileMismatch }
+
     /// The gateway doesn't implement this JSON-RPC method (an older Hermes).
     public var isMethodNotFound: Bool { code == -32601 }
 }

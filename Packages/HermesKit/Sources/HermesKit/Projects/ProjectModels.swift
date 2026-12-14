@@ -509,11 +509,15 @@ public struct ActiveSession: Hashable, Sendable {
     /// The queued prompt, else the reply being written (or its prompt before the first words),
     /// else the last thing said; at most 160 characters (`docs/inbox.md` §2).
     public var preview: String?
+    /// The profile this active session belongs to, when reported by the gateway or tagged by a
+    /// per-profile `session.active_list` read.
+    public var profile: String?
 
-    public init(sessionKey: String, status: String, preview: String? = nil) {
+    public init(sessionKey: String, status: String, preview: String? = nil, profile: String? = nil) {
         self.sessionKey = sessionKey
         self.status = status
         self.preview = preview
+        self.profile = profile
     }
 
     public var isRunning: Bool {

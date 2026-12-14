@@ -102,7 +102,7 @@ extension ActivityLine {
 /// Follows one chat's `session.active_list` row across polls and turns it into an activity line
 /// (`docs/inbox.md` §2). Hermes' `preview` is the prompt until the reply's first words, then the
 /// words being written; a preview that changes while the chat is working is the reply.
-public struct ActivityTracker: Sendable {
+public struct ActivityTracker: Equatable, Sendable {
     public private(set) var line: ActivityLine?
     private var status = "idle"
     private var promptPreview: String?

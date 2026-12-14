@@ -176,7 +176,13 @@ public struct ProjectsClient: Sendable {
         guard case .array(let rows)? = result["sessions"] else { return [] }
         return rows.compactMap { row in
             guard let key = row["session_key"]?.stringValue ?? row["id"]?.stringValue else { return nil }
-            return ActiveSession(sessionKey: key, status: row["status"]?.stringValue ?? "idle", preview: row["preview"]?.stringValue)
+            let rowProfile = row["profile"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+            return ActiveSession(
+                sessionKey: key,
+                status: row["status"]?.stringValue ?? "idle",
+                preview: row["preview"]?.stringValue,
+                profile: rowProfile
+            )
         }
     }
 
