@@ -131,7 +131,32 @@ function join() {
 
 HEAD_FILES = {
     "package.json": '{\n  "name": "hermes-site",\n  "version": "0.4.0",\n  "scripts": { "dev": "vite", "build": "vite build" }\n}\n',
-    "README.md": "# hermes-site\n\nThe Hermes website. `npm run dev` serves it on :5173.\n",
+    "README.md": (
+        "# hermes-site\n\n"
+        "The **Hermes** website, built with *Vite* and TypeScript. Run `npm run dev` to serve it on `:5173`, "
+        "or read [the Hermes docs](https://hermes.caffeinatedcode.co).\n\n"
+        "> Tip: Switch to **Source** in the header to edit and save this file back to the gateway.\n\n"
+        "## Quick Start\n\n"
+        "- Install dependencies with `npm install`\n"
+        "- Start the local server on port `5173`\n"
+        "- [x] Wire the beta sign-up form (`src/components/BetaForm.tsx`)\n"
+        "- [ ] Publish the final changelog\n\n"
+        "## Routes\n\n"
+        "| Route | Component | Status |\n"
+        "| :--- | :--- | :---: |\n"
+        "| `/` | `Home.tsx` | Ready |\n"
+        "| `/beta` | `Beta.tsx` | **In Review** |\n"
+        "| `/api/beta` | `beta.ts` | Ready |\n\n"
+        "## Example Handler\n\n"
+        "```ts\n"
+        "export async function joinBeta(email: string) {\n"
+        "  if (!email.includes('@')) throw new Error('invalid email')\n"
+        "  return fetch('/api/beta', { method: 'POST', body: JSON.stringify({ email }) })\n"
+        "}\n"
+        "```\n\n"
+        "## Launch Flow\n\n"
+        "![Launch flow diagram](diagrams/launch-flow.png)\n"
+    ),
     "src/pages/Home.tsx": "export default function Home() {\n  return <Hero tag=\"Hermes\" />\n}\n",
     "src/pages/Beta.tsx": "export default function Beta() {\n  return <ComingSoon />\n}\n",
     "src/components/Hero.tsx": "export function Hero({ tag }: { tag: string }) {\n  return <section className=\"hero\">{tag}</section>\n}\n",
@@ -470,8 +495,11 @@ def fs_read_text(query, body):
                          "byteSize": len(data), "truncated": False, "binary": True}
     if text is None:
         return 404, {"detail": "File not found"}
-    return 200, {"path": path, "text": text, "language": language_of(path), "mimeType": mime_of(path),
-                 "byteSize": len(text.encode()), "truncated": False, "binary": False}
+    raw_bytes = text.encode("utf-8")
+    truncated = len(raw_bytes) > 512 * 1024
+    shown_text = raw_bytes[:512 * 1024].decode("utf-8", errors="ignore") if truncated else text
+    return 200, {"path": path, "text": shown_text, "language": language_of(path), "mimeType": mime_of(path),
+                 "byteSize": len(raw_bytes), "truncated": truncated, "binary": False}
 
 
 def fs_write_text(query, body):
