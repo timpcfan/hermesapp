@@ -211,6 +211,7 @@ Activity's first state; a chat's row shows only its state (§2, §10).
 | `waiting`, or an approval, question or key in an attached chat | Orange hand + "Waiting for your approval" / "Has a question" / "Needs a key" |
 | The last turn failed (an attached chat's error, or a `failed_turn` row seen while counting) | Red triangle + "Stopped: …" until opened |
 | A Bot answering another Bot (Hermes's one-shot `hermes -p <bot> chat`, not in `session.active_list`; read from its Bot Chat's stored rows, `BotRoster.runningElsewhere`) | The open call's glyph and what it does ("Running a command"), else "Thinking…" ([chat.md](chat.md), a turn going on elsewhere) |
+| A detached internal-source chat (`oneshot`, `cron`, `tool`, `kanban`, not in `session.active_list`; read from its last 12 stored rows, `SessionElsewhereTracker`) | The open call's glyph and what it does when a tool call is open, else "Thinking…" |
 
 - `session.active_list` lists the live sessions in the dashboard's gateway process (Bot Chats,
   chats run over Bot Mode, Hermes Desktop). Turns run on the API server (`/v1/runs`) by other
@@ -354,11 +355,17 @@ snapshot on screen, read-only: the rows draw, the menu waits. Settled leaves the
 of its count, and its pages read on until enough visible rows are in, so a page full of snoozed
 chats doesn't leave the region short.
 
-**Working's limits**: Working knows what this device runs and what `session.active_list` lists
-(Bot Mode, the gateway process's own sessions). Without Bot Mode only this device's turns show; a
-`hermes chat` in a terminal, a scheduled run, or another device's `/v1/runs` turn don't, until
-their reply lands and the row moves by its time. Telegram and Discord turns show when Hermes lists
-them in `session.active_list` (not checked against a real gateway).
+**Working's limits**: Working knows what this device runs, what `session.active_list` lists
+(Bot Mode, the gateway process's own sessions), and recent detached internal-source sessions
+(`oneshot`, `cron`, `tool`, `kanban` active within the last 20 minutes, capped at 12 newest
+candidates per poll, inferred from their last 12 stored rows via `SessionElsewhereTracker` and
+`ElsewhereTurn` without opening or creating a `ConversationModel`). Idle candidates are
+tip-deduplicated; currently working candidates re-check on the 5 s activity poll (30 s with the Mac
+app in the back) so tool progress and replies converge promptly, and read failures fall back out of
+Working rather than leaving a row stuck. Without Bot Mode this device's turns and detached
+internal-source turns still show; an interactive `hermes chat` in a terminal or another device's
+`/v1/runs` turn don't, until their reply lands and the row moves by its time. Telegram and Discord
+turns show when Hermes lists them in `session.active_list` (not checked against a real gateway).
 
 ## 3. Motion
 

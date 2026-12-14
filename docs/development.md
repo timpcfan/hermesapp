@@ -1024,7 +1024,17 @@ rows merged by `last_active`, `archived=exclude|only`, pins back-filled per prof
 a shared id included; without the flag the endpoint answers 404 as an older Hermes does.
 `--idle` leaves out the mock's standing test run ("Fix the reconnect
 after sleep"), so nothing runs on its own: the inbox without Working, or Working with just the
-`--inbox-gtd` pair.
+`--inbox-gtd` pair. `POST /api/mock/active-sessions` injects or clears live `session.active_list`
+entries for any profile (e.g. `{"profile": "researcher", "session_key": "<id>", "status":
+"working", "preview": "…"}`). `POST /api/mock/detached-session` creates or updates a detached
+internal-source session (`source` defaults to `"oneshot"`; also supports `"cron"`, `"tool"`,
+`"kanban"`) in the sessions list and stored message history **without** registering it in
+`session.active_list`, mirroring `hermes -z` / background hook turns: send
+`{"session_id": "oneshot_hook_1", "profile": "default", "source": "oneshot", "title": "Notion
+comment hook", "prompt": "Handle comment #42"}` to start an unanswered detached turn (optionally
+with `tool_name`/`tool_args` for an open tool call), then send `{"session_id": "oneshot_hook_1",
+"profile": "default", "reply": "Done."}` to land its reply and watch the row exit Working (`"delete":
+true` removes it).
 `VoiceOverFocusUITests` turns VoiceOver on inside the simulator, puts it on a row or a message, and only then
 starts a "slow marathon" turn: in the open chat, or in a chat listed below the row, which moves above it. Each
 test checks the reply landed while it listened and that VoiceOver stayed put (about 3 minutes each).

@@ -45,6 +45,7 @@ def install(backend_globals, gateway_module, demo=False, gtd=False, cross_profil
     B["HTTP_ROUTES"][("GET", "/api/profiles/sessions")] = profile_sessions
     B["HTTP_ROUTES"][("POST", "/api/mock/inbox/reset")] = reset
     B["HTTP_ROUTES"][("POST", "/api/mock/active-sessions")] = set_active_sessions
+    B["HTTP_ROUTES"][("POST", "/api/mock/detached-session")] = set_detached_session
     B["PATTERN_ROUTES"].append(("DELETE", re.compile(r"/api/sessions/([^/]+)"), delete_session))
     B["METHODS"]["session.active_list"] = active_list
     wrap_turns()
@@ -403,6 +404,146 @@ def set_active_sessions(query, body):
         ]
     _broadcast_sessions_changed(profiles=changed_profiles, full_refresh=full_refresh)
     return 200, {"ok": True, "active": snapshot}
+
+
+def set_detached_session(query, body):
+    """Mock-only (`POST /api/mock/detached-session`): create or update a detached internal-source
+    session (`oneshot`, `cron`, `tool`, `kanban`) in the sessions list and stored history without
+    registering it in `session.active_list` / live runtime entries.
+
+    Supports creating/appending a plain `prompt` (user row), an open `tool_name` call, a
+    `tool_result`, a final `reply` (assistant row), `end` (stamps `ended_at`), `age_seconds`
+    (backdates timestamps), `delete` (removes the session), and `broadcast` (default True)."""
+    body = body or {}
+    sid = str(body.get("session_id") or "").strip()
+    if not sid:
+        return 400, {"error": "session_id required"}
+    profile = str(body.get("profile") or "default").strip() or "default"
+    if profile != "default" and profile not in B["PROFILES"]:
+        return 400, {"error": f"unknown profile: {profile}"}
+    broadcast = body.get("broadcast", True)
+
+    if body.get("delete"):
+        with B["LOCK"]:
+            INJECTED_ACTIVE.pop((profile, sid), None)
+            if profile == "default":
+                with G.LOCK:
+                    G.SESSIONS.pop(sid, None)
+                    G.MESSAGES.pop(sid, None)
+            else:
+                existing = B["STORED"].get(sid)
+                if existing is not None and existing.get("profile") == profile:
+                    B["STORED"].pop(sid, None)
+        if broadcast:
+            _broadcast_sessions_changed(profiles={profile})
+        return 200, {"ok": True, "deleted": True, "session_id": sid, "profile": profile}
+
+    source = str(body.get("source") or "oneshot").strip() or "oneshot"
+    title = body.get("title")
+    model = str(body.get("model") or "anthropic/claude-sonnet-4.6").strip()
+    age_seconds = float(body.get("age_seconds") or 0.0)
+    ts = time.time() - age_seconds
+    prompt = body.get("prompt")
+    tool_name = body.get("tool_name")
+    tool_args = body.get("tool_args") if body.get("tool_args") is not None else "{}"
+    tool_call_id = str(body.get("tool_call_id") or f"call_detached_{int(ts * 1000)}")
+    tool_result = body.get("tool_result")
+    reply = body.get("reply")
+    end = bool(body.get("end", False))
+
+    with B["LOCK"]:
+        # Detached sessions never appear in session.active_list.
+        INJECTED_ACTIVE.pop((profile, sid), None)
+
+    if profile == "default":
+        with G.LOCK:
+            if sid not in G.SESSIONS:
+                G.session_row(sid, title or "Detached oneshot task", source, ts, ts, "", model=model)
+            else:
+                if "source" in body:
+                    G.SESSIONS[sid]["source"] = source
+                if title is not None:
+                    G.SESSIONS[sid]["title"] = title
+                if "model" in body:
+                    G.SESSIONS[sid]["model"] = model
+            s = G.SESSIONS[sid]
+            if prompt is not None:
+                s["ended_at"] = None
+                s["end_reason"] = None
+        if prompt is not None:
+            G.add_message(sid, "user", str(prompt), timestamp=ts)
+            ts += 0.5
+        if tool_name is not None:
+            G.add_message(
+                sid, "assistant", "", timestamp=ts, finish_reason="tool_calls",
+                tool_calls=[{"id": tool_call_id, "type": "function",
+                             "function": {"name": str(tool_name), "arguments": str(tool_args)}}],
+            )
+            ts += 0.5
+        if tool_result is not None:
+            G.add_message(sid, "tool", str(tool_result), timestamp=ts,
+                          tool_call_id=tool_call_id, tool_name=str(tool_name or "terminal"))
+            ts += 0.5
+        if reply is not None:
+            G.add_message(sid, "assistant", str(reply), timestamp=ts)
+            with G.LOCK:
+                if G.SESSIONS[sid].get("_last_read_at") is None:
+                    G.SESSIONS[sid]["_last_read_at"] = G.SESSIONS[sid]["started_at"]
+        with G.LOCK:
+            if end:
+                G.SESSIONS[sid]["ended_at"] = ts
+                G.SESSIONS[sid]["end_reason"] = "complete"
+            msg_count = G.SESSIONS[sid]["message_count"]
+            actual_source = G.SESSIONS[sid]["source"]
+    else:
+        with B["LOCK"]:
+            s = B["STORED"].get(sid)
+            if s is None or s.get("profile") != profile:
+                B["add_session"](profile, title or "Detached oneshot task", source=source, started=ts, sid=sid)
+                s = B["STORED"][sid]
+                s["model"] = model
+                s["ended_at"] = None
+                s["message_count"] = 0
+                s["last_read_at"] = None
+            else:
+                if "source" in body:
+                    s["source"] = source
+                if title is not None:
+                    s["title"] = title
+                if "model" in body:
+                    s["model"] = model
+            if prompt is not None:
+                s["ended_at"] = None
+        if prompt is not None:
+            B["add_message"](sid, "user", str(prompt), ts=ts)
+            ts += 0.5
+        if tool_name is not None:
+            B["add_message"](
+                sid, "assistant", "", ts=ts, finish_reason="tool_calls",
+                tool_calls=[{"id": tool_call_id, "type": "function",
+                             "function": {"name": str(tool_name), "arguments": str(tool_args)}}],
+            )
+            ts += 0.5
+        if tool_result is not None:
+            B["add_message"](sid, "tool", str(tool_result), ts=ts,
+                             tool_call_id=tool_call_id, tool_name=str(tool_name or "terminal"))
+            ts += 0.5
+        if reply is not None:
+            B["add_message"](sid, "assistant", str(reply), ts=ts)
+            with B["LOCK"]:
+                if B["STORED"][sid].get("last_read_at") is None:
+                    B["STORED"][sid]["last_read_at"] = B["STORED"][sid]["started_at"]
+        with B["LOCK"]:
+            s = B["STORED"][sid]
+            s["message_count"] = len(s["messages"])
+            if end:
+                s["ended_at"] = ts
+            msg_count = s["message_count"]
+            actual_source = s["source"]
+
+    if broadcast:
+        _broadcast_sessions_changed(profiles={profile})
+    return 200, {"ok": True, "session_id": sid, "profile": profile, "source": actual_source, "message_count": msg_count}
 
 
 def _session_meta(profile, stored):

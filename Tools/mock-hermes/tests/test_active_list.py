@@ -72,6 +72,57 @@ class ActiveListAuthority(MockCase):
             ["api_1760_welcome"],
         )
 
+    def test_detached_session_is_in_sessions_and_history_but_absent_from_active_list(self):
+        ws = self.connect()
+        # Create an unanswered oneshot session in a non-default profile (researcher) and in default.
+        for profile, sid in (("default", "oneshot_default_1"), ("researcher", "oneshot_researcher_1")):
+            status, res = self.call("POST", "/api/mock/detached-session", {
+                "session_id": sid,
+                "profile": profile,
+                "source": "oneshot",
+                "title": f"Notion hook ({profile})",
+                "prompt": "Handle Notion comment #42",
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(res["source"], "oneshot")
+            self.assertEqual(res["message_count"], 1)
+
+            # Appears in /api/profiles/sessions with source="oneshot" and message_count=1.
+            status, listing = self.call("GET", f"/api/profiles/sessions?profile={profile}&limit=50")
+            self.assertEqual(status, 200)
+            row = next((r for r in listing["sessions"] if r["id"] == sid), None)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["source"], "oneshot")
+            self.assertEqual(row["message_count"], 1)
+
+            # History ends on the unanswered user prompt.
+            status, hist = self.call("GET", f"/api/sessions/{sid}/messages?profile={profile}&limit=12&order=latest")
+            self.assertEqual(status, 200)
+            self.assertEqual(len(hist["messages"]), 1)
+            self.assertEqual(hist["messages"][-1]["role"], "user")
+
+            # Absent from session.active_list.
+            active_rows = self.rpc(ws, "session.active_list", {"profile": profile})["result"]["sessions"]
+            self.assertNotIn(sid, [r["session_key"] for r in active_rows])
+
+            # Appending an assistant reply updates history and message_count without entering active_list.
+            status, done = self.call("POST", "/api/mock/detached-session", {
+                "session_id": sid,
+                "profile": profile,
+                "reply": "Replied on Notion comment #42.",
+            })
+            self.assertEqual(status, 200)
+            self.assertEqual(done["message_count"], 2)
+            status, hist2 = self.call("GET", f"/api/sessions/{sid}/messages?profile={profile}&limit=12&order=latest")
+            self.assertEqual(status, 200)
+            self.assertEqual(hist2["messages"][-1]["role"], "assistant")
+
+            # Clean up.
+            status, _ = self.call("POST", "/api/mock/detached-session", {
+                "session_id": sid, "profile": profile, "delete": True,
+            })
+            self.assertEqual(status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()
