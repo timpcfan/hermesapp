@@ -373,6 +373,7 @@ struct ChatScreen: View {
             isComposerCollapsed = false
             userExpandedComposer = false
             collapsedUnreadCount = 0
+            chipsHeight = 0
             #if os(macOS)
             isScrolledUnderTitleBar = false
             #endif
@@ -649,8 +650,7 @@ struct ChatScreen: View {
                 EmptyChatView(
                     workspace: workspace,
                     conversation: conversation,
-                    centersComposer: centersComposer,
-                    composerFocused: $composerFocused
+                    centersComposer: centersComposer
                 )
             } else {
                 Group {
@@ -692,26 +692,23 @@ struct ChatScreen: View {
         if centersComposer { updateLift() }
     }
 
+    /// Centred suggestion chips sit below the composer only in an empty Bot Chat.
+    private var showsCentredChips: Bool {
+        centersComposer && roster != nil && conversation.botName != nil
+    }
+
     private func updateLift() {
         let target: CGFloat
         if centersComposer, contentHeight > 0, barHeight > 0 {
             let total = contentHeight + barHeight
             let bottomPadding: CGFloat = isWide ? 14 : 6
-            let fromBottom = total * 0.5 - composerHeight / 2 - chipsHeight - bottomPadding
-            target = max(0, min(fromBottom, total - composerHeight - chipsHeight - 220))
+            let activeChipsHeight = showsCentredChips ? chipsHeight : 0
+            let fromBottom = total * 0.5 - composerHeight / 2 - activeChipsHeight - bottomPadding
+            target = max(0, min(fromBottom, total - composerHeight - activeChipsHeight - 220))
         } else {
             target = 0
         }
         if abs(target - lift) > 0.5 { lift = target }
-    }
-
-    @ViewBuilder
-    private var centredChips: some View {
-        if let roster, let name = conversation.botName {
-            BotSuggestionChips(roster: roster, botName: name, conversation: conversation, focused: $composerFocused, centered: true)
-        } else {
-            ChatSuggestionChips(conversation: conversation, focused: $composerFocused, centered: true)
-        }
     }
 
     private var bottomBar: some View {
@@ -751,8 +748,8 @@ struct ChatScreen: View {
                     ComposerView(conversation: conversation, workspace: workspace, focused: $composerFocused, onVoiceMode: voiceModeAction)
                         .glassEffectID("composer", in: bottomGlass)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
-                    if centersComposer {
-                        centredChips
+                    if centersComposer, let roster, let name = conversation.botName {
+                        BotSuggestionChips(roster: roster, botName: name, conversation: conversation, focused: $composerFocused, centered: true)
                             .padding(.top, 6)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height + 16 } action: { chipsHeight = $0 }
                             .transition(ComposerView.rowAppears)

@@ -420,8 +420,8 @@ it selected on iPhone).
 - Each sidebar mode remembers what it last showed while the app runs: switching from Chats to Bots
   lands on the Bot chat that was open the last time Bots mode was used, else on All Bots.
 - On iPhone, selecting All Bots pushes the grid over the list; the back button returns to it.
-- Chats mode needs no equivalent row: New Chat already opens the empty chat with the greeting and
-  suggestions, which is the home of Chats mode.
+- Chats mode needs no equivalent row: New Chat already opens the empty chat with the greeting,
+  which is the home of Chats mode.
 
 ## 12. Setup states
 

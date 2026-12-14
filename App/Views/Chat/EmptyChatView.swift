@@ -1,7 +1,7 @@
 import HermesKit
 import SwiftUI
 
-/// A new chat: the profile's face, one line of speech from it, and a few things to try.
+/// A new chat: the profile's face and one line of speech from it.
 ///
 /// The face and the greeting used to be three stacked rows (face, profile name, greeting), which
 /// said the same thing twice and left the greeting as an afterthought. They're now one group: the
@@ -9,9 +9,8 @@ import SwiftUI
 /// the bubble's second line.
 struct EmptyChatView: View {
     let workspace: BotWorkspace
-    @Bindable var conversation: ConversationModel
+    let conversation: ConversationModel
     let centersComposer: Bool
-    var composerFocused: Binding<Bool>
 
     @State private var appeared = false
 
@@ -58,18 +57,10 @@ struct EmptyChatView: View {
     }
 
     private var generalHome: some View {
-        // Short spaces (landscape with the keyboard up) drop the greeting, then everything.
+        // Short spaces (landscape with the keyboard up) drop the checklist, then the greeting.
         ViewThatFits(in: .vertical) {
             if showsChecklist { firstChat }
             full
-            if !centersComposer {
-                VStack {
-                    Spacer(minLength: 0)
-                    ChatSuggestionChips(conversation: conversation, focused: composerFocused, centered: false)
-                        .padding(.horizontal, 12)
-                        .padding(.bottom, 8)
-                }
-            }
             Color.clear
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -108,9 +99,6 @@ struct EmptyChatView: View {
                 Spacer().frame(height: 28)
             } else {
                 Spacer(minLength: 24)
-                ChatSuggestionChips(conversation: conversation, focused: composerFocused, centered: false)
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -185,45 +173,5 @@ nonisolated struct SpeechBubble: Shape {
         path.addQuadCurve(to: baseTop, control: CGPoint(x: rect.minX, y: rect.midY - tailHeight * 0.15))
         path.closeSubpath()
         return path
-    }
-}
-
-/// Things to try in a new chat, as chips that fill the composer.
-struct ChatSuggestionChips: View {
-    @Bindable var conversation: ConversationModel
-    var focused: Binding<Bool>
-    let centered: Bool
-
-    private static let suggestions: [(title: String, symbol: String, prompt: String)] = [
-        ("Plan my day", "calendar", "Look at what I have going on and help me plan today."),
-        ("Research a topic", "globe", "Research the latest developments in "),
-        ("Check my server", "server.rack", "Check disk usage, memory and the busiest processes on this machine."),
-        ("Write some code", "chevron.left.forwardslash.chevron.right", "Write a script that "),
-    ]
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            // Spelled out, not a ForEach: the empty chat's ViewThatFits measures hidden layouts,
-            // sometimes on SwiftUI's render thread, where a ForEach building its rows traps.
-            HStack(spacing: 8) {
-                chip(Self.suggestions[0])
-                chip(Self.suggestions[1])
-                chip(Self.suggestions[2])
-                chip(Self.suggestions[3])
-            }
-            .padding(.horizontal, 4)
-        }
-        .scrollClipDisabled()
-        .frame(maxWidth: centered ? 680 : .infinity)
-    }
-
-    private func chip(_ suggestion: (title: String, symbol: String, prompt: String)) -> some View {
-        Button {
-            conversation.draft = suggestion.prompt
-            focused.wrappedValue = true
-        } label: {
-            ChipLabel(title: suggestion.title, symbol: suggestion.symbol)
-        }
-        .buttonStyle(PressableStyle())
     }
 }
