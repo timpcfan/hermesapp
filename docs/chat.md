@@ -41,10 +41,11 @@ The assistant side has no bubble and takes the full reading width. Top to bottom
    (`turnCheckpoint`, [checkpoints.md](checkpoints.md) §2). It is the turn's only trace of its
    diffs: tapped, it opens them (§2, "File changes"). While the turn runs it keeps its count
    current without moving.
-3. Unfolded: the plan card (`planCard`) if the agent keeps a todo list, then the steps on a rail
-   (tool calls, narration, reasoning, where Hermes read a steer). Folded and finished: only the
-   risk notes stay in view, those from before the first steer here, and those from after a steer
-   just after that steer's bubble (7) (`foldedAttachmentGroups`).
+3. Unfolded: the steps on a rail (tool calls, narration, reasoning, where Hermes read a steer).
+   Folded and finished: only the risk notes stay in view, those from before the first steer here,
+   and those from after a steer just after that steer's bubble (7) (`foldedAttachmentGroups`).
+   The plan card (`planCard`), when the agent keeps a todo list, stays visible in the reply body
+   right after the work group whether the steps are folded or unfolded.
 4. A models card when several models answer at once (`modelsCard`).
 5. The helpers' team card (`Subagents.teamCard`, [helpers.md](helpers.md)).
 6. Nothing: the checkpoint bar that stood here is the Changes row's Undo now (2).
@@ -1174,7 +1175,8 @@ Check with the mock: "video links".
   day, the time alone ("14:28"). A chat started here gets none until there is a gap or a new day,
   and a date never carries a time: each message shows its own (§1).
 - **Collapsing.** Steps fold behind the header by default. Settings → "Show agent steps while
-  working" keeps them open while a turn runs. A folded, finished turn keeps its risk notes in
+  working" keeps them open while a turn runs. The plan card stays visible in the reply body whether
+  the steps are folded or open. A folded, finished turn keeps its risk notes in
   view; its diffs are the Changes row under the header. Each step opens to its details (the full
   command, output, diff, results); diffs and outputs show their first or last 6 lines with a way
   to show more.

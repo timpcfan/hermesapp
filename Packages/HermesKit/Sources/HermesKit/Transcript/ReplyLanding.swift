@@ -7,6 +7,8 @@ import Foundation
 public enum ReplyLanding: Sendable, Equatable {
     /// The work line: a turn with steps and no words, or one the app lost track of.
     case header
+    /// The plan card, when a turn has a plan and nothing below it.
+    case plan
     /// The reply's text, where a reply has words but no actions (a widget's card included).
     case reply
     /// The line saying why it failed.
@@ -41,11 +43,25 @@ extension AssistantTurn {
             return .failure
         }
         if reading(stepsOpen: stepsOpen) != nil { return .reply }
+        if showsPlanCard { return .plan }
         return showsWork ? .header : nil
     }
 
-    /// The turn draws its work line: steps, a plan, a turn working on no words yet, or one lost.
+    /// Whether the turn has collapsible work behind its header: tool calls, reasoning, narration or
+    /// subagents. The plan card lives in the reply body, never behind the fold (`docs/chat.md` §1).
+    public var hasFoldableWork: Bool {
+        !steps.isEmpty
+    }
+
+    /// Whether the turn draws its standalone plan card in the reply body, regardless of whether the
+    /// work fold is open or closed (`docs/chat.md` §1).
+    public var showsPlanCard: Bool {
+        !plan.isEmpty
+    }
+
+    /// The turn draws its work header: collapsible steps, a turn working on no words yet, or one
+    /// lost. A plan alone shows as its own card without a work header (`docs/chat.md` §1).
     public var showsWork: Bool {
-        !steps.isEmpty || !plan.isEmpty || (isWorking && answer.isEmpty) || lostTrack
+        hasFoldableWork || (isWorking && answer.isEmpty) || lostTrack
     }
 }

@@ -1,8 +1,8 @@
 import HermesKit
 import SwiftUI
 
-/// Hermes' reply, top to bottom (`docs/chat.md` §1): the turn header, the plan, the steps
-/// with their attachments, the answer, its sources, the actions, then quiet notes.
+/// Hermes' reply, top to bottom (`docs/chat.md` §1): the turn header and steps, the plan,
+/// models and helpers, the answer, its sources, the actions, then quiet notes.
 struct AssistantTurnView: View, Equatable {
     let turn: AssistantTurn
     /// Steers sent into this turn that Hermes hasn't read yet (dashed until it does).
@@ -139,6 +139,12 @@ struct AssistantTurnView: View, Equatable {
                 }
                 .equatable()
                 .environment(\.voiceOverLandingEnds, landingEnd == .header)
+            }
+            // The plan stays visible in the reply body whether the tool steps are folded or open (`docs/chat.md` §1).
+            if turn.showsPlanCard {
+                PlanCard(plan: turn.plan)
+                    .modifier(VoiceOverLandingTarget())
+                    .environment(\.voiceOverLandingEnds, landingEnd == .plan)
             }
             if let models = turn.models {
                 ModelsCard(progress: models, isWorking: turn.isWorking)
@@ -553,7 +559,7 @@ private struct MessageActions<More: View>: View {
 
 // MARK: - Work summary
 
-/// The turn header and, unfolded, the plan and the steps. Folded, only what the turn changed or
+/// The turn header and, unfolded, the steps. Folded, only what the turn changed or
 /// warned about stays in view (diffs, risk notes); everything else is a tap away in its step.
 struct WorkSummaryView: View, Equatable {
     let turn: AssistantTurn
@@ -580,6 +586,8 @@ struct WorkSummaryView: View, Equatable {
         var left = lhs.turn, right = rhs.turn
         left.answer = ""
         right.answer = ""
+        left.plan = []
+        right.plan = []
         return left == right
     }
     /// The title on screen: each status stays at least `titleHold`, so the words change at most 4
@@ -644,7 +652,7 @@ struct WorkSummaryView: View, Equatable {
         }
     }
 
-    private var hasSteps: Bool { !turn.steps.isEmpty || !turn.plan.isEmpty }
+    private var hasSteps: Bool { turn.hasFoldableWork }
 
     /// The `terminal` and `message_agent` calls that started background processes.
     private var processSteps: [(tool: ToolActivity, id: String)] {
@@ -660,15 +668,10 @@ struct WorkSummaryView: View, Equatable {
             // What the turn did to files: one row, the diffs a tap away (`turnChanges`).
             TurnChangesRow(turn: turn)
             if isExpanded {
-                VStack(alignment: .leading, spacing: 14) {
-                    if !turn.plan.isEmpty {
-                        PlanCard(plan: turn.plan)
-                    }
-                    if !turn.steps.isEmpty {
-                        StepTimeline(steps: turn.steps, steers: turn.steers)
-                    }
+                if !turn.steps.isEmpty {
+                    StepTimeline(steps: turn.steps, steers: turn.steers)
+                        .transition(Disclosure.transition(reduceMotion: reduceMotion))
                 }
-                .transition(Disclosure.transition(reduceMotion: reduceMotion))
             } else if !turn.isWorking {
                 // Only steps with something to keep in view: an empty one would still take the
                 // stack's spacing, and a turn of a hundred tool calls left a screen of blank space.
@@ -688,9 +691,9 @@ struct WorkSummaryView: View, Equatable {
                 }
             }
         }
-        // Only the person's tap animates the fold. A new step fades in on its own (`StepTimeline`)
-        // and the plan animates inside its card: animated here, every change that came with them
-        // (a reply's text growing, a reload) animated too, and heights moved while it streamed.
+        // Only the person's tap animates the fold. A new step fades in on its own (`StepTimeline`):
+        // animated here, every change that came with them (a reply's text growing, a reload)
+        // animated too, and heights moved while it streamed.
         .animation(Disclosure.animation(reduceMotion: reduceMotion), value: isExpanded)
     }
 

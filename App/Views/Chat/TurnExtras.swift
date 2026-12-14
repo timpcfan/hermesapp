@@ -9,7 +9,7 @@ private let cardRadius: CGFloat = Theme.Radius.card
 
 // MARK: - Plan
 
-/// The agent's live checklist: one card per turn, updated in place, above the steps.
+/// The agent's live checklist: one card per turn, updated in place in the reply body.
 struct PlanCard: View {
     let plan: [PlanItem]
 

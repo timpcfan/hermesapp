@@ -83,6 +83,70 @@ struct TurnExtrasTests {
         guard case .assistant(let turn)? = items.last else { Issue.record("no turn"); return }
         #expect(turn.plan.map(\.content) == ["Fix it"])
         #expect(turn.steps.isEmpty)
+        #expect(turn.showsPlanCard)
+        #expect(!turn.hasFoldableWork)
+        #expect(!turn.showsWork)
+    }
+
+    @Test func storedMultiStepTurnSeparatesPlanCardFromFoldedTools() {
+        let messages = [
+            SessionMessage(role: "user", content: .text("Run the 5-step migration")),
+            SessionMessage(role: "assistant", content: .text(""), toolCalls: [
+                ToolCall(id: "p1", name: "todo_list", arguments: #"{"todos":[{"id":"1","content":"Audit settings","status":"in_progress"},{"id":"2","content":"Run tests","status":"pending"}]}"#),
+                ToolCall(id: "t1", name: "web_search", arguments: #"{"query":"swift 6"}"#),
+            ]),
+            SessionMessage(role: "tool", content: .text(#"{"ok":true}"#), toolCallID: "p1", toolName: "todo_list"),
+            SessionMessage(role: "tool", content: .text("1. Swift 6 — swift.org"), toolCallID: "t1", toolName: "web_search"),
+            SessionMessage(role: "assistant", content: .text(""), toolCalls: [
+                ToolCall(id: "p2", name: "todo_list", arguments: #"{"merge":true,"todos":[{"id":"1","content":"Audit settings","status":"completed"},{"id":"2","content":"Run tests","status":"completed"}]}"#),
+                ToolCall(id: "t2", name: "terminal", arguments: #"{"command":"swift test"}"#),
+            ]),
+            SessionMessage(role: "tool", content: .text(#"{"ok":true}"#), toolCallID: "p2", toolName: "todo_list"),
+            SessionMessage(role: "tool", content: .text(#"{"output":"passed","exit_code":0}"#), toolCallID: "t2", toolName: "terminal"),
+            SessionMessage(role: "assistant", content: .text("All done.")),
+        ]
+        let items = TranscriptBuilder.build(messages)
+        guard case .assistant(let turn)? = items.last else { Issue.record("no turn"); return }
+        #expect(turn.showsPlanCard)
+        #expect(turn.plan == [
+            PlanItem(id: "1", content: "Audit settings", status: .completed),
+            PlanItem(id: "2", content: "Run tests", status: .completed),
+        ])
+        #expect(turn.hasFoldableWork)
+        #expect(turn.showsWork)
+        #expect(turn.toolCount == 2)
+        #expect(turn.steps.compactMap { if case .tool(let t) = $0 { t.name } else { nil } } == ["web_search", "terminal"])
+    }
+
+    @Test func liveTurnSeparatesPlanCardFromFoldedToolsWhileStreaming() {
+        var live = LiveTurn(id: "t", sessionID: "s")
+        var seq = 0
+        func feed(_ type: String, _ payload: String) {
+            seq += 1
+            let decoded = GatewayTurnDecoder.decode(
+                GatewayEvent(type: type, sessionID: "s", seq: seq, payload: JSONValue.parse(payload)!)
+            )
+            for event in decoded { live.apply(event) }
+        }
+
+        feed("tool.start", #"{"tool_id":"p1","name":"todo_list"}"#)
+        feed("todo.updated", #"{"todos":[{"id":"1","content":"Inspect files","status":"completed"},{"id":"2","content":"Edit code","status":"in_progress"}],"revision":1}"#)
+        feed("tool.complete", #"{"tool_id":"p1","name":"todo_list","todos":[{"id":"1","content":"Inspect files","status":"completed"},{"id":"2","content":"Edit code","status":"in_progress"}]}"#)
+
+        // Before any regular tool runs, the plan card is visible and there are no folded steps yet.
+        #expect(live.turn.showsPlanCard)
+        #expect(live.turn.plan.count == 2)
+        #expect(!live.turn.hasFoldableWork)
+        #expect(live.turn.showsWork)
+        #expect(live.turn.steps.isEmpty)
+
+        // Regular tools go into the foldable work group while plan stays in the body.
+        feed("tool.start", #"{"tool_id":"c1","name":"terminal","context":"swift test"}"#)
+        feed("tool.complete", #"{"tool_id":"c1","name":"terminal","duration_s":0.5,"result":"ok"}"#)
+        #expect(live.turn.showsPlanCard)
+        #expect(live.turn.hasFoldableWork)
+        #expect(live.turn.toolCount == 1)
+        #expect(live.turn.steps.compactMap { if case .tool(let t) = $0 { t.name } else { nil } } == ["terminal"])
     }
 
     @Test func patchArgumentsBecomeADiff() {

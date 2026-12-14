@@ -147,7 +147,7 @@ public struct AssistantTurn: Identifiable, Hashable, Sendable {
     public var state: State
     public var startedAt: Date?
     public var finishedAt: Date?
-    /// The agent's checklist for this turn (`todo_list`, `todo.updated`), shown above the steps.
+    /// The agent's checklist for this turn (`todo_list`, `todo.updated`), shown in the reply body.
     public var plan: [PlanItem] = []
     /// Tokens, cost and context use, when the transport reports them.
     public var usage: TokenUsage?
@@ -519,7 +519,7 @@ public enum TranscriptBuilder {
                 current.questions += unansweredQuestions(in: current)
                 turn = current
             }
-            if var current = turn, !(hidesSilence && current.answer.isEmpty && current.steps.isEmpty) {
+            if var current = turn, !(hidesSilence && current.answer.isEmpty && current.steps.isEmpty && current.plan.isEmpty) {
                 current.relateRewrites()
                 items.append(.assistant(current))
             }
@@ -638,13 +638,13 @@ public enum TranscriptBuilder {
                     for (callIndex, call) in message.toolCalls.enumerated() {
                         let arguments = call.parsedArguments
                         if ToolDescriptor.isPlanTool(call.name) {
-                            // The plan is a card above the steps, not a step.
+                            // The plan is a card in the reply body, not a step.
                             if let items = PlanItem.list(from: arguments?["todos"]) {
                                 let merge = arguments?["merge"]?.boolValue ?? false
                                 let current = turn?.plan ?? []
                                 turn?.plan = merge ? PlanItem.merged(items, into: current) : items
                             }
-                            planCallIDs.insert(call.id ?? "")
+                            if let id = call.id, !id.isEmpty { planCallIDs.insert(id) }
                             continue
                         }
                         if WidgetToolResult.toolNames.contains(call.name) {

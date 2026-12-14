@@ -64,4 +64,31 @@ struct ReplyLandingTests {
         turn.review = "Checked twice."
         #expect(landing(turn) == .review)
     }
+
+    @Test func aPlanCardStaysInTheBodyOutsideTheWorkFold() {
+        var planOnly = AssistantTurn(id: "p", answer: "Fixed.")
+        planOnly.plan = [PlanItem(id: "1", content: "Fix it", status: .completed)]
+        #expect(planOnly.showsPlanCard)
+        #expect(!planOnly.hasFoldableWork)
+        #expect(!planOnly.showsWork)
+        #expect(landing(planOnly) == .actions)
+
+        var planWithoutReply = AssistantTurn(id: "p2")
+        planWithoutReply.plan = [PlanItem(id: "1", content: "Audit", status: .inProgress)]
+        #expect(planWithoutReply.showsPlanCard)
+        #expect(!planWithoutReply.hasFoldableWork)
+        #expect(!planWithoutReply.showsWork)
+        #expect(landing(planWithoutReply) == .plan)
+
+        var workingWithPlan = AssistantTurn(id: "p3", state: .streaming)
+        workingWithPlan.plan = [PlanItem(id: "1", content: "Audit", status: .inProgress)]
+        #expect(workingWithPlan.showsPlanCard)
+        #expect(!workingWithPlan.hasFoldableWork)
+        #expect(workingWithPlan.showsWork)
+
+        let plain = AssistantTurn(id: "plain", answer: "Hello.")
+        #expect(!plain.showsPlanCard)
+        #expect(!plain.hasFoldableWork)
+        #expect(!plain.showsWork)
+    }
 }
