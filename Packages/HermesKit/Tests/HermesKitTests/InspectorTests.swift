@@ -341,4 +341,133 @@ struct InspectorTests {
         #expect(InspectorWindowRouting.isNewRequest(from: onA, to: asked))
         #expect(InspectorWindowRouting.isNewRequest(from: hiddenBefore, to: InspectorWindowRouting.RequestSignal(chat: chatA, presentID: nil, hideCount: 4)))
     }
+
+    // MARK: Markdown file preview
+
+    @Test func markdownFileExtensionDetection() {
+        for path in [
+            "README.md",
+            "/Users/studio/Code/hermes-site/README.MD",
+            "docs/notes.markdown",
+            "docs/guide.Markdown",
+            "draft.mdown",
+            "spec.mkd",
+            "spec.mkdn",
+            "spec.mdwn",
+            "~/notes/2026.01.plan.md",
+        ] {
+            #expect(MarkdownFilePreview.isMarkdownFile(path: path), "Expected Markdown: \(path)")
+        }
+
+        for path in [
+            "page.mdx",
+            "notes.txt",
+            "App.swift",
+            "index.html",
+            ".md",
+            "/Users/studio/.md",
+            "folder.md/readme",
+            "README",
+            "",
+        ] {
+            #expect(!MarkdownFilePreview.isMarkdownFile(path: path), "Expected non-Markdown: \(path)")
+        }
+    }
+
+    @Test func markdownFallbackThresholds() {
+        #expect(MarkdownFilePreview.lineCount(in: "") == 0)
+        #expect(MarkdownFilePreview.lineCount(in: "one line") == 1)
+        #expect(MarkdownFilePreview.lineCount(in: "a\nb\nc") == 3)
+
+        #expect(MarkdownFilePreview.fallbackReason(text: "# Hello\n\nWorld", isTruncated: false) == nil)
+        #expect(MarkdownFilePreview.fallbackReason(text: "# Short", isTruncated: true) == .truncated)
+
+        // Exact byte limit is allowed; one byte past it falls back (including multi-byte UTF-8).
+        let atByteLimit = String(repeating: "a", count: 64)
+        #expect(MarkdownFilePreview.fallbackReason(text: atByteLimit, isTruncated: false, maxBytes: 64, maxLines: 100) == nil)
+        let overByteLimit = String(repeating: "汉", count: 22) // 66 UTF-8 bytes
+        #expect(
+            MarkdownFilePreview.fallbackReason(text: overByteLimit, isTruncated: false, maxBytes: 64, maxLines: 100)
+                == .tooLargeBytes(actual: 66, limit: 64)
+        )
+
+        // Exact line limit is allowed; one line past it falls back.
+        let atLineLimit = (0..<10).map { "- item \($0)" }.joined(separator: "\n")
+        #expect(MarkdownFilePreview.fallbackReason(text: atLineLimit, isTruncated: false, maxBytes: 4096, maxLines: 10) == nil)
+        let overLineLimit = (0..<11).map { "- item \($0)" }.joined(separator: "\n")
+        #expect(
+            MarkdownFilePreview.fallbackReason(text: overLineLimit, isTruncated: false, maxBytes: 4096, maxLines: 10)
+                == .tooManyLines(actual: 11, limit: 10)
+        )
+
+        // Default thresholds match documented limits.
+        #expect(MarkdownFilePreview.maxRenderBytes == 512 * 1024)
+        #expect(MarkdownFilePreview.maxRenderLines == 5_000)
+    }
+
+    @Test func markdownEffectiveModeResolution() {
+        let md = "/Users/studio/Code/hermes-site/README.md"
+        let swift = "/Users/studio/Code/hermes-site/App.swift"
+
+        #expect(MarkdownFilePreview.effectiveMode(path: md, requested: .preview, text: "# Hi", isTruncated: false, isBinary: false) == .preview)
+        #expect(MarkdownFilePreview.effectiveMode(path: md, requested: .source, text: "# Hi", isTruncated: false, isBinary: false) == .source)
+        #expect(MarkdownFilePreview.effectiveMode(path: swift, requested: .preview, text: "let x = 1", isTruncated: false, isBinary: false) == .source)
+        #expect(MarkdownFilePreview.effectiveMode(path: md, requested: .preview, text: "# Hi", isTruncated: false, isBinary: true) == .source)
+        #expect(MarkdownFilePreview.effectiveMode(path: md, requested: .preview, text: "# Hi", isTruncated: true, isBinary: false) == .source)
+        #expect(
+            MarkdownFilePreview.effectiveMode(
+                path: md, requested: .preview, text: String(repeating: "x", count: 100),
+                isTruncated: false, isBinary: false, maxBytes: 50, maxLines: 100
+            ) == .source
+        )
+    }
+
+    @Test func markdownRelativeImageResolutionAndSecurity() {
+        let doc = "/Users/studio/Code/hermes-site/README.md"
+        let homeDoc = "~/notes/guide.md"
+
+        #expect(
+            MarkdownFilePreview.resolveRelativeImagePath("diagrams/launch-flow.png", relativeToDocumentPath: doc)
+                == "/Users/studio/Code/hermes-site/diagrams/launch-flow.png"
+        )
+        #expect(
+            MarkdownFilePreview.resolveRelativeImagePath("./photos/home-hero.JPG?raw=1#top", relativeToDocumentPath: doc)
+                == "/Users/studio/Code/hermes-site/photos/home-hero.JPG"
+        )
+        #expect(
+            MarkdownFilePreview.resolveRelativeImagePath("assets/my%20diagram.webp", relativeToDocumentPath: doc)
+                == "/Users/studio/Code/hermes-site/assets/my diagram.webp"
+        )
+        #expect(
+            MarkdownFilePreview.resolveRelativeImagePath("img/chart.png", relativeToDocumentPath: homeDoc)
+                == "~/notes/img/chart.png"
+        )
+
+        // Reject traversal, hidden files/folders, schemes, absolute/home paths, non-images, and root docs.
+        for bad in [
+            "../secret.png",
+            "diagrams/../../etc/passwd.png",
+            ".hidden/pic.png",
+            "diagrams/.secret.png",
+            "https://example.com/pic.png",
+            "http://localhost:5173/pic.png",
+            "data:image/png;base64,AAAA",
+            "file:///Users/studio/pic.png",
+            "hermesapp://open/pic.png",
+            "/Users/studio/pic.png",
+            "~/pic.png",
+            "//cdn.example.com/pic.png",
+            "notes.md",
+            "diagram.svg",
+            "script.sh",
+            "",
+            "   ",
+        ] {
+            #expect(MarkdownFilePreview.resolveRelativeImagePath(bad, relativeToDocumentPath: doc) == nil, "Should reject: \(bad)")
+        }
+
+        // Document at disk root or without a folder never resolves relative images.
+        #expect(MarkdownFilePreview.resolveRelativeImagePath("pic.png", relativeToDocumentPath: "/README.md") == nil)
+        #expect(MarkdownFilePreview.resolveRelativeImagePath("pic.png", relativeToDocumentPath: "README.md") == nil)
+    }
 }
