@@ -940,8 +940,13 @@ class Push:
             name = name or getattr(execution, "job_name", "") or ""
             job_id = job_id or getattr(execution, "job_id", "") or ""
         failed = str(chat_id or "").lower() in ("fail", "failed", "failure", "failures")
-        notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
-                              text=text, failed=failed)
+        local_session = None if failed else _cron_local_session(job_id)
+        if local_session:
+            notice = notices.bot_chat_task(job_id=job_id, name=name or "Scheduled task", session_id=local_session,
+                                           gateway_name=self.gateway_name(), text=text)
+        else:
+            notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
+                                  text=text, failed=failed)
         state = self.store.read()
         sent = 0
         read = recent_reads(state)
@@ -1184,6 +1189,37 @@ def _parse_cron(message: str) -> tuple[str, str, str]:
     if match:
         return match["name"].strip(), match["id"].strip(), match["body"].strip()
     return "", "", str(message or "")
+
+
+def _cron_local_session(job_id: str) -> str | None:
+    """The Bot Chat session a scheduled task also delivers to (``local:<session_id>``), when its
+    ``deliver`` names exactly one. Zero or more returns None so the notice stays a plain task notice."""
+    if not job_id:
+        return None
+    try:
+        from cron.jobs import get_job
+        job = get_job(job_id)
+    except Exception:
+        return None
+    if not isinstance(job, dict):
+        return None
+    deliver = job.get("deliver")
+    if deliver is None or deliver == "":
+        normalized = "local"
+    elif isinstance(deliver, (list, tuple)):
+        parts = [str(part).strip() for part in deliver if part is not None and str(part).strip()]
+        normalized = ",".join(parts) if parts else "local"
+    else:
+        normalized = str(deliver)
+    sessions = []
+    for raw in normalized.split(","):
+        item = raw.strip()
+        prefix, sep, rest = item.partition(":")
+        if sep and prefix.lower() == "local":
+            session_id = rest.strip()
+            if session_id:
+                sessions.append(session_id)
+    return sessions[0] if len(sessions) == 1 else None
 
 
 def _kanban_card(task_id: str, board: str) -> dict | None:

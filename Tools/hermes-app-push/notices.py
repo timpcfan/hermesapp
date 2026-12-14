@@ -340,6 +340,16 @@ def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) 
         extra={"job_id": job_id, "failed": failed})
 
 
+def bot_chat_task(*, job_id: str, name: str, session_id: str, gateway_name: str, text: str) -> Notice:
+    """A succeeded scheduled task whose result also lands in one Bot Chat (``local:<session_id>``):
+    sent as a reply for that chat so tapping opens it instead of Tasks, while collapsing per job
+    and following the Scheduled tasks preference (``origin: routine``)."""
+    return Notice(
+        kind="reply", id=f"task-{short_hash(job_id or name)}", session_id=session_id, thread=session_id,
+        summary=name, title=name or "Scheduled task", body=first_lines(text, 4, 400, breaks=True) or "Done.",
+        hidden=f"A task finished on {gateway_name}", extra={"job_id": job_id, "origin": "routine"})
+
+
 def card(kind: str, *, card_id: str, board: str, title: str, who: str, profile: str, project_id: str,
          gateway_name: str, text: str) -> Notice:
     """A board card: needs you (with the question), ready for review, stopped, or done. One notice

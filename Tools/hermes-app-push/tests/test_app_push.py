@@ -459,6 +459,136 @@ def test_cron_delivery_and_dead_tokens(hermes):
     assert "dev-cron" not in push.store.devices()
 
 
+def test_cron_delivery_routes_bot_chat_tasks_to_reply(hermes):
+    """A succeeded cron job whose stored ``deliver`` names one ``local:<session_id>`` sends a reply
+    notice for that Bot Chat (under ``origin: routine`` and the Scheduled tasks switch); jobs without
+    a unique local target, missing jobs, and failures keep the task notice."""
+    import asyncio
+    from cron import jobs as cron_jobs
+
+    _, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    key, token = make_device(handler, "cron-bot-chat", tasks="all", replies=False)
+    _fail_key, fail_token = make_device(handler, "cron-failures-only", tasks="failures")
+
+    def latest_alert(dev_token, before_count):
+        alerts = pushes_for(dev_token, "alert")
+        assert len(alerts) == before_count + 1
+        return alerts[-1]
+
+    # 1. String deliver with a single local:<session_id> target -> reply notice for that Bot Chat.
+    job_single = cron_jobs.create_job(
+        prompt="Summarize daily health", schedule="every 1h", name="Morning pulse",
+        deliver="local:bot-chat-session-1,apppush:all")
+    before = len(pushes_for(token, "alert"))
+    before_fail = len(pushes_for(fail_token, "alert"))
+    res = asyncio.run(push.send_cron(
+        "all",
+        f"Cronjob Response: Morning pulse\n(job_id: {job_single['id']})\n-------------\n\nAll checks green."))
+    assert res["success"]
+    assert len(pushes_for(fail_token, "alert")) == before_fail  # gated by tasks="all", not replies
+    alert = latest_alert(token, before)
+    content = opened(key, alert)
+    assert content["kind"] == "reply"
+    assert content["session_id"] == "bot-chat-session-1"
+    assert content["thread"] == "bot-chat-session-1"
+    assert content["summary"] == "Morning pulse"
+    assert content["title"] == "Morning pulse"
+    assert content["body"] == "All checks green."
+    assert content["hidden"] == "A task finished on Test Mac"
+    assert content["job_id"] == job_single["id"]
+    assert content["origin"] == "routine"
+    assert "profile" not in content
+    assert alert["collapse_id"] == res["message_id"]
+    assert alert["payload"]["aps"]["category"] == "REPLY"
+    assert alert["payload"]["aps"]["interruption-level"] == "active"
+
+    # 2. Deliver without a local:<session_id> target -> legacy task notice.
+    job_plain = cron_jobs.create_job(
+        prompt="Run plain task", schedule="every 1h", name="Plain report", deliver="apppush:all")
+    before = len(pushes_for(token, "alert"))
+    res = asyncio.run(push.send_cron(
+        "all",
+        f"Cronjob Response: Plain report\n(job_id: {job_plain['id']})\n-------------\n\nFinished."))
+    assert res["success"]
+    alert = latest_alert(token, before)
+    content = opened(key, alert)
+    assert content["kind"] == "task"
+    assert content["job_id"] == job_plain["id"]
+    assert "session_id" not in content
+    assert alert["payload"]["aps"]["category"] == "TASK"
+    assert alert["payload"]["aps"]["interruption-level"] == "passive"
+
+    # 3. Hand-edited jobs.json where deliver is a list -> same Bot Chat reply behavior as case 1.
+    job_list = cron_jobs.create_job(
+        prompt="List deliver task", schedule="every 1h", name="List brief", deliver="apppush:all")
+    stored = cron_jobs.load_jobs()
+    for record in stored:
+        if record["id"] == job_list["id"]:
+            record["deliver"] = ["local:bot-chat-session-list", "apppush:all"]
+    cron_jobs.save_jobs(stored)
+    before = len(pushes_for(token, "alert"))
+    res = asyncio.run(push.send_cron(
+        "all",
+        f"Cronjob Response: List brief\n(job_id: {job_list['id']})\n-------------\n\nList summary ready."))
+    assert res["success"]
+    alert = latest_alert(token, before)
+    content = opened(key, alert)
+    assert content["kind"] == "reply"
+    assert content["session_id"] == "bot-chat-session-list"
+    assert content["thread"] == "bot-chat-session-list"
+    assert content["title"] == "List brief"
+    assert content["job_id"] == job_list["id"]
+    assert content["origin"] == "routine"
+    assert "profile" not in content
+    assert alert["payload"]["aps"]["category"] == "REPLY"
+
+    # 4. Failure on a job with a local target -> stays task_failed (opens Tasks).
+    before = len(pushes_for(token, "alert"))
+    before_fail = len(pushes_for(fail_token, "alert"))
+    res = asyncio.run(push.send_cron(
+        "fail",
+        f"Cronjob Response: Morning pulse\n(job_id: {job_single['id']})\n-------------\n\nUpstream timed out."))
+    assert res["success"]
+    alert = latest_alert(token, before)
+    assert len(pushes_for(fail_token, "alert")) == before_fail + 1
+    content = opened(key, alert)
+    assert content["kind"] == "task_failed"
+    assert content["job_id"] == job_single["id"]
+    assert "session_id" not in content
+    assert alert["payload"]["aps"]["category"] == "TASK"
+    assert alert["payload"]["aps"]["interruption-level"] == "active"
+
+    # 5. Missing job_id in cron store -> does not raise, falls back to task.
+    before = len(pushes_for(token, "alert"))
+    res = asyncio.run(push.send_cron(
+        "all",
+        "Cronjob Response: Ghost job\n(job_id: job_missing_404)\n-------------\n\nRan anyway."))
+    assert res["success"]
+    alert = latest_alert(token, before)
+    content = opened(key, alert)
+    assert content["kind"] == "task"
+    assert content["job_id"] == "job_missing_404"
+    assert "session_id" not in content
+
+    # 6. Ambiguous (multiple local targets) or bare/empty local -> falls back to task.
+    for suffix, deliver in (
+        ("multi", "local:bot-a,local:bot-b,apppush:all"),
+        ("bare", "local,apppush:all"),
+        ("empty", "local:,apppush:all"),
+    ):
+        job_edge = cron_jobs.create_job(
+            prompt=f"Edge {suffix}", schedule="every 1h", name=f"Edge {suffix}", deliver=deliver)
+        before = len(pushes_for(token, "alert"))
+        res = asyncio.run(push.send_cron(
+            "all",
+            f"Cronjob Response: Edge {suffix}\n(job_id: {job_edge['id']})\n-------------\n\nDone."))
+        assert res["success"]
+        content = opened(key, latest_alert(token, before))
+        assert content["kind"] == "task", f"{suffix}: expected task fallback, got {content['kind']}"
+        assert "session_id" not in content
+
+
 def test_relay_never_sees_content():
     """Every request the relay received: no command, prompt, reply or secret in the clear."""
     blob = "\n".join(FakeRelay.raw)
