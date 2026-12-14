@@ -1013,6 +1013,19 @@ public enum TranscriptBuilder {
         return now.timeIntervalSince(at) < staleAfter
     }
 
+    /// The detached session's last turn row is a plain user prompt with no reply stored yet
+    /// (e.g. a detached `oneshot` / `cron` / `tool` / `kanban` run before its first tool call or
+    /// assistant reply lands). Excludes `failed_turn`, hidden, and steer rows, and expires after
+    /// `staleAfter` so an abandoned run never stays stuck as working.
+    public static func awaitsPlainUserReply(_ messages: [SessionMessage], now: Date = .now,
+                                            staleAfter: TimeInterval = replyToBotStaleAfter) -> Bool {
+        guard let last = lastTurnRow(messages),
+              last.role == "user",
+              last.displayKind != "failed_turn",
+              let at = last.timestamp else { return false }
+        return now.timeIntervalSince(at) < staleAfter
+    }
+
     /// Who a message answered in a one-shot `hermes chat` is from: the Bot that sent it, or the
     /// routine whose output it is.
     enum ElsewhereSender {

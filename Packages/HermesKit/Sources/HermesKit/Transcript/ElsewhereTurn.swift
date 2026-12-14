@@ -21,7 +21,16 @@ public struct ElsewhereTurn: Hashable, Sendable {
     /// The stored rows' last turn, when it runs elsewhere: nil when it ended, went quiet too long, or
     /// was settled where its rows stop (`settledAt`, the row `TurnRecovery` settled it at: nothing ran
     /// for it). A row stored after that one is the turn going on, and it shows again.
-    public static func of(_ messages: [SessionMessage], now: Date = .now, settledAt: Int? = nil) -> ElsewhereTurn? {
+    ///
+    /// Pass `allowsPlainUserPrompt: true` for detached internal-source sessions (`oneshot`, `cron`,
+    /// `tool`, `kanban`) whose turns start from a plain `user` prompt rather than a Bot mention or
+    /// routine delivery envelope.
+    public static func of(
+        _ messages: [SessionMessage],
+        now: Date = .now,
+        settledAt: Int? = nil,
+        allowsPlainUserPrompt: Bool = false
+    ) -> ElsewhereTurn? {
         if let settledAt, TranscriptBuilder.lastTurnRowID(messages) == settledAt { return nil }
         if TranscriptBuilder.awaitsReply(messages, now: now) {
             switch TranscriptBuilder.lastTurnRow(messages).flatMap(TranscriptBuilder.answeredElsewhere) {
@@ -29,6 +38,9 @@ public struct ElsewhereTurn: Hashable, Sendable {
             case .routine(let name): return ElsewhereTurn(routine: name)
             case nil: return ElsewhereTurn()
             }
+        }
+        if allowsPlainUserPrompt, TranscriptBuilder.awaitsPlainUserReply(messages, now: now) {
+            return ElsewhereTurn()
         }
         guard TranscriptBuilder.endsMidTurn(messages, now: now) else { return nil }
         let answered = Set(messages.compactMap(\.toolCallID))
@@ -43,5 +55,27 @@ public struct ElsewhereTurn: Hashable, Sendable {
         case nil: break
         }
         return turn
+    }
+
+    /// When a running elsewhere turn will go stale without any newer row stored, so callers can
+    /// converge out of Working locally even if no further transcript poll happens.
+    public static func expiresAt(
+        for messages: [SessionMessage],
+        now: Date = .now,
+        allowsPlainUserPrompt: Bool = false
+    ) -> Date? {
+        guard let last = TranscriptBuilder.lastTurnRow(messages),
+              let at = last.timestamp else { return nil }
+        if TranscriptBuilder.awaitsReply(messages, now: now)
+            || (allowsPlainUserPrompt && TranscriptBuilder.awaitsPlainUserReply(messages, now: now)) {
+            return at.addingTimeInterval(TranscriptBuilder.replyToBotStaleAfter)
+        }
+        if TranscriptBuilder.endsMidTurn(messages, now: now) {
+            let window = TranscriptBuilder.endsOnReplyLine(messages)
+                ? min(TranscriptBuilder.midTurnStaleAfter, TranscriptBuilder.replyLineSettlesAfter)
+                : TranscriptBuilder.midTurnStaleAfter
+            return at.addingTimeInterval(window)
+        }
+        return nil
     }
 }
