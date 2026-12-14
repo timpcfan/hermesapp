@@ -398,7 +398,12 @@ struct PassageCommentEditor: View {
         }
         .padding(20)
         .frame(minWidth: 280, idealWidth: 420)
-        .onAppear { focused = true }
+        .task {
+            // The popover's window takes the keys a moment after it shows; asking for the
+            // editor's before that is undone when it does.
+            try? await Task.sleep(for: .milliseconds(80))
+            focused = true
+        }
     }
 }
 

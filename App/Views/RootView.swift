@@ -703,6 +703,9 @@ struct RootView: View {
                     // The name the transcript passes Reply: `TranscriptView.botTitle`, else "Hermes".
                     let author = conversation.botName.flatMap { workspace.roster?.bot(named: $0)?.title } ?? "Hermes"
                     conversation.reply(to: source.id, author: author, passage: words)
+                    // Reply opens the editor for a person to write in; a run has nobody to save it,
+                    // so the words join the bar now, as they did before the editor existed.
+                    if let edit = conversation.quoteEdit { conversation.saveQuote(edit, comment: "") }
                 } else {
                     Self.debugLogger.error("HERMES_FOLLOWUP_QUOTE: no finished reply has those words")
                 }

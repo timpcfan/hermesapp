@@ -161,9 +161,7 @@ struct ComposerView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop.update($0) }
         }
         #if os(macOS)
-        .popover(item: $conversation.quoteEdit) { edit in
-            PassageCommentEditor(edit: edit, onSave: { conversation.saveQuote(edit, comment: $0) }, onCancel: { conversation.quoteEdit = nil })
-        }
+        .modifier(QuoteCommentEditor(conversation: conversation, focused: focused))
         #endif
         .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4, matching: .images)
         .onChange(of: photoSelection) { _, items in
@@ -327,8 +325,9 @@ struct ComposerView: View {
             if id != nil { focused.wrappedValue = true }
         }
         #if os(macOS)
-        // Reply to Selection puts the cursor here every time, the same words quoted again too.
-        .onChange(of: conversation.selectedWords.replies) { focused.wrappedValue = true }
+        // Reply to Selection puts the cursor here every time, the same words quoted again too —
+        // unless its comment editor is up: that popover takes the keys (`QuoteCommentEditor`).
+        .modifier(QuoteEditorFocus(conversation: conversation, focused: focused))
         #endif
         .onChange(of: conversation.draft) { peek = nil }
         #if os(iOS)
@@ -1652,3 +1651,44 @@ private struct CatalogTrigger: Hashable {
     var usesGateway: Bool
     var connected: Bool
 }
+
+#if os(macOS)
+/// The Mac's editor for a quoted passage's comment (`docs/inbox.md` §4): a popover, which is a
+/// window of its own. The composer lets go of the keys while it shows, or taking them back closed
+/// the editor's caret as it appeared.
+private struct QuoteCommentEditor: ViewModifier {
+    let conversation: ConversationModel
+    let focused: Binding<Bool>
+
+    func body(content: Content) -> some View {
+        content
+            .popover(item: Binding(get: { conversation.quoteEdit }, set: { conversation.quoteEdit = $0 })) { edit in
+                PassageCommentEditor(
+                    edit: edit,
+                    onSave: { conversation.saveQuote(edit, comment: $0) },
+                    onCancel: {
+                        conversation.quoteEdit = nil
+                        focused.wrappedValue = true
+                    }
+                )
+            }
+    }
+}
+
+/// Where the cursor goes when Reply quotes words (`docs/inbox.md` §4): the field, every time, the
+/// same words quoted again too — unless its comment editor is up, which takes the keys instead.
+private struct QuoteEditorFocus: ViewModifier {
+    let conversation: ConversationModel
+    let focused: Binding<Bool>
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: conversation.selectedWords.replies) {
+                if conversation.quoteEdit == nil { focused.wrappedValue = true }
+            }
+            .onChange(of: conversation.quoteEdit?.id) { _, id in
+                if id != nil { focused.wrappedValue = false }
+            }
+    }
+}
+#endif

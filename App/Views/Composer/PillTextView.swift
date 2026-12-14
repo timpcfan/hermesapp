@@ -1568,7 +1568,9 @@ extension PillTextView: NSViewRepresentable {
         context.coordinator.updatePlaceholder()
         context.coordinator.updateCapsule()
         let isFirstResponder = textView.window?.firstResponder === textView
-        if isFocused, !isFirstResponder, let window = textView.window {
+        // Only while its own window is the one taking keys: a popover (a comment's editor) is a
+        // window of its own, and taking the responder back would close it focus first.
+        if isFocused, !isFirstResponder, let window = textView.window, window.isKeyWindow {
             DispatchQueue.main.async { window.makeFirstResponder(textView) }
         } else if !isFocused, isFirstResponder, let window = textView.window {
             let coordinator = context.coordinator
