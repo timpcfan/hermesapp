@@ -25,6 +25,7 @@ from urllib.parse import unquote
 B: Any = None  # backend.py globals, installed on start (None-typed at module scope for pyright)
 G: Any = None  # server.py module
 DEMO = {"on": False, "gtd": False, "cross_profile": False, "started": time.time()}
+INJECTED_ACTIVE: dict[tuple[str, str], dict[str, Any]] = {}
 
 
 def install(backend_globals, gateway_module, demo=False, gtd=False, cross_profile=False):
@@ -34,6 +35,7 @@ def install(backend_globals, gateway_module, demo=False, gtd=False, cross_profil
     DEMO["gtd"] = gtd
     DEMO["cross_profile"] = cross_profile
     DEMO["started"] = time.time()
+    INJECTED_ACTIVE.clear()
     if gtd:
         with G.LOCK:
             seed_gtd()
@@ -42,6 +44,7 @@ def install(backend_globals, gateway_module, demo=False, gtd=False, cross_profil
     B["HTTP_ROUTES"][("GET", "/api/sessions")] = list_sessions
     B["HTTP_ROUTES"][("GET", "/api/profiles/sessions")] = profile_sessions
     B["HTTP_ROUTES"][("POST", "/api/mock/inbox/reset")] = reset
+    B["HTTP_ROUTES"][("POST", "/api/mock/active-sessions")] = set_active_sessions
     B["PATTERN_ROUTES"].append(("DELETE", re.compile(r"/api/sessions/([^/]+)"), delete_session))
     B["METHODS"]["session.active_list"] = active_list
     wrap_turns()
@@ -343,15 +346,103 @@ def flat(text, limit=160):
     return words[-limit:] if len(words) > limit else words
 
 
+def _broadcast_sessions_changed(profiles=None, full_refresh=False):
+    payload: dict[str, Any] = {}
+    if B["CONFIG"].get("session_authority"):
+        if full_refresh or not profiles:
+            payload = {"full_refresh": True}
+        else:
+            payload = {"profiles": sorted(set(profiles))}
+    frame = {"jsonrpc": "2.0", "method": "event", "params": {"type": "sessions.changed", "session_id": "", "payload": payload}}
+    with B["LOCK"]:
+        peers = list(B["CLIENTS"])
+    for peer in peers:
+        try:
+            peer.send(frame)
+        except OSError:
+            pass
+
+
+def set_active_sessions(query, body):
+    """Mock-only (`POST /api/mock/active-sessions`): inject, update, or clear live session states
+    for any profile without opening a chat, and broadcast `sessions.changed`."""
+    body = body or {}
+    now = time.time()
+    changed_profiles: set[str] = set()
+    full_refresh = False
+    with B["LOCK"]:
+        if body.get("clear"):
+            changed_profiles.update(prof for prof, _ in INJECTED_ACTIVE.keys())
+            INJECTED_ACTIVE.clear()
+            full_refresh = True
+        items = body.get("sessions")
+        if items is None and body.get("session_key"):
+            items = [body]
+        for item in items or []:
+            if not isinstance(item, dict):
+                return 400, {"error": "each session entry must be an object"}
+            session_key = str(item.get("session_key") or "").strip()
+            if not session_key:
+                return 400, {"error": "session_key required"}
+            profile = str(item.get("profile") or "default").strip() or "default"
+            status = (item.get("status") or "idle").strip()
+            if status not in ("starting", "working", "waiting", "idle"):
+                return 400, {"error": f"invalid status: {status}"}
+            changed_profiles.add(profile)
+            if status == "idle":
+                INJECTED_ACTIVE.pop((profile, session_key), None)
+            else:
+                INJECTED_ACTIVE[(profile, session_key)] = {
+                    "status": status,
+                    "preview": str(item.get("preview") or ""),
+                    "started_at": now,
+                }
+        snapshot = [
+            {"profile": prof, "session_key": key, "status": info["status"], "preview": info["preview"]}
+            for (prof, key), info in sorted(INJECTED_ACTIVE.items())
+        ]
+    _broadcast_sessions_changed(profiles=changed_profiles, full_refresh=full_refresh)
+    return 200, {"ok": True, "active": snapshot}
+
+
+def _session_meta(profile, stored):
+    if profile == "default":
+        with G.LOCK:
+            s = G.SESSIONS.get(stored)
+            if s is not None:
+                return s, s.get("_last")
+    with B["LOCK"]:
+        for sid, s in B["STORED"].items():
+            if sid == stored and s.get("profile") == profile:
+                return s, s.get("last_active") or s.get("started_at")
+    return {}, None
+
+
 def active_list(params):
     params = params or {}
+    authority = bool(B["CONFIG"].get("session_authority"))
+    target_profile = None
+    if authority:
+        unknown = set(params) - {"profile", "current_session_id"}
+        if unknown:
+            raise B["RPCError"](4001, "invalid_params", {"reason": "invalid_params"})
+        target_profile = (params.get("profile") or "").strip() or "default"
+        if target_profile not in B["PROFILES"]:
+            raise B["RPCError"](4001, "profile_mismatch", {"reason": "profile_mismatch"})
+
     now = time.time()
     out = []
+    emitted: set[tuple[str, str]] = set()
     with B["LOCK"]:
         live = [(sid, dict(r)) for sid, r in B["RUNTIME"].items() if r.get("stored")]
+        injected = [(key, dict(info)) for key, info in INJECTED_ACTIVE.items()]
     open_sids = {request["sid"] for request in B["PENDING"].values()} if "PENDING" in B else set()
     for sid, r in live:
+        prof = (r.get("profile") or "default").strip() or "default"
+        if authority and prof != target_profile:
+            continue
         stored = r["stored"]
+        emitted.add((prof, stored))
         running = bool(r.get("running"))
         if sid in open_sids:
             status = "waiting"
@@ -369,15 +460,35 @@ def active_list(params):
             preview = flat(r["prompt"])
         else:
             preview = last_said(stored)
-        with G.LOCK:
-            s = G.SESSIONS.get(stored) or {}
+        s, last_active = _session_meta(prof, stored)
         out.append({"current": sid == params.get("current_session_id"), "id": sid, "session_key": stored, "status": status,
                     "title": s.get("title"), "preview": preview, "message_count": s.get("message_count", 0),
-                    "model": s.get("model"), "started_at": s.get("started_at"), "last_active": s.get("_last")})
-    if DEMO["on"]:
-        out += demo_rows(now)
-    if DEMO["gtd"]:
-        out += gtd_rows(now)
+                    "model": s.get("model"), "started_at": s.get("started_at"), "last_active": last_active})
+
+    for (prof, stored), info in injected:
+        if authority and prof != target_profile:
+            continue
+        if (prof, stored) in emitted:
+            continue
+        s, last_active = _session_meta(prof, stored)
+        out.append({
+            "current": False,
+            "id": f"mock-active-{prof}-{stored}",
+            "session_key": stored,
+            "status": info["status"],
+            "title": s.get("title"),
+            "preview": flat(info.get("preview") or ""),
+            "message_count": s.get("message_count", 0),
+            "model": s.get("model"),
+            "started_at": s.get("started_at"),
+            "last_active": last_active or info.get("started_at") or now,
+        })
+
+    if not authority or target_profile == "default":
+        if DEMO["on"]:
+            out += demo_rows(now)
+        if DEMO["gtd"]:
+            out += gtd_rows(now)
     return {"sessions": out}
 
 
