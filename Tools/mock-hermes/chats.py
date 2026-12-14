@@ -14,6 +14,7 @@ Scripted chat behaviour by message content (gateway-protocol events):
   contains "key expired" / "signed out" -> the provider refused its key / sign-in (error_surface)
   contains "agent key expired" -> the agent couldn't start for its key: a session error with error_surface
   contains "slow"     -> a long multi-tool turn (stop, reconnect)
+  contains "plan card" -> a 5-step plan (`todo_list` stored + `todo.updated` live) with 5 tools
   contains "short"    -> a two-sentence answer after a pause, no tools
   anything else       -> a plan, a web search, a command and a file edit, then the answer
 """
@@ -1394,6 +1395,67 @@ def run_snapshots_turn(sid, stored, lower):
     return finish(sid, stored, answer)
 
 
+def run_plan_card_turn(sid, stored, slow=False):
+    """`plan card`: a 5-step multi-tool turn that both emits `todo.updated` live and stores
+    `todo_list` calls so the Plan card persists when reloaded from stored history."""
+    steps = [
+        ("1", "Audit existing turn layout and fold rules",
+         "web_search", {"query": "AssistantTurnView WorkSummaryView PlanCard"},
+         "1. AssistantTurnView.swift — local\n2. ReplyLanding.swift — local",
+         "AssistantTurnView WorkSummaryView PlanCard", None, {"summary": "2 results"}),
+        ("2", "Separate plan card ownership in HermesKit",
+         "read_file", {"path": "Packages/HermesKit/Sources/HermesKit/Transcript/ReplyLanding.swift"},
+         json.dumps({"path": "ReplyLanding.swift", "lines": 68}),
+         "ReplyLanding.swift", None, None),
+        ("3", "Move PlanCard out of WorkSummaryView",
+         "patch", {"path": "App/Views/Chat/AssistantTurnView.swift"},
+         json.dumps({"success": True}),
+         "App/Views/Chat/AssistantTurnView.swift", None,
+         {"inline_diff": ("--- a/App/Views/Chat/AssistantTurnView.swift\n"
+                          "+++ b/App/Views/Chat/AssistantTurnView.swift\n"
+                          "@@ -141,0 +142,4 @@\n"
+                          "+if turn.showsPlanCard {\n"
+                          "+    PlanCard(plan: turn.plan)\n"
+                          "+}\n")}),
+        ("4", "Run HermesKit Swift Testing suite",
+         "terminal", {"command": "swift test --filter TurnExtrasTests"},
+         json.dumps({"output": "Test run with 36 tests in 2 suites passed.", "exit_code": 0}),
+         "swift test --filter TurnExtrasTests",
+         "$ swift test --filter TurnExtrasTests\nTest run with 36 tests in 2 suites passed.", None),
+        ("5", "Verify collapsed and expanded chat states",
+         "terminal", {"command": "xcodebuild -scheme Hermes build"},
+         json.dumps({"output": "** BUILD SUCCEEDED **", "exit_code": 0}),
+         "xcodebuild -scheme Hermes build",
+         "$ xcodebuild -scheme Hermes build\n** BUILD SUCCEEDED **", None),
+    ]
+
+    def record_plan(done_count, revision):
+        rows = [
+            {"id": item_id, "content": label,
+             "status": "completed" if idx < done_count else ("in_progress" if idx == done_count else "pending")}
+            for idx, (item_id, label, *_rest) in enumerate(steps)
+        ]
+        call = f"call_{uuid.uuid4().hex[:8]}"
+        args = {"todos": rows}
+        chat_add_message(stored, "assistant", "", finish_reason="tool_calls",
+                         tool_calls=[{"id": call, "type": "function",
+                                      "function": {"name": "todo_list", "arguments": json.dumps(args)}}])
+        chat_add_message(stored, "tool", json.dumps({"todos": rows}), tool_call_id=call, tool_name="todo_list")
+        emit(sid, "todo.updated", {"todos": rows, "revision": revision})
+
+    delay = 2.5 if slow else 0.45
+    for idx, (_item_id, _label, name, args, result, context, result_text, extra) in enumerate(steps):
+        record_plan(idx, idx + 1)
+        if not tool(sid, stored, name, args, delay, context=context, result=result, result_text=result_text, extra=extra):
+            return finish(sid, stored, "", status="interrupted")
+    record_plan(len(steps), len(steps) + 1)
+    answer = ("All five steps are done. The **Plan** card now stays visible in the reply body "
+              "while the tool steps remain collapsed behind the header.")
+    if not stream(sid, answer):
+        return finish(sid, stored, "", status="interrupted")
+    return finish(sid, stored, answer)
+
+
 def run_chat_turn(sid, text):
     stored = B["RUNTIME"][sid]["stored"]
     # The model each turn runs on, for checking which device's pick it carried.
@@ -1521,6 +1583,9 @@ def run_chat_turn(sid, text):
 
     if "page risks" in lower:
         return run_page_risks_turn(sid, stored)
+
+    if "plan card" in lower:
+        return run_plan_card_turn(sid, stored, slow="slow" in lower)
 
     if "approve" in lower:
         script = "script" in lower

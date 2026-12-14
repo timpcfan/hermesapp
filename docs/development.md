@@ -467,7 +467,9 @@ old script deleted with a V4A patch, two checks between (`-HERMES_SHOW_CHANGES <
 chat's latest changes that long after launch, as tapping its row does), "page risks" reads three
 pages with what Hermes's scanner reports for each: a zero-width space only, a right-to-left
 override, instructions; "page risks with a digest" also delivers Research Buddy's Daily digest
-while the second page is read, "overnight" plays a night of a Bot working on its own, as Hermes
+while the second page is read, "plan card" (and "plan card slow" for mid-stream progress) runs a
+five-step plan with five tools, both emitting `todo.updated` live and storing `todo_list` calls so
+the plan card persists in stored history, "overnight" plays a night of a Bot working on its own, as Hermes
 stores it: a message to Ada and two background checks, then over about 12 s a failed test run's and
 a fetch's completion notices, a follow-up with two commands and `[SILENT]`, Ada's reply
 carried back by the delivery's notice, a batch of helpers' results with one timed out, and Ada's

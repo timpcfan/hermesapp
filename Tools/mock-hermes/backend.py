@@ -1991,6 +1991,61 @@ def run_turn(sid, text):
         stream(sid, PAGE_RISKS_ANSWER)
         return finish(sid, stored, PAGE_RISKS_ANSWER)
 
+    if "plan card" in visible.lower():
+        plan_steps = [
+            ("1", "Audit existing turn layout and fold rules",
+             "web_search", {"query": "AssistantTurnView WorkSummaryView PlanCard"},
+             "1. AssistantTurnView.swift — local\n2. ReplyLanding.swift — local",
+             "AssistantTurnView WorkSummaryView PlanCard", None),
+            ("2", "Separate plan card ownership in HermesKit",
+             "read_file", {"path": "Packages/HermesKit/Sources/HermesKit/Transcript/ReplyLanding.swift"},
+             json.dumps({"path": "ReplyLanding.swift", "lines": 68}),
+             "ReplyLanding.swift", None),
+            ("3", "Move PlanCard out of WorkSummaryView",
+             "patch", {"path": "App/Views/Chat/AssistantTurnView.swift"},
+             json.dumps({"success": True}),
+             "App/Views/Chat/AssistantTurnView.swift",
+             ("--- a/App/Views/Chat/AssistantTurnView.swift\n"
+              "+++ b/App/Views/Chat/AssistantTurnView.swift\n"
+              "@@ -141,0 +142,4 @@\n"
+              "+if turn.showsPlanCard {\n"
+              "+    PlanCard(plan: turn.plan)\n"
+              "+}\n")),
+            ("4", "Run HermesKit Swift Testing suite",
+             "terminal", {"command": "swift test --filter TurnExtrasTests"},
+             json.dumps({"output": "Test run with 36 tests in 2 suites passed.", "exit_code": 0}),
+             "swift test --filter TurnExtrasTests", None),
+            ("5", "Verify collapsed and expanded chat states",
+             "terminal", {"command": "xcodebuild -scheme Hermes build"},
+             json.dumps({"output": "** BUILD SUCCEEDED **", "exit_code": 0}),
+             "xcodebuild -scheme Hermes build", None),
+        ]
+        delay = 2.5 if "slow" in visible.lower() else 0.45
+
+        def record_bot_plan(done_count, revision):
+            rows = [
+                {"id": item_id, "content": label,
+                 "status": "completed" if idx < done_count else ("in_progress" if idx == done_count else "pending")}
+                for idx, (item_id, label, *_rest) in enumerate(plan_steps)
+            ]
+            call = f"call_{uuid.uuid4().hex[:8]}"
+            add_message(stored, "assistant", "", finish_reason="tool_calls",
+                        tool_calls=[{"id": call, "type": "function",
+                                     "function": {"name": "todo_list", "arguments": json.dumps({"todos": rows})}}])
+            add_message(stored, "tool", json.dumps({"todos": rows}), tool_call_id=call, tool_name="todo_list")
+            emit(sid, "todo.updated", {"todos": rows, "revision": revision})
+
+        for idx, (_item_id, _label, name, args, result, context, inline_diff) in enumerate(plan_steps):
+            record_bot_plan(idx, idx + 1)
+            tool(sid, stored, name, args, result, delay, context, inline_diff=inline_diff)
+            if runtime["interrupt"]:
+                return finish(sid, stored, "", status="interrupted")
+        record_bot_plan(len(plan_steps), len(plan_steps) + 1)
+        answer = ("All five steps are done. The **Plan** card now stays visible in the reply body "
+                  "while the tool steps remain collapsed behind the header.")
+        stream(sid, answer)
+        return finish(sid, stored, answer)
+
     if "fail" in visible.lower():
         stream(sid, "Let me try that")
         time.sleep(0.4)
