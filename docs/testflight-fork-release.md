@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-14: 版本 `1.0`，构建号 `2612141316`，commit `30c9af207bbc78902d2d0bdc1f5aee80c1e876bc`，Delivery `452adeb9-4dd8-4976-bb23-19baa790324f`（修复侧边栏 Working 实时同步、Plan 卡片折叠仍可见、Markdown 文件渲染预览、窗口 resize 后滚动错位、输入框收起时浮动按钮徽标被遮挡；移除新建聊天的快捷建议行）
+
 - 2026-12-14: 版本 `1.0`，构建号 `2612140325`，commit `dc313c43f833fde8154b21de491dd9ac9cef604a`，Delivery `c1d7250a-8e24-485a-b3af-447ebaf419b7`（重建上下文改为直接覆盖当前 profile 的未发送草稿，可自行修改后发送。）
 
 - 2026-12-13: 版本 `1.0`，构建号 `2612131615`，commit `1520566853514a7af3567b56d822f413ca114366`，Delivery `8d25f7b4-8ba1-4677-9a4d-ef92ebadea09`（支持多段划词分别评价，整体说明可留空；修复 Inspector 任务状态。）
