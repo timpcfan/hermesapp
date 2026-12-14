@@ -746,7 +746,10 @@ code with syntax colours, a language label and Copy, horizontal rules, and image
   measured (its text laid out, its code blocks and tables built away from the window) the first
   time a view of it is sized at a width, and a chat opened again sizes its replies from what was
   kept. A reply whose image or widget changed height where it was shown is measured each time,
-  as before. A reply stays a block at a time, selectable a paragraph at a time, while
+  as before. On resize, `ReplyTextView` updates its text container width explicitly and
+  invalidates TextKit 2 layout fragments (`ReplyLayoutSync`) before laying out the whole reply
+  and placing quote bars, checkboxes and hosted blocks, so off-screen replies never keep a
+  stale container width or block offsets from before the resize. A reply stays a block at a time, selectable a paragraph at a time, while
   it streams, and where it is drawn in the lighter secondary tone, isn't selectable or isn't set
   at the message or compact message size. A drag that starts inside a code block or a table
   selects in there. A drag on the words selects, wherever it goes: the Mac never swipes a
@@ -1127,7 +1130,10 @@ Check with the mock: "video links".
   in above, rows more than four below the screen go (the first of them measured first, and kept
   while it starts on screen: the rows counted as on screen can trail a page going in above by a few
   frames), and scrolling back down brings them back ten at a time while rows far above go into blank
-  room of exactly their height, and come back into it when the reader scrolls up again. Nothing on
+  room of exactly their height, and come back into it when the reader scrolls up again. If the
+  reading column changed width meanwhile, those recorded heights are discarded
+  (`TranscriptWindow.keepsDroppedAboveRoom`) and the earlier rows come back through the anchored
+  prepend so the scroll position doesn't drift or leave blank room. Nothing on
   screen moves either way, and rows coming back don't grow in (they aren't new). The pill, ⌘↓,
   sending and search all reach rows that aren't held: the end's page comes back at once, and a
   search result brings its rows with it. A chat opened where it was left, or at a New Messages line

@@ -633,8 +633,8 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
     let environment = ReplyEnvironment()
     private var spoken: SpokenSentence?
     private var heights = Recent<CGFloat>(limit: 4)
-    /// The width the blocks and bars were last placed at.
-    private var placedWidth: CGFloat = -1
+    /// Tracks the width the text container, quote bars and hosted blocks were last laid out at.
+    private var layoutSync = ReplyLayoutSync()
     private var barRects: [NSRect] = []
     /// The hosted paragraphs' attachments, by paragraph.
     private var blocks: [Int: ReplyBlockAttachment] = [:]
@@ -651,7 +651,7 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
     private let menuWatch = SelectionMenuWatch()
 
     private let contentStorage = NSTextContentStorage()
-    private let layout = NSTextLayoutManager()
+    private let textLayout = NSTextLayoutManager()
     private let fragments = ReplyFragments()
     /// The same text laid out away from the view. A text view sizes its container to its own
     /// frame, so SwiftUI's question (how tall at this width) is answered here.
@@ -661,11 +661,13 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         self.reply = reply
         let container = NSTextContainer(size: CGSize(width: 0, height: CGFloat.greatestFiniteMagnitude))
         container.lineFragmentPadding = 0
-        container.widthTracksTextView = true
+        // Synced explicitly in `layOutAtCurrentWidth` so off-screen resizes never leave the
+        // container at a stale width while TextKit 2 lays out blocks and prose.
+        container.widthTracksTextView = false
         container.heightTracksTextView = false
-        layout.textContainer = container
-        layout.delegate = fragments
-        contentStorage.addTextLayoutManager(layout)
+        textLayout.textContainer = container
+        textLayout.delegate = fragments
+        contentStorage.addTextLayoutManager(textLayout)
         super.init(frame: .zero, textContainer: container)
         isEditable = false
         isSelectable = true
@@ -723,16 +725,11 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
             text.addAttribute(.attachment, value: attachment, range: range)
         }
         heights.removeAll()
-        placedWidth = -1
+        layoutSync.invalidate()
         textStorage?.setAttributedString(text)
         measure.load(text)
         setSelectedRange(NSRange(location: 0, length: 0))
-        if bounds.width > 0 {
-            placedWidth = bounds.width
-            layout.ensureLayout(for: layout.documentRange)
-            measureBars()
-            placeBlocks()
-        }
+        layOutAtCurrentWidth(force: true)
     }
 
     /// The top of the first line: a heading keeps its space above itself, and an empty fence
@@ -765,13 +762,30 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        if bounds.width > 0, bounds.width != placedWidth {
-            placedWidth = bounds.width
-            layout.ensureLayout(for: layout.documentRange)
-            measureBars()
-            placeBlocks()
-        }
+        layOutAtCurrentWidth()
         if selectedRange().length > 0 { environment.values.selectionReply?.words.relocate() }
+    }
+
+    override func layout() {
+        super.layout()
+        layOutAtCurrentWidth()
+    }
+
+    /// Synchronizes the text container to `bounds.width`, invalidates stale TextKit 2 layout
+    /// fragments, lays out the whole document, and places quote bars and hosted subviews.
+    private func layOutAtCurrentWidth(force: Bool = false) {
+        let containerWidth = textContainer?.size.width ?? 0
+        guard let plan = layoutSync.plan(boundsWidth: bounds.width, containerWidth: containerWidth, force: force) else { return }
+        if plan.syncContainerWidth {
+            textContainer?.size = CGSize(width: plan.width, height: CGFloat.greatestFiniteMagnitude)
+        }
+        if plan.invalidateLayout {
+            textLayout.invalidateLayout(for: textLayout.documentRange)
+        }
+        textLayout.ensureLayout(for: textLayout.documentRange)
+        measureBars()
+        placeBlocks()
+        needsDisplay = true
     }
 
     // MARK: Quotes
@@ -779,11 +793,11 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
     /// Each quote's bar runs beside its paragraphs, from the top of the first (with a heading's
     /// space above it) to the last one's last line.
     private func measureBars() {
-        barRects = reply.barRects(in: layout, content: contentStorage, origin: textContainerOrigin)
+        barRects = reply.barRects(in: textLayout, content: contentStorage, origin: textContainerOrigin)
     }
 
     private func fragment(for paragraph: Int) -> NSTextLayoutFragment? {
-        reply.fragment(for: paragraph, in: layout, content: contentStorage)
+        reply.fragment(for: paragraph, in: textLayout, content: contentStorage)
     }
 
     override func drawBackground(in rect: NSRect) {
@@ -833,12 +847,9 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         blockHeights[index] = kept
         heights.removeAll()
         measure.invalidate()
-        layout.invalidateLayout(for: layout.documentRange)
+        layoutSync.invalidate()
         invalidateIntrinsicContentSize()
-        needsDisplay = true
-        placedWidth = bounds.width > 0 ? bounds.width : -1
-        measureBars()
-        placeBlocks()
+        layOutAtCurrentWidth(force: true)
     }
 
     /// Puts each block's view where its attachment is laid out, and each checklist item's box
@@ -846,7 +857,7 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
     /// the text and the selection.
     private func placeBlocks() {
         guard !blocks.isEmpty || reply.paragraphs.contains(where: { $0.checkbox != nil }), bounds.width > 0 else { return }
-        layout.ensureLayout(for: layout.documentRange)
+        textLayout.ensureLayout(for: textLayout.documentRange)
         let origin = textContainerOrigin
         for (index, attachment) in blocks.sorted(by: { $0.key < $1.key }) {
             guard let fragment = fragment(for: index) else { continue }
@@ -954,10 +965,10 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
               let start = contentStorage.location(contentStorage.documentRange.location, offsetBy: selection.location),
               let end = contentStorage.location(start, offsetBy: selection.length),
               let range = NSTextRange(location: start, end: end) else { return nil }
-        layout.ensureLayout(for: range)
+        textLayout.ensureLayout(for: range)
         let origin = textContainerOrigin
         var segments: [CGRect] = []
-        layout.enumerateTextSegments(in: range, type: .selection, options: [.rangeNotRequired]) { _, frame, _, _ in
+        textLayout.enumerateTextSegments(in: range, type: .selection, options: [.rangeNotRequired]) { _, frame, _, _ in
             segments.append(convert(frame.offsetBy(dx: origin.x, dy: origin.y), to: canvas))
             return true
         }
@@ -1011,16 +1022,8 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         fragments.scale = scale
         heights.removeAll()
         measure.invalidate()
-        layout.invalidateLayout(for: layout.documentRange)
-        needsDisplay = true
-        if bounds.width > 0 {
-            placedWidth = bounds.width
-            layout.ensureLayout(for: layout.documentRange)
-            measureBars()
-            placeBlocks()
-        } else {
-            placedWidth = -1
-        }
+        layoutSync.invalidate()
+        layOutAtCurrentWidth(force: true)
     }
 
     /// The text's own menu (Copy, Speech, Services) inside a selection, with Reply first when the
@@ -1632,7 +1635,7 @@ struct ReplyBlockHost: View {
             .textSelection(.enabled)
             #endif
             .fixedSize(horizontal: false, vertical: true)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { resized?($0) }
+            .onGeometryChange(for: CGSize.self) { $0.size } action: { resized?($0.height) }
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay {
                 if state.isSelected {

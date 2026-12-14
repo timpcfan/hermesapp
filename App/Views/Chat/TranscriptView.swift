@@ -418,6 +418,7 @@ struct TranscriptView: View {
                 distance: geometry.contentSize.height + geometry.contentInsets.bottom - geometry.visibleRect.maxY,
                 top: geometry.contentOffset.y + geometry.contentInsets.top,
                 height: geometry.contentSize.height,
+                width: min(geometry.containerSize.width, Theme.readableWidth + 40),
                 inset: geometry.contentInsets.bottom,
                 container: geometry.containerSize.height,
                 visibleTop: geometry.visibleRect.minY + geometry.contentInsets.top
@@ -460,6 +461,7 @@ struct TranscriptView: View {
                 onTopScrolledChange?(scrolledPastTop)
             }
             edge.container = new.container
+            edge.columnWidth = new.width
             edge.inset = new.inset
             if new.inset != bottomInset { bottomInset = new.inset }
             let fits = new.container >= pillHeight + Self.pillGap
@@ -787,6 +789,7 @@ struct TranscriptView: View {
                 firstShownKey = keys[keys.count - 1]
                 aboveRoom = max(0, aboveRoom + removed - loadingChange)
             }
+            recordDroppedAboveWidth()
             edge.droppedAbove.append(contentsOf: dropped)
             await withCheckedContinuation { done in NextFrame.run { done.resume() } }
             try? await Task.sleep(for: .milliseconds(250))
@@ -1053,10 +1056,21 @@ struct TranscriptView: View {
     /// (`bringBackAbove`). Then rows well below the screen go (`dropBelow`).
     private func showEarlier() {
         guard !isPrepending, !isAppending else { return }
-        if !edge.droppedAbove.isEmpty { return bringBackAbove() }
+        if !edge.droppedAbove.isEmpty {
+            if TranscriptWindow.keepsDroppedAboveRoom(measuredAt: edge.droppedAboveWidth.map(Double.init), currentWidth: Double(edge.columnWidth)) {
+                return bringBackAbove()
+            }
+            // The reading width changed since these rows were replaced by `aboveRoom`, so their
+            // recorded heights are stale: clear the room together with the held-row prepend below.
+            edge.droppedAbove = []
+            edge.droppedAboveWidth = nil
+        }
+        var instant = Transaction()
+        instant.disablesAnimations = true
         let all = conversation.rows
         let first = firstShownIndex(in: all)
         guard first > 0 else {
+            if aboveRoom != 0 { withTransaction(instant) { aboveRoom = 0 } }
             #if DEBUG
             if Self.logsScroll, !conversation.hasEarlierMessages { print("SCROLLLOG \(Int(CACurrentMediaTime() * 1000) % 100_000)ms at the first message") }
             #endif
@@ -1083,8 +1097,6 @@ struct TranscriptView: View {
         let target = pageStart(in: all, above: first)
         let key = conversation.displayID(for: all[target])
         let answers = ConversationModel.answers(in: all[target..<first])
-        var instant = Transaction()
-        instant.disablesAnimations = true
         isPrepending = true
         // Its place is read from now, before the page goes in.
         heldKey = conversation.displayID(for: all[first])
@@ -1096,7 +1108,10 @@ struct TranscriptView: View {
             if UserDefaults.standard.bool(forKey: "HERMES_SCROLL_LOG") { print("SCROLLLOG earlier page \(first)->\(target)") }
             #endif
             // The row that was first holds the view in place as the page goes in above it.
-            withTransaction(instant) { firstShownKey = key }
+            withTransaction(instant) {
+                firstShownKey = key
+                if aboveRoom != 0 { aboveRoom = 0 }
+            }
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(250))
                 heldKey = nil
@@ -1123,10 +1138,12 @@ struct TranscriptView: View {
                 guard let index = all.firstIndex(where: { conversation.displayID(for: $0) == rows.key }) else {
                     // Gone (a reload): no room is kept for them.
                     edge.droppedAbove = []
+                    edge.droppedAboveWidth = nil
                     withTransaction(instant) { aboveRoom = 0 }
                     break
                 }
                 edge.droppedAbove.removeLast()
+                if edge.droppedAbove.isEmpty { edge.droppedAboveWidth = nil }
                 let loadingChange = Self.loadingRoom * (rowRoomChange(first: firstShownIndex(in: all), to: index))
                 #if DEBUG
                 if UserDefaults.standard.bool(forKey: "HERMES_SCROLL_LOG") { print(String(format: "SCROLLLOG back above %@ %.0f", rows.key, rows.height)) }
@@ -1414,6 +1431,7 @@ struct TranscriptView: View {
                 firstShownKey = keys[keys.count - 1]
                 aboveRoom += removed - loadingChange
             }
+            recordDroppedAboveWidth()
             edge.droppedAbove.append(contentsOf: dropped)
             await withCheckedContinuation { done in NextFrame.run { done.resume() } }
             try? await Task.sleep(for: .milliseconds(250))
@@ -1454,10 +1472,24 @@ struct TranscriptView: View {
         }
     }
 
+    /// Stamps the width that `edge.droppedAbove` heights belong to; clears it if batches were
+    /// dropped at different widths so `aboveRoom` is never subtracted with mixed-width heights.
+    private func recordDroppedAboveWidth() {
+        if edge.droppedAbove.isEmpty {
+            edge.droppedAboveWidth = edge.columnWidth
+        } else if !TranscriptWindow.keepsDroppedAboveRoom(
+            measuredAt: edge.droppedAboveWidth.map(Double.init),
+            currentWidth: Double(edge.columnWidth)
+        ) {
+            edge.droppedAboveWidth = nil
+        }
+    }
+
     /// The window moved to the end or to a row the app scrolls to: rows that went above don't
     /// come back into their room any more.
     private func forgetRoomAbove() {
         edge.droppedAbove = []
+        edge.droppedAboveWidth = nil
         if aboveRoom != 0 { aboveRoom = 0 }
     }
 
@@ -1509,6 +1541,8 @@ struct TranscriptView: View {
         /// Where the view is, as the point `ScrollPosition.scrollTo(y:)` takes (below the top bar).
         var top: CGFloat
         var height: CGFloat
+        /// The reading column's width, capped at `Theme.readableWidth + 40`.
+        var width: CGFloat
         var inset: CGFloat
         var container: CGFloat
         /// The top of what's visible, under the top bar, in the content's coordinates.
@@ -1612,6 +1646,11 @@ struct TranscriptView: View {
         var frames: [String: CGRect] = [:]
         /// Where the row in `dropCheckKey` starts, in the content's coordinates.
         var dropCheckTop: CGFloat?
+        /// The reading column's width (`ScrollEdge.width`), for detecting resizes while rows are
+        /// dropped above the screen.
+        var columnWidth: CGFloat = 0
+        /// The column width at which `droppedAbove` / `aboveRoom` was measured.
+        var droppedAboveWidth: CGFloat?
         /// Rows gone above the screen, nearest last: the first row of each few and the room
         /// they took (rows and spacing), so they come back exactly where they were.
         var droppedAbove: [(key: String, height: CGFloat)] = []
