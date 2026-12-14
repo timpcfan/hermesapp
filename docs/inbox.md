@@ -214,13 +214,23 @@ Activity's first state; a chat's row shows only its state (§2, §10).
 
 - `session.active_list` lists the live sessions in the dashboard's gateway process (Bot Chats,
   chats run over Bot Mode, Hermes Desktop). Turns run on the API server (`/v1/runs`) by other
-  devices don't appear; this device's own runs come from the chat itself. It's asked every 5 s
-  while a list is on screen and 0.5 s after a `sessions.changed` tick (see below). One answer
-  serves every list on screen (`ProjectsModel.activeSessions`, all that's left of projects here: a
-  request under way is joined, an answer under 2 s old reused). A Mac app behind other apps asks
-  every 30 s and not on changes (its list never leaves the screen, and the dashboard is often the
-  busy process on that Mac); coming to the front asks at once. Hermes' `preview` is the prompt
-  until the first words, then the reply; `ActivityTracker` tells them apart by watching it move.
+  devices don't appear; this device's own runs come from the chat itself. On Hermes 1.0 Session
+  Authority (`session_authority: true`), each profile owns its own authority, so `LiveActivity`
+  queries `session.active_list` per known profile (`ActiveSessionsRoster`, selected profile first,
+  then the home profile and remaining profiles) over the shared Bot Mode socket; on legacy
+  gateways one process-wide call serves every profile. Reads run immediately on socket connect,
+  on returning to the foreground, when the roster or chat list discovers a new profile, when
+  switching to an unread profile, 0.2 s after a `sessions.changed` tick (scoped to the affected
+  profiles Hermes named in the event payload, coalescing in-flight reads), and every 5 s while a
+  list is on screen. A Mac app behind other apps asks every 30 s and not on changes (its list never
+  leaves the screen, and the dashboard is often the busy process on that Mac); coming to the front
+  asks at once. Each bucket stamps when its read was **sent**: cached buckets stay visible across
+  transient errors and brief disconnects until a fresh read replaces them, `-32601` stops polling
+  for the connection, and `4064` / `4001 profile_mismatch` skips and clears only that profile. An
+  attached chat's idle local state suppresses a remote snapshot only when it finished a turn locally
+  after that snapshot was sent, so unopened or unsubscribed chats never hide live turns and locally
+  finished turns never flicker back. Hermes' `preview` is the prompt until the first words, then the
+  reply; `ActivityTracker` tells them apart by watching it move.
 - `subagent.roster` answers which stored conversations in a profile still have top-level helpers or
   running background processes outside their main turn (`LiveWorkRoster`, `HelpersClient.roster`).
   Over a connected Bot Mode socket (zero requests without Bot Mode), `LiveActivity` asks once per
@@ -849,8 +859,9 @@ region, `snooze.py`, or `--no-snooze` without its plugin) and a real Hermes:
   `SidebarCountsTests` (a group chat's count read page by page, the segments' rows),
   `GroupRowSummaryTests` (a group chat's newest message and its time, opened or not),
   `SidewaysSwipeTests` (which drags a row's swipe takes, and `RowSwipe`'s geometry),
-  `InboxSectionsTests` and `InboxReturnsTests`
-  (regions, their order, returns and their grace), `SettledListTests` (Settled's paging and the
+  `InboxSectionsTests`, `InboxReturnsTests`, and `ActiveSessionsRosterTests`
+  (regions, their order, returns and their grace, per-profile active-session snapshots and
+  relaunch recovery), `SettledListTests` (Settled's paging and the
   back-fill filter), `InboxScopeTests` (sources, empty chats, the state filters, the stored
   filter), `ProfileRowsTests` (row keys, colliding ids, tagging, badges, the page and its paging,
   Settled across profiles, read marks, the scope's profile filter), `SnoozedListTests` (records,
