@@ -589,6 +589,31 @@ def test_cron_delivery_routes_bot_chat_tasks_to_reply(hermes):
         assert "session_id" not in content
 
 
+def test_cron_delivery_reads_the_firing_job_snapshot(hermes, monkeypatch):
+    """The gateway binds the firing job's snapshot; it names this job's delivery settings even when
+    the store the plugin can see (a multi-profile gateway's own home) does not hold the job."""
+    import asyncio
+    from cron import execution_identity
+
+    _, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    key, token = make_device(handler, "cron-snapshot", tasks="all")
+    before = len(pushes_for(token, "alert"))
+    snapshot = {"id": "job_snapshot_1", "deliver": "local:bot-chat-snapshot,apppush:all"}
+
+    def firing_job():
+        return snapshot
+
+    monkeypatch.setattr(execution_identity, "_current_cron_execution_job", firing_job)  # type: ignore[assignment]
+    res = asyncio.run(push.send_cron(
+        "all", "Cronjob Response: Snapshot\n(job_id: job_snapshot_1)\n-------------\n\nRan."))
+    assert res["success"]
+    content = opened(key, pushes_for(token, "alert")[-1] if len(pushes_for(token, "alert")) > before else None)
+    assert content["kind"] == "reply"
+    assert content["session_id"] == "bot-chat-snapshot"
+    assert content["origin"] == "routine"
+
+
 def test_relay_never_sees_content():
     """Every request the relay received: no command, prompt, reply or secret in the clear."""
     blob = "\n".join(FakeRelay.raw)

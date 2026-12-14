@@ -1193,14 +1193,26 @@ def _parse_cron(message: str) -> tuple[str, str, str]:
 
 def _cron_local_session(job_id: str) -> str | None:
     """The Bot Chat session a scheduled task also delivers to (``local:<session_id>``), when its
-    ``deliver`` names exactly one. Zero or more returns None so the notice stays a plain task notice."""
-    if not job_id:
-        return None
+    ``deliver`` names exactly one. Zero or more returns None so the notice stays a plain task notice.
+
+    The firing job's snapshot is the gateway's bound context (``cron.execution_identity``): it names
+    this job's own delivery settings wherever the plugin runs, while the job store is only readable
+    under the profile that owns it (a multi-profile gateway's own home is not that profile). The
+    store stays as the fallback for a sender outside a cron run."""
+    job = None
     try:
-        from cron.jobs import get_job
-        job = get_job(job_id)
+        from cron.execution_identity import _current_cron_execution_job
+        firing = _current_cron_execution_job()
     except Exception:
-        return None
+        firing = None
+    if isinstance(firing, dict) and (not job_id or str(firing.get("id") or "") == job_id):
+        job = firing
+    elif job_id:
+        try:
+            from cron.jobs import get_job
+            job = get_job(job_id)
+        except Exception:
+            return None
     if not isinstance(job, dict):
         return None
     deliver = job.get("deliver")
