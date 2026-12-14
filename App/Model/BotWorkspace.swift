@@ -460,7 +460,7 @@ final class BotWorkspace: Identifiable {
     @ObservationIgnored private var railHiddenProfiles: HiddenProfiles
     /// Each profile's new-chat draft, so a half-written message survives a switch. `draft` is the
     /// one the profile on screen uses.
-    private var draftsByProfile = ProfileDraftBook<ConversationModel>()
+    private var draftsByProfile: [String: ConversationModel] = [:]
     /// Talk was asked for before its chat was on screen.
     @ObservationIgnored var voiceModeRequested = false
     /// Bumped by Chat → Talk (⌥⌘V): the open chat starts or ends a call.
@@ -867,7 +867,7 @@ final class BotWorkspace: Identifiable {
             // Another gateway's chats: what each profile showed there means nothing here.
             profileSessions = ProfileSessionMemory()
             profileSessions.save(gatewayID: id)
-            draftsByProfile = ProfileDraftBook()
+            draftsByProfile = [:]
             draft = ConversationModel(workspace: self)
             draftsByProfile[ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)] = draft
             hasFetchedSessions = false
@@ -1406,9 +1406,6 @@ final class BotWorkspace: Identifiable {
         // selection: a chat opened from search or a notice runs in its own profile.
         let showing = selectionOwner
         if let showing, showing != target {
-            if selection == nil, draft.preservesProfileDraft, draft.pendingUser != nil {
-                draft.parkReconstruction()
-            }
             rememberScreen(under: showing)
         }
         let changed = storedSelectedProfile != target || inboxScope.profile != target
@@ -1673,40 +1670,29 @@ final class BotWorkspace: Identifiable {
         startNewChat(in: isHomeProfile(named: target) ? nil : target, title: title)
     }
 
-    /// Open an editable reconstruction in a separate new-chat draft.
+    /// Open an editable reconstruction, replacing that profile's new-chat draft.
+    /// The person edits the text, picks the model and sends it themselves.
     func startReconstruction(profile: String?, prompt: String) {
         guard draft.pendingUser == nil else { return }
         let target = ProfileRows.profileName(profile, home: bot.profileName)
-        let fresh = ConversationModel(workspace: self)
-        setStartsIn(target, on: fresh)
-        fresh.preservesProfileDraft = true
-        fresh.draft = prompt
-        keepDraft(fresh, for: target)
-        draft = fresh
-        selection = nil
-        navigation.show()
-        Task { await loadModelOptions(for: target) }
-    }
-
-    var availableDrafts: [ConversationModel] {
-        let profile = selection == nil ? ProfileRows.profileName(draft.newChatProfile, home: bot.profileName) : selectedProfile
-        return draftsByProfile.all(for: profile).filter { $0.sessionID == nil }
-    }
-
-    func openDraft(_ conversation: ConversationModel) {
-        guard conversation.sessionID == nil, draft.pendingUser == nil else { return }
-        let profile = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
-        guard draftsByProfile.all(for: profile).contains(where: { $0 === conversation }) else { return }
-        draftsByProfile[profile] = conversation
+        let conversation: ConversationModel
+        if draft.sessionID == nil,
+           ProfileRows.profileName(draft.newChatProfile, home: bot.profileName) == target {
+            // The draft on screen is this profile's: write over it, keeping its model choice.
+            conversation = draft
+        } else if let existing = draftsByProfile[target], existing.sessionID == nil, existing.pendingUser == nil {
+            // This profile's unsent draft is off screen: write over it too.
+            conversation = existing
+        } else {
+            conversation = ConversationModel(workspace: self)
+            setStartsIn(target, on: conversation)
+        }
+        conversation.draft = prompt
+        keepDraft(conversation, for: target)
         draft = conversation
         selection = nil
         navigation.show()
-    }
-
-    func restoreUnsentDraft(_ conversation: ConversationModel) {
-        guard conversation.sessionID == nil, conversation.preservesProfileDraft else { return }
-        let profile = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
-        draftsByProfile[profile] = conversation
+        Task { await loadModelOptions(for: target) }
     }
 
     /// New Chat from the profile menu (`docs/inbox.md` §9): the draft starts in `profile` (nil is
@@ -1852,7 +1838,7 @@ final class BotWorkspace: Identifiable {
             allSessions.insert(row, at: 0)
         }
         let sent = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
-        draftsByProfile.remove(conversation, for: sent)
+        if draftsByProfile[sent] === conversation { draftsByProfile[sent] = nil }
         if conversation === draft {
             if let existing = draftsByProfile[sent] {
                 draft = existing
@@ -1886,7 +1872,7 @@ final class BotWorkspace: Identifiable {
         if conversations[chat.rowKey] !== conversation { hold(conversation, forKey: chat.rowKey) }
         backgroundChats.removeAll { $0 === conversation }
         let sent = ProfileRows.profileName(conversation.newChatProfile, home: bot.profileName)
-        draftsByProfile.remove(conversation, for: sent)
+        if draftsByProfile[sent] === conversation { draftsByProfile[sent] = nil }
         if conversation === draft {
             if let existing = draftsByProfile[sent] {
                 draft = existing

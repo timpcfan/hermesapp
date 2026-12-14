@@ -1150,12 +1150,12 @@ Check with the mock: "video links".
 - **Branch from Here** makes a new chat with the history through the end of that exchange
   (`session.branch`). Without the gateway protocol it forks the whole chat instead
   (`POST /api/sessions/{id}/fork`). Bot Chats are one conversation and can't branch.
-- **Reconstruct chat from here** opens a separate new-chat draft in the same profile, prefilled
-  with an editable request naming the session and reply row. Nothing is sent until Send. The request
-  asks for `session_search`, evidence gaps and a boundary; search can expose later messages. An
-  unknown or ambiguous stored row cannot be selected. The composer's Drafts menu reopens other
-  new-chat drafts in that profile; these drafts are held in memory for this app run. A manual send
-  in a different profile waits for its gateway rather than falling back to the home profile.
+- **Reconstruct chat from here** opens a new chat in the same profile, written over that profile's
+  new-chat draft, prefilled with an editable request naming the session and reply row. Nothing is sent
+  until Send, and the model can be changed first. The request asks for `session_search`, evidence gaps
+  and a boundary; search can expose later messages. An unknown or ambiguous stored row cannot be
+  selected. New-chat drafts are held in memory for this app run. A manual send in a different profile
+  waits for its gateway rather than falling back to the home profile.
 - On Hermes 1.0 (the session authority) both branch through `session.mutate {session_id,
   operation: "branch", payload: {through_message_id}, expected_revision, expected_generation,
   request_id}`: the stored id of the last row kept, and the fences a transcript-free

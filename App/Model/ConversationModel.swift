@@ -1177,12 +1177,6 @@ final class ConversationModel: Identifiable {
         workspace.startReconstruction(profile: gatewayProfile, prompt: ReconstructionPrompt.make(sessionID: sessionID, messageID: messageID))
     }
 
-    var preservesProfileDraft = false
-    /// File an in-flight reconstruction under its waiting-chat identity before a profile switch.
-    func parkReconstruction() {
-        guard preservesProfileDraft, pendingUser != nil else { return }
-        markWaiting()
-    }
     /// The backend this chat's audio goes to (the Bot's voice, Realtime), with its profile.
     var audioBackend: (client: BackendClient, profile: String?)? {
         guard let roster = gatewayRoster, roster.isConnected else { return nil }
@@ -5450,7 +5444,6 @@ final class ConversationModel: Identifiable {
         } else if !(error is CancellationError) {
             banner = error as? HermesError ?? .invalidResponse(error.localizedDescription)
         }
-        workspace?.restoreUnsentDraft(self)
     }
 
     /// Try Again on a refusal: the message goes again, from the field or from Up Next.

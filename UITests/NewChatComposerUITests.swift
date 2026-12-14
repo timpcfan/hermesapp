@@ -13,7 +13,7 @@ final class NewChatComposerUITests: XCTestCase {
 
     /// The restored new-chat profile can differ from the gateway's home profile.
     @MainActor
-    func testColdRestoredProfileKeepsOriginalDraftWhenReconstructing() throws {
+    func testReconstructionOverwritesTheColdRestoredProfilesDraft() throws {
         var app = launch(["-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"])
         if app.textViews.firstMatch.waitForExistence(timeout: 3) {
             app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -62,18 +62,14 @@ final class NewChatComposerUITests: XCTestCase {
         XCTAssertTrue(action.waitForExistence(timeout: 15))
         XCTAssertTrue(action.isEnabled)
         action.tap()
-        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("来源会话："))
-        let drafts = app.buttons["chat.drafts"].firstMatch
-        XCTAssertTrue(drafts.waitForExistence(timeout: 15))
-        drafts.tap()
-        let original = app.buttons.matching(NSPredicate(format: "label CONTAINS 'B-COLD-ORIGINAL'")).firstMatch
-        XCTAssertTrue(original.waitForExistence(timeout: 15))
-        original.tap()
-        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("B-COLD-ORIGINAL"))
+        let prefilled = try composerField(in: app).value as? String ?? ""
+        XCTAssertTrue(prefilled.contains("来源会话："))
+        XCTAssertFalse(prefilled.contains("B-COLD-ORIGINAL"), "the reconstruction should replace the draft, not keep it")
+        try expect(timeout: 15, "reconstruction left researcher") { chatHeader(in: app).label.contains("researcher") }
     }
 
     @MainActor
-    func testReconstructionPrefillsAndDraftsCanBeReopened() throws {
+    func testReconstructionOverwritesTheNewChatDraft() throws {
         let app = launch(["-HERMES_SEND", "hello there"])
         try waitForSent("hello there", in: app)
         let more = app.buttons["More"].firstMatch
@@ -93,20 +89,9 @@ final class NewChatComposerUITests: XCTestCase {
         XCTAssertTrue(action.waitForExistence(timeout: 10))
         XCTAssertTrue(action.isEnabled)
         action.tap()
-        let reconstructed = try composerField(in: app)
-        XCTAssertTrue((reconstructed.value as? String ?? "").contains("来源会话："))
-        let drafts = app.buttons["chat.drafts"].firstMatch
-        XCTAssertTrue(drafts.waitForExistence(timeout: 10))
-        drafts.tap()
-        let saved = app.buttons.matching(NSPredicate(format: "label CONTAINS 'ORIGINAL-DRAFT'")).firstMatch
-        XCTAssertTrue(saved.waitForExistence(timeout: 10))
-        saved.tap()
-        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("ORIGINAL-DRAFT"))
-        drafts.tap()
-        let prefill = app.buttons.matching(NSPredicate(format: "label CONTAINS '截止消息'")).firstMatch
-        XCTAssertTrue(prefill.waitForExistence(timeout: 10))
-        prefill.tap()
-        XCTAssertTrue((try composerField(in: app).value as? String ?? "").contains("来源会话："))
+        let prefilled = try composerField(in: app).value as? String ?? ""
+        XCTAssertTrue(prefilled.contains("来源会话："))
+        XCTAssertFalse(prefilled.contains("ORIGINAL-DRAFT"), "the reconstruction should replace the draft, not keep it")
         app.terminate()
     }
 
