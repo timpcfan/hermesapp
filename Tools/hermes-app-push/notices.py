@@ -340,14 +340,18 @@ def task(*, job_id: str, name: str, gateway_name: str, text: str, failed: bool) 
         extra={"job_id": job_id, "failed": failed})
 
 
-def bot_chat_task(*, job_id: str, name: str, session_id: str, gateway_name: str, text: str) -> Notice:
+def bot_chat_task(*, job_id: str, name: str, session_id: str, gateway_name: str, text: str,
+                  profile: str = "") -> Notice:
     """A succeeded scheduled task whose result also lands in one Bot Chat (``local:<session_id>``):
     sent as a reply for that chat so tapping opens it instead of Tasks, while collapsing per job
-    and following the Scheduled tasks preference (``origin: routine``)."""
+    and following the Scheduled tasks preference (``origin: routine``). ``profile`` names the
+    profile the chat lives in, so the app keys the row under that profile rather than the
+    gateway's own (a multi-profile gateway would otherwise open a new chat)."""
     return Notice(
         kind="reply", id=f"task-{short_hash(job_id or name)}", session_id=session_id, thread=session_id,
         summary=name, title=name or "Scheduled task", body=first_lines(text, 4, 400, breaks=True) or "Done.",
-        hidden=f"A task finished on {gateway_name}", extra={"job_id": job_id, "origin": "routine"})
+        hidden=f"A task finished on {gateway_name}",
+        extra={"job_id": job_id, "origin": "routine", **({"profile": profile} if profile else {})})
 
 
 def card(kind: str, *, card_id: str, board: str, title: str, who: str, profile: str, project_id: str,

@@ -934,16 +934,18 @@ class Push:
     async def send_cron(self, chat_id: str, message: str) -> dict:
         """``deliver: apppush`` (or ``apppush:fail`` as a job's ``failure_deliver``) lands here."""
         name, job_id, text = _parse_cron(message)
+        profile = ""
         with contextlib.suppress(Exception):
             from cron.execution_identity import current_cron_execution
             execution = current_cron_execution()
             name = name or getattr(execution, "job_name", "") or ""
             job_id = job_id or getattr(execution, "job_id", "") or ""
+            profile = getattr(execution, "profile", "") or ""
         failed = str(chat_id or "").lower() in ("fail", "failed", "failure", "failures")
         local_session = None if failed else _cron_local_session(job_id)
         if local_session:
             notice = notices.bot_chat_task(job_id=job_id, name=name or "Scheduled task", session_id=local_session,
-                                           gateway_name=self.gateway_name(), text=text)
+                                           gateway_name=self.gateway_name(), text=text, profile=profile)
         else:
             notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
                                   text=text, failed=failed)

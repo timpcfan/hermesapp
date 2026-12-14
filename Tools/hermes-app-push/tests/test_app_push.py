@@ -604,7 +604,13 @@ def test_cron_delivery_reads_the_firing_job_snapshot(hermes, monkeypatch):
     def firing_job():
         return snapshot
 
+    class Execution:
+        job_name = "Snapshot"
+        job_id = "job_snapshot_1"
+        profile = "paimon"
+
     monkeypatch.setattr(execution_identity, "_current_cron_execution_job", firing_job)  # type: ignore[assignment]
+    monkeypatch.setattr(execution_identity, "current_cron_execution", lambda: Execution())  # type: ignore[assignment]
     res = asyncio.run(push.send_cron(
         "all", "Cronjob Response: Snapshot\n(job_id: job_snapshot_1)\n-------------\n\nRan."))
     assert res["success"]
@@ -612,6 +618,9 @@ def test_cron_delivery_reads_the_firing_job_snapshot(hermes, monkeypatch):
     assert content["kind"] == "reply"
     assert content["session_id"] == "bot-chat-snapshot"
     assert content["origin"] == "routine"
+    # The app keys a non-home profile's chat by p:<profile>:<lineage>; without it the tap would
+    # open a new chat in the gateway's own profile.
+    assert content["profile"] == "paimon"
 
 
 def test_relay_never_sees_content():
