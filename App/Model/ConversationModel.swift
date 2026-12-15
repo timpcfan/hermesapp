@@ -1670,17 +1670,25 @@ final class ConversationModel: Identifiable {
     /// animating meanwhile) only takes the result.
     private func applyLoaded(_ transcript: SessionTranscript) async {
         guard let merged = merge(transcript) else { return }
-        let generation = rowsGeneration
-        let built = await Self.prepare(merged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+        var generation = rowsGeneration
+        var rows = merged
+        var built = await Self.prepare(rows, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
         await preloadImages(for: built)
         // Nor under a turn still on screen: one whose reply is in but that hasn't handed over to
         // its stored rows yet showed twice, live and stored, and the turn's end then took its own
         // rows for history and kept the live copy too. The turn's end fetches the chat itself.
         guard !Task.isCancelled, !isWorking, !isFinishing, live == nil else { return }
-        // Rebuilt meanwhile (a turn ended, a page came): those rows are at least as new, and these
-        // would take them away until the next load.
-        guard generation == rowsGeneration else { return }
-        rebuild(from: merged, built: built)
+        // Rebuilt meanwhile (a turn ended, a page came): those rows are at least as new, but this
+        // page's newest rows still belong after them rather than waiting for the next load.
+        if generation != rowsGeneration {
+            guard let remerged = merge(transcript) else { return }
+            rows = remerged
+            generation = rowsGeneration
+            built = await Self.prepare(rows, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+            await preloadImages(for: built)
+            guard !Task.isCancelled, !isWorking, !isFinishing, live == nil, generation == rowsGeneration else { return }
+        }
+        rebuild(from: rows, built: built)
         saveCache()
     }
 
@@ -2204,8 +2212,9 @@ final class ConversationModel: Identifiable {
         saveCache()
     }
 
-    /// Everything from the start (branching counts the rows before its point).
-    private func loadAllEarlier() async {
+    /// Everything from the start, for a branch. Returns whether every earlier page is held: a
+    /// failed page or the 50-page cap leaves the count short, and a branch must not use it.
+    private func loadAllEarlier() async -> Bool {
         var pages = 0
         while hasEarlierMessages, pages < 50 {
             let before = rawMessages.count
@@ -2213,6 +2222,7 @@ final class ConversationModel: Identifiable {
             pages += 1
             if rawMessages.count == before { break }
         }
+        return !hasEarlierMessages
     }
 
     /// Captions kept by text find their stored rows: the newest message with that text.
@@ -3272,15 +3282,26 @@ final class ConversationModel: Identifiable {
 
     // MARK: Branching and editing (docs/chat.md §4)
 
-    enum BranchPoint {
-        /// Everything before this message (Edit and Resend).
-        case before(String)
-        /// Up to the end of this message's exchange (Branch from Here).
-        case through(String)
-    }
+    typealias BranchPoint = SessionBranch.Point
 
     /// Edit and Resend works where the gateway can branch from a point.
     var canBranchFromPoint: Bool { usesGateway && !isBotChat && !rawMessages.isEmpty }
+
+    /// Replaces this draft with `text` alone: a command, references, attachments, files, skills,
+    /// quotes, editing state or new-chat name left in it don't carry into the new chat.
+    func replaceDraft(with text: String) {
+        draftCommand = nil
+        draftReferences = []
+        attachments = []
+        files = []
+        skills = []
+        replyingTo.removeAll()
+        quoteEdit = nil
+        editing = nil
+        helperSteerTarget = nil
+        newChatTitle = nil
+        draft = text
+    }
 
     func beginEditing(_ entry: UserEntry) {
         editing = entry
@@ -3328,33 +3349,43 @@ final class ConversationModel: Identifiable {
         }
         Task {
             do {
-                // The count is from the start of the chat.
-                await loadAllEarlier()
-                let runtime = try await ensureRuntime()
+                let mutation = try await roster.sessionMutation(profile: gatewayProfile)
+                var decision = SessionBranch.decide(at: point, in: rawMessages, authority: mutation != nil, loadedAll: false)
+                switch decision {
+                case .authority:
+                    // The endpoint is already held: an authority branch needs no earlier pages.
+                    break
+                default:
+                    // An old gateway counts from the start, and a point not held may be in an
+                    // earlier page: both need every page before the branch can be made.
+                    let loadedAll = await loadAllEarlier()
+                    decision = SessionBranch.decide(at: point, in: rawMessages, authority: mutation != nil, loadedAll: loadedAll)
+                }
                 let stored: String
                 let title: String?
-                if let mutation = try await roster.sessionMutation(profile: gatewayProfile) {
-                    guard let through = lastKeptMessageID(at: point) else {
-                        // Nothing before the first message: that's a new chat, with the words
-                        // ready to send.
-                        if let workspace {
-                            workspace.startNewChat()
-                            if let text { workspace.draft.draft = text }
-                        }
-                        return
+                switch decision {
+                case .failure(let failure):
+                    throw failure
+                case .newChat:
+                    // Nothing before the first message: that's a new chat, with the words ready
+                    // to send.
+                    if let workspace {
+                        workspace.startNewChat()
+                        if let text { workspace.draft.draft = text }
                     }
+                    return
+                case .authority(let through):
+                    guard let mutation else { throw HermesError.invalidResponse("session.mutate") }
+                    let runtime = try await ensureRuntime()
                     let result = try await mutation.apply(sessionID: runtime, operation: "branch",
                                                           payload: ["through_message_id": .number(Double(through))])
                     guard let child = result["branched_session_id"]?.stringValue else { throw HermesError.invalidResponse("session.mutate") }
                     (stored, title) = (child, nil)
-                } else {
-                    guard let count = visibleCount(at: point) else { return }
-                    let result = try await roster.request("session.branch", [
-                        "session_id": .string(runtime),
-                        "count": .number(Double(count)),
-                        "idempotency_key": .string(UUID().uuidString),
-                        "omit_messages": .bool(true),
-                    ])
+                case .legacy(let count):
+                    let runtime = try await ensureRuntime()
+                    let result = try await roster.request("session.branch",
+                                                          SessionBranch.legacyParams(sessionID: runtime, count: count,
+                                                                                     idempotencyKey: UUID().uuidString))
                     guard let child = result["stored_session_id"]?.stringValue else { throw HermesError.invalidResponse("session.branch") }
                     (stored, title) = (child, result["title"]?.stringValue)
                 }
@@ -3368,42 +3399,11 @@ final class ConversationModel: Identifiable {
     }
 
     private static func branchBanner(_ error: any Error) -> HermesError {
+        if let failure = error as? SessionBranch.Failure {
+            return .server(status: 0, code: nil, message: failure.localizedDescription)
+        }
         if let refusal = error as? SessionMutation.Refusal { return .invalidResponse(refusal.localizedDescription) }
         return (error as? GatewayRPCError).map { HermesError.invalidResponse($0.message) } ?? HermesError.botMode(error)
-    }
-
-    /// Where the branch ends: the rows from the start of the chat through a point.
-    private func branchEnd(at point: BranchPoint) -> Int? {
-        func rowID(_ index: Int) -> String { rawMessages[index].id.map { "m\($0)" } ?? "i\(index)" }
-        let target: String
-        switch point {
-        case .before(let id), .through(let id): target = id.hasPrefix("t") ? String(id.dropFirst()) : id
-        }
-        guard let start = rawMessages.indices.first(where: { rowID($0) == target }) else { return nil }
-        var end = start
-        if case .through = point {
-            // The whole exchange: up to the next message from the person.
-            end = start + 1
-            while end < rawMessages.count, rawMessages[end].role != "user" || rawMessages[end].displayKind == "hidden" { end += 1 }
-        }
-        return end
-    }
-
-    /// How many stored user / assistant rows with text the branch keeps (what `session.branch`
-    /// counts).
-    private func visibleCount(at point: BranchPoint) -> Int? {
-        func isVisible(_ message: SessionMessage) -> Bool {
-            (message.role == "user" || message.role == "assistant") && !message.content.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        guard let end = branchEnd(at: point) else { return nil }
-        return rawMessages[..<end].filter(isVisible).count
-    }
-
-    /// The stored id of the last row the branch keeps (the authority's `through_message_id`), or
-    /// nil when it keeps none.
-    private func lastKeptMessageID(at point: BranchPoint) -> Int? {
-        guard let end = branchEnd(at: point) else { return nil }
-        return rawMessages[..<end].last(where: { $0.id != nil })?.id
     }
 
     /// Talk: a spoken message goes like a typed one, and steers a turn that's running. Over the

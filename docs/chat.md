@@ -1166,20 +1166,25 @@ Check with the mock: "video links".
   keeps Copy, Share, Listen, Branch from Here and a More menu with the rest one tap away.
 - **Edit and Resend** puts the message in the composer (`composerEditing`). Sending branches the
   chat at the point before that message (`session.branch` with `count`, the number of visible
-  user and assistant rows to keep) and sends the edited text in the new chat, so the original
-  stays in history.
+  user and assistant rows to keep, hidden rows excluded) and sends the edited text in the new chat,
+  so the original stays in history. If an earlier page doesn't load (or there are more than 50),
+  the count would be short: nothing branches and the text stays in the composer.
 - **Branch from Here** makes a new chat with the history through the end of that exchange
-  (`session.branch`). Without the gateway protocol it forks the whole chat instead
-  (`POST /api/sessions/{id}/fork`). Bot Chats are one conversation and can't branch.
+  (`session.branch`), up to the next message from the person and skipping hidden rows. A point no
+  longer in the history is reported, never taken for the start of the chat. Without the gateway
+  protocol it forks the whole chat instead (`POST /api/sessions/{id}/fork`). Bot Chats are one
+  conversation and can't branch.
 - **Reconstruct chat from here** opens a new chat in the same profile, written over that profile's
-  new-chat draft, prefilled with an editable request naming the session and reply row. Nothing is sent
-  until Send, and the model can be changed first. The request asks for `session_search`, evidence gaps
-  and a boundary; search can expose later messages. An unknown or ambiguous stored row cannot be
-  selected. New-chat drafts are held in memory for this app run. A manual send in a different profile
-  waits for its gateway rather than falling back to the home profile.
+  new-chat draft, prefilled with an editable request naming the session and reply row. Any command,
+  references, attachments, files, skills, quotes, editing state or title still in that draft is
+  cleared. Nothing is sent until Send, and the model can be changed first. The request asks for
+  `session_search`, evidence gaps and a boundary; search can expose later messages. An unknown or
+  ambiguous stored row cannot be selected. New-chat drafts are held in memory for this app run. A
+  manual send in a different profile waits for its gateway rather than falling back to the home
+  profile.
 - On Hermes 1.0 (the session authority) both branch through `session.mutate {session_id,
   operation: "branch", payload: {through_message_id}, expected_revision, expected_generation,
-  request_id}`: the stored id of the last row kept, and the fences a transcript-free
+  request_id}`: the stored id of the last kept row that isn't hidden, and the fences a transcript-free
   `session.resume` read first (`SessionMutation`). The new chat is `branched_session_id`. A change
   that lost a race (`revision_conflict`, `stale_generation`) is sent once more with the refusal's
   fresh fences and the same `request_id`, so Hermes applies it at most once; `session_busy` says

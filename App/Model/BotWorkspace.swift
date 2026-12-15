@@ -1730,7 +1730,7 @@ final class BotWorkspace: Identifiable {
             conversation = ConversationModel(workspace: self)
             setStartsIn(target, on: conversation)
         }
-        conversation.draft = prompt
+        conversation.replaceDraft(with: prompt)
         keepDraft(conversation, for: target)
         draft = conversation
         selection = nil

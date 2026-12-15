@@ -703,12 +703,12 @@ def session_branch(params):
             raise B["RPCError"](4001, "session not found")
     if home == "default":
         with G.LOCK:
-            rows = [dict(r) for r in G.MESSAGES.get(parent, []) if r["role"] in ("user", "assistant") and (r.get("content") or "").strip()]
+            rows = [dict(r) for r in G.MESSAGES.get(parent, []) if r["role"] in ("user", "assistant") and (r.get("content") or "").strip() and r.get("display_kind") != "hidden"]
             title = (G.SESSIONS.get(parent) or {}).get("title") or "Branch"
     else:
         with B["LOCK"]:
             session = B["STORED"][parent]
-            rows = [dict(r) for r in session["messages"] if r["role"] in ("user", "assistant") and (r.get("content") or "").strip()]
+            rows = [dict(r) for r in session["messages"] if r["role"] in ("user", "assistant") and (r.get("content") or "").strip() and r.get("display_kind") != "hidden"]
             title = session.get("title") or "Branch"
     count = params.get("count")
     if isinstance(count, (int, float)) and count > 0:
