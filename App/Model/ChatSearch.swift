@@ -242,9 +242,16 @@ final class ChatSearch {
         case .bots:
             found = RowTime.ordered(try await botHits(text, home: home, roster: roster), pinned: { _ in false }) { self.time(of: $0) }
         case .all:
-            found = SessionSearch.said(try await roster.searchSessions(text, limit: limit, profile: home, sources: [], excludeSources: [SessionSearch.taskSource]))
-                .map { Hit(result: $0) }
-            found += try await botHits(text, home: home, roster: roster)
+            let bots = SessionSearch.botProfiles(in: roster.visibleBots, home: home)
+            let parts = try await SessionSearch.searchAll(
+                home: { try await roster.searchSessions(text, limit: limit, profile: home, sources: [],
+                                                        excludeSources: [SessionSearch.taskSource]) },
+                bots: bots,
+                botSearch: botSearch(text, limit: Self.botResultLimit, roster: roster)
+            )
+            found = parts.flatMap { part in
+                SessionSearch.said(part.results).map { Hit(result: $0, botName: part.bot) }
+            }
             found = RowTime.ordered(found, pinned: { _ in false }) { self.time(of: $0) }
         }
         return found
@@ -254,13 +261,16 @@ final class ChatSearch {
     /// binds its Bot's name and asks for `botResultLimit` results (`docs/search.md` §1–2).
     private func botHits(_ text: String, home: String?, roster: BotRoster) async throws -> [Hit] {
         let bots = SessionSearch.botProfiles(in: roster.visibleBots, home: home)
-        let limit = Self.botResultLimit
-        let search: @Sendable (String) async throws -> [SessionSearchResult] = { profile in
+        return try await SessionSearch.searchBots(bots, using: botSearch(text, limit: Self.botResultLimit, roster: roster)).flatMap { part in
+            SessionSearch.said(part.results).map { Hit(result: $0, botName: part.bot) }
+        }
+    }
+
+    /// One Bot's full-text search for `text`, asking for `limit` results (`docs/search.md` §1–2).
+    private func botSearch(_ text: String, limit: Int, roster: BotRoster) -> @Sendable (String) async throws -> [SessionSearchResult] {
+        { profile in
             try await roster.searchSessions(text, limit: limit, profile: profile, sources: [],
                                            excludeSources: [SessionSearch.taskSource])
-        }
-        return try await SessionSearch.searchBots(bots, using: search).flatMap { part in
-            SessionSearch.said(part.results).map { Hit(result: $0, botName: part.bot) }
         }
     }
 

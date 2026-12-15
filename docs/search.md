@@ -77,7 +77,7 @@ is one row; branches stay separate rows. Each result (`SessionSearchResult`):
 
   | Chip | Search |
   |---|---|
-  | All | The gateway's profile, plus one search per Bot (in parallel), newest first by the time each row shows, without task runs |
+  | All | The gateway's profile, plus one search per Bot (in parallel), newest first by the time each row shows, without task runs. A source that fails is left out while another answers; All fails only when every source fails |
   | Chats | The gateway's profile, without task runs |
   | Bots | One search per Bot, without task runs; each row shows the Bot's face |
   | Tasks | Task runs only (`sources=cron`), without the empty ones: Hermes titles each run after its task, so a task's name finds runs with nothing in them (`ScheduledRuns.shown`). Titles that match while it searches come from the runs the list keeps, never from the chats |

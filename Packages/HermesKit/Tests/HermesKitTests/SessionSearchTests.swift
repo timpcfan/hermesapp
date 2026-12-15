@@ -160,6 +160,170 @@ struct SessionSearchTests {
         await #expect(throws: CancellationError.self) { try await task.value }
     }
 
+    private actor StartGate {
+        private(set) var started: [String] = []
+        private var waiting: [CheckedContinuation<Void, Never>] = []
+        private var released = false
+
+        func start(_ name: String) async {
+            started.append(name)
+            guard !released else { return }
+            await withCheckedContinuation { continuation in
+                waiting.append(continuation)
+            }
+        }
+
+        func release() {
+            released = true
+            let waiters = waiting
+            waiting = []
+            for waiter in waiters { waiter.resume() }
+        }
+    }
+
+    @Test func allKeepsHomeResultsWhenEveryBotFails() async throws {
+        let found = try await SessionSearch.searchAll(
+            home: { [SessionSearchResult(sessionID: "s-home", lineageRoot: "s-root")] },
+            bots: [profile("work")],
+            botSearch: { _ in throw SearchFailure(message: "offline") }
+        )
+        #expect(found.count == 1)
+        #expect(found.first?.bot == nil)
+        #expect(found.first?.results.map(\.sessionID) == ["s-home"])
+    }
+
+    @Test func allKeepsBotResultsWhenHomeFails() async throws {
+        let found = try await SessionSearch.searchAll(
+            home: { throw SearchFailure(message: "offline") },
+            bots: [profile("work"), profile("ops")],
+            botSearch: { name in
+                if name == "work" { throw SearchFailure(message: "offline") }
+                return [SessionSearchResult(sessionID: "s-\(name)", profile: name)]
+            }
+        )
+        #expect(found.count == 1)
+        #expect(found.first?.bot == "ops")
+        #expect(found.first?.results.map(\.sessionID) == ["s-ops"])
+    }
+
+    @Test func allThrowsOnlyWhenHomeAndEveryBotFail() async {
+        let thrown = await #expect(throws: SearchFailure.self) {
+            _ = try await SessionSearch.searchAll(
+                home: { throw SearchFailure(message: "home offline") },
+                bots: [profile("work"), profile("ops")],
+                botSearch: { _ in throw SearchFailure(message: "bot offline") }
+            )
+        }
+        #expect(thrown?.message == "home offline" || thrown?.message == "bot offline")
+        // With no other Bot, the home failure is All's failure.
+        let alone = await #expect(throws: SearchFailure.self) {
+            _ = try await SessionSearch.searchAll(
+                home: { throw SearchFailure(message: "home offline") },
+                bots: [],
+                botSearch: { _ in [SessionSearchResult(sessionID: "unexpected")] }
+            )
+        }
+        #expect(alone?.message == "home offline")
+    }
+
+    @Test func allSearchesHomeAndEveryBotInParallel() async throws {
+        let gate = StartGate()
+        let task = Task {
+            try await SessionSearch.searchAll(
+                home: {
+                    await gate.start("home")
+                    return [SessionSearchResult(sessionID: "s-home")]
+                },
+                bots: [profile("work"), profile("ops")],
+                botSearch: { name in
+                    await gate.start(name)
+                    return [SessionSearchResult(sessionID: "s-\(name)", profile: name)]
+                }
+            )
+        }
+        // Every source holds until all three have started: a serial search never reaches three.
+        var started: [String] = []
+        for _ in 0..<100 {
+            started = await gate.started
+            if started.count == 3 { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        await gate.release()
+        let found = try await task.value
+        #expect(Set(started) == ["home", "work", "ops"])
+        #expect(found.count == 3)
+        #expect(found.compactMap(\.bot).sorted() == ["ops", "work"])
+        #expect(found.first { $0.bot == nil }?.results.map(\.sessionID) == ["s-home"])
+    }
+
+    @Test func cancellingAllThrowsCancellationInsteadOfPartialResults() async {
+        let started = AsyncStream.makeStream(of: Void.self)
+        let continuation = started.continuation
+        let task = Task {
+            try await SessionSearch.searchAll(
+                home: {
+                    continuation.yield()
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        // A search that swallows cancellation itself: the helper still has to notice.
+                        return [SessionSearchResult(sessionID: "s-home")]
+                    }
+                    return []
+                },
+                bots: [profile("work")],
+                botSearch: { _ in
+                    continuation.yield()
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        return [SessionSearchResult(sessionID: "s-work", profile: "work")]
+                    }
+                    return []
+                }
+            )
+        }
+        var iterator = started.stream.makeAsyncIterator()
+        await iterator.next()
+        await iterator.next()
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
+    @Test func anAllSearchThatHitsCancellationThrowsIt() async {
+        await #expect(throws: CancellationError.self) {
+            _ = try await SessionSearch.searchAll(
+                home: { throw CancellationError() },
+                bots: [profile("work")],
+                botSearch: { _ in [SessionSearchResult(sessionID: "unexpected")] }
+            )
+        }
+    }
+
+    @Test func aCancelledSearchThatThrowsAFailureStillThrowsCancellation() async {
+        let started = AsyncStream.makeStream(of: Void.self)
+        let continuation = started.continuation
+        let task = Task {
+            try await SessionSearch.searchAll(
+                home: {
+                    continuation.yield()
+                    do {
+                        try await Task.sleep(for: .seconds(1))
+                    } catch {
+                        throw SearchFailure(message: "offline")
+                    }
+                    return []
+                },
+                bots: [],
+                botSearch: { _ in [] }
+            )
+        }
+        var iterator = started.stream.makeAsyncIterator()
+        await iterator.next()
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test func resultsKeepTheirOwnProfileKeys() {
         let home = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", profile: "default")
         #expect(home.foreignProfile(home: nil) == nil)

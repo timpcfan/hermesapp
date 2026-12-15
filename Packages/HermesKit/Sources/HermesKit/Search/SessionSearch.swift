@@ -261,31 +261,69 @@ public enum SessionSearch {
         _ bots: [BotProfile],
         using search: @escaping @Sendable (String) async throws -> [SessionSearchResult]
     ) async throws -> [(bot: String, results: [SessionSearchResult])] {
+        let found = try await searchInParallel(bots.map(\.name), using: search)
+        return found.map { (bot: $0.source, results: $0.results) }
+    }
+
+    /// All's search (`docs/search.md` §2): the gateway's own profile and every visible Bot, in
+    /// parallel. Each source that answers is kept; a source that fails is left out while another
+    /// answers, and the first error is thrown only when every source fails, so a failed search never
+    /// looks like an empty one. Cancellation is always thrown, never turned into an empty result.
+    public static func searchAll(
+        home: @escaping @Sendable () async throws -> [SessionSearchResult],
+        bots: [BotProfile],
+        botSearch: @escaping @Sendable (String) async throws -> [SessionSearchResult]
+    ) async throws -> [(bot: String?, results: [SessionSearchResult])] {
+        enum Source: Sendable {
+            case home
+            case bot(String)
+        }
+        let sources: [Source] = [.home] + bots.map { .bot($0.name) }
+        let found = try await searchInParallel(sources) { source in
+            switch source {
+            case .home: try await home()
+            case .bot(let name): try await botSearch(name)
+            }
+        }
+        return found.map { item in
+            switch item.source {
+            case .home: (bot: nil, results: item.results)
+            case .bot(let name): (bot: name, results: item.results)
+            }
+        }
+    }
+
+    /// One search per source in parallel, keeping each source beside its results. A source that
+    /// fails is left out when another answers; when every source fails the first error is thrown.
+    /// Cancellation is always thrown, never turned into an empty result.
+    private static func searchInParallel<Source: Sendable>(
+        _ sources: [Source],
+        using search: @escaping @Sendable (Source) async throws -> [SessionSearchResult]
+    ) async throws -> [(source: Source, results: [SessionSearchResult])] {
         try Task.checkCancellation()
-        guard !bots.isEmpty else { return [] }
-        let found = try await withThrowingTaskGroup(of: (String, Result<[SessionSearchResult], any Error>).self) { group in
-            for bot in bots {
-                let name = bot.name
+        guard !sources.isEmpty else { return [] }
+        let found = try await withThrowingTaskGroup(of: (Source, Result<[SessionSearchResult], any Error>).self) { group in
+            for source in sources {
                 group.addTask {
                     do {
                         try Task.checkCancellation()
-                        let results = try await search(name)
+                        let results = try await search(source)
                         try Task.checkCancellation()
-                        return (name, .success(results))
+                        return (source, .success(results))
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         if Task.isCancelled { throw CancellationError() }
-                        return (name, .failure(error))
+                        return (source, .failure(error))
                     }
                 }
             }
-            var found: [(String, [SessionSearchResult])] = []
+            var found: [(Source, [SessionSearchResult])] = []
             var firstFailure: (any Error)?
-            for try await (name, result) in group {
+            for try await (source, result) in group {
                 switch result {
                 case .success(let results):
-                    found.append((name, results))
+                    found.append((source, results))
                 case .failure(let error):
                     if firstFailure == nil { firstFailure = error }
                 }
@@ -294,7 +332,7 @@ public enum SessionSearch {
             if found.isEmpty, let firstFailure { throw firstFailure }
             return found
         }
-        return found.map { (bot: $0.0, results: $0.1) }
+        return found.map { (source: $0.0, results: $0.1) }
     }
 
     /// Chats whose title matches every word of `query` (prefix match, case and diacritics
