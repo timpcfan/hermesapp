@@ -163,14 +163,27 @@ public struct GatewayHeldQueue<Item> {
 
     /// Whether `line` is in one of the stored `rows` (words only); if so, its words leave that row.
     /// Hermes runs text-only messages it joined as one turn (one row), so each of them is found
-    /// in it, once.
+    /// in it, once. Only whole words match: "foo" is not in "foobar", and an earlier substring
+    /// doesn't consume the part of the row a later message matches.
     static func take(_ line: String, from rows: inout [String]) -> Bool {
-        let words = words(line)
-        guard !words.isEmpty else { return false }
+        let needle = words(line)
+        guard !needle.isEmpty else { return false }
         for index in rows.indices {
-            guard let range = rows[index].range(of: words) else { continue }
-            rows[index].removeSubrange(range)
-            return true
+            let row = rows[index]
+            var searchFrom = row.startIndex
+            while let range = row.range(of: needle, range: searchFrom..<row.endIndex) {
+                let startsWord = range.lowerBound == row.startIndex
+                    || row[row.index(before: range.lowerBound)].isWhitespace
+                let endsWord = range.upperBound == row.endIndex
+                    || row[range.upperBound].isWhitespace
+                if startsWord && endsWord {
+                    var remaining = row
+                    remaining.removeSubrange(range)
+                    rows[index] = words(remaining)
+                    return true
+                }
+                searchFrom = row.index(after: range.lowerBound)
+            }
         }
         return false
     }

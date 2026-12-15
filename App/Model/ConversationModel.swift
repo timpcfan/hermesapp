@@ -676,7 +676,8 @@ final class ConversationModel: Identifiable {
         return ComposerSend.decide(ComposerSend.State(
             hasContent: hasContent, hasQueued: !queue.isEmpty && editingQueued == nil, isWorking: isWorking,
             isStopping: isStopping, isFinishing: isFinishing, isTurnOpen: isBotTurnOpen,
-            steersHelper: canSteerHelper, isReachable: isReachable, answersRequest: composerRoute.answers && hasDraftText
+            steersHelper: canSteerHelper, isReachable: isReachable, answersRequest: composerRoute.answers && hasDraftText,
+            waitsForChat: waitsForChat
         ))
     }
 
@@ -2527,7 +2528,7 @@ final class ConversationModel: Identifiable {
             sentPast(passing)
             return
         }
-        if canSendQueued, let first = queue.first {
+        if canSendQueued, !waitsForChat, let first = queue.first {
             sendQueued(first)
             return
         }
@@ -3715,15 +3716,21 @@ final class ConversationModel: Identifiable {
             } catch {
                 failure = error
             }
-            switch SteerOutcome.redirect(result: result, error: failure) {
-            case .redirected, .accepted:
-                if live?.turn.steps.contains(where: { if case .tool(let tool) = $0 { tool.status == .running } else { false } }) == true {
-                    // Hermes never stops a tool for a redirect: it goes in with the tool's result.
-                    addSteer(text, wasRedirect: true, passages: passages)
-                } else {
-                    changeCourse(text, passages: passages)
-                }
-            case .heldByHermes:
+            let current = live
+            let toolRunning = current?.turn.steps.contains(where: { if case .tool(let tool) = $0 { tool.status == .running } else { false } }) == true
+            switch SteerOutcome.redirectPlacement(result: result, error: failure,
+                                                  turnRunning: current.map { !$0.isFinished } ?? false,
+                                                  toolRunning: toolRunning) {
+            case .steerRunningTool:
+                // Hermes never stops a tool for a redirect: it goes in with the tool's result.
+                addSteer(text, wasRedirect: true, passages: passages)
+            case .changeCourse:
+                changeCourse(text, passages: passages)
+            case .acceptedIntoStoredTurn:
+                // Hermes took it into the turn, but that turn has already ended here: its stored
+                // rows carry the redirect, so queueing it would send it a second time.
+                break
+            case .holdForNextTurn:
                 // The agent was still starting, or the chat is being compacted: next turn.
                 let item = QueuedFollowUp(text: text)
                 QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
@@ -3735,7 +3742,7 @@ final class ConversationModel: Identifiable {
                 QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
                 animateRows { queue.insert(item, at: before) }
                 drainQueueIfIdle()
-            case .unknown:
+            case .answerLost:
                 // The answer was lost: Hermes may have changed course with it, so it isn't given
                 // back to send again. It waits like a steer, and the stored turn says whether it
                 // was read (`settleSteers`).
@@ -3756,13 +3763,9 @@ final class ConversationModel: Identifiable {
     /// A redirect landed: the work so far stays as it was, a mark says where it changed course,
     /// then the redirect and the work that follows it (Hermes keeps them as these rows too).
     private func changeCourse(_ text: String, passages: [QuotedReply.Passage] = []) {
-        guard let current = live, !current.isFinished else {
-            let item = QueuedFollowUp(text: text)
-            QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
-            queue.insert(item, at: 0)
-            drainQueueIfIdle()
-            return
-        }
+        // Only a turn on screen can change course: an accepted redirect whose turn has already
+        // ended or left the screen is in the stored chat and must never be queued to run again.
+        guard let current = live, !current.isFinished else { return }
         let caption = FollowUpCaption.redirect(stoppedWhile: currentActivity)
         var part = current.snapshot
         part.state = .complete
@@ -4080,7 +4083,7 @@ final class ConversationModel: Identifiable {
     /// Sends a queued message now, as the next turn (`prompt.submit {queued: true}`: the gateway
     /// never makes it a steer).
     func sendQueued(_ item: QueuedFollowUp) {
-        guard !isWorking, !isFinishing, !isBotTurnOpen else { return }
+        guard UpNext.canSendNow(turnRunning: isWorking || isFinishing || isBotTurnOpen, waitsForChat: waitsForChat) else { return }
         captionsByText[item.text] = .fromQueue
         // The tray gives up the message as it appears in the chat, in one movement.
         animateRows {
@@ -4118,6 +4121,7 @@ final class ConversationModel: Identifiable {
 
     /// Steer Now: a queued message goes into the running turn as a steer.
     func steerNow(_ item: QueuedFollowUp) {
+        guard UpNext.canSendNow(turnRunning: false, waitsForChat: waitsForChat) else { return }
         guard isWorking else {
             sendQueued(item)
             return
@@ -6663,9 +6667,14 @@ extension ConversationModel {
     func receive(_ event: GatewayEvent) {
         heardAt = .now
         // Helpers report on this session, during the turn and after it (background delegation):
-        // their team card keeps its own state and never reopens the turn.
+        // their team card keeps its own state and never reopens the turn. Their events wait for a
+        // catch-up and apply once like any other, so a replay after a reconnect can't repeat them.
         if event.type.hasPrefix("subagent.") {
-            helpers.receive(event)
+            switch EventIntake.decide(catchingUp: catchUpBuffer != nil, event: event, cursor: &replayCursor) {
+            case .buffer: catchUpBuffer?.append(event)
+            case .drop: break
+            case .apply: helpers.receive(event)
+            }
             return
         }
         if event.type == "tool.start" || event.type == "tool.complete", event.payload["name"]?.stringValue == "delegate_task" {
@@ -6827,12 +6836,17 @@ extension ConversationModel {
             }
             return
         }
-        if catchUpBuffer != nil {
+        // Replays and live delivery can overlap after a reconnect: hold events during a catch-up
+        // and apply each once.
+        switch EventIntake.decide(catchingUp: catchUpBuffer != nil, event: event, cursor: &replayCursor) {
+        case .buffer:
             catchUpBuffer?.append(event)
             return
+        case .drop:
+            return
+        case .apply:
+            break
         }
-        // Replays and live delivery can overlap after a reconnect: apply each event once.
-        guard replayCursor.admit(event) else { return }
         // An approval or question Hermes Agent 0.23 asks, or stopped waiting on, as a session
         // event: its card is raised or taken down like a server request's.
         if let prompt = SessionPromptEvent(event) {
@@ -8085,6 +8099,9 @@ extension ConversationModel {
             catchUpBuffer = nil
             connectionNote = nil
             guard live != nil else {
+                // Helper events never reach the stored transcript, so the ones held while
+                // re-attaching still go to the team card, once.
+                for event in held where event.type.hasPrefix("subagent.") { receive(event) }
                 // A transcript fetched moments ago (the socket connecting as the app starts) is
                 // current: only a real outage needs catching up. Idle either way: Up Next goes, by
                 // itself, unless that load is still attaching (it sends once it knows nothing runs).

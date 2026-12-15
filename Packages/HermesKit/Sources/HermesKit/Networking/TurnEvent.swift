@@ -189,7 +189,7 @@ public enum SessionStreamDecoder {
             if let approval = decodeApproval(frame.data) { events = [.approvalRequested(approval)] }
         case "assistant.completed":
             if let sessionID = payload["session_id"]?.stringValue { events.append(.sessionChanged(sessionID)) }
-            events.append(.finalText(payload["content"]?.stringValue ?? ""))
+            if let content = payload["content"]?.stringValue { events.append(.finalText(content)) }
         case "run.completed":
             if let sessionID = payload["session_id"]?.stringValue { events.append(.sessionChanged(sessionID)) }
             events.append(.completed(

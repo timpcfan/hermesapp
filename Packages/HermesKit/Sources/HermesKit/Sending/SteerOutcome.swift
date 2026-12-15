@@ -71,3 +71,36 @@ public enum SteerOutcome: Sendable, Equatable {
         }
     }
 }
+
+/// Where a redirect lands once Hermes answers, from the answer and the turn on screen
+/// (`docs/follow-ups.md` §3).
+public enum RedirectPlacement: Equatable, Sendable {
+    /// Hermes answered and a tool still runs: it goes in with the tool's result as a steer.
+    case steerRunningTool
+    /// Hermes answered and the turn is still running here: change course on screen.
+    case changeCourse
+    /// Hermes accepted it into the turn, but that turn has ended or left the screen here: its
+    /// stored rows carry the redirect, so it is never queued as the next message and sent again.
+    case acceptedIntoStoredTurn
+    /// Hermes holds it for the next turn (`queued`).
+    case holdForNextTurn
+    /// The turn couldn't take it: send it as the next message.
+    case nextMessage
+    /// The answer was lost: wait for the stored turn, never send again by itself.
+    case answerLost
+}
+
+extension SteerOutcome {
+    /// What happens to a redirect, from Hermes's answer and whether its turn still runs here.
+    public static func redirectPlacement(result: JSONValue?, error: (any Error)?,
+                                         turnRunning: Bool, toolRunning: Bool) -> RedirectPlacement {
+        switch redirect(result: result, error: error) {
+        case .redirected, .accepted:
+            if turnRunning, toolRunning { return .steerRunningTool }
+            return turnRunning ? .changeCourse : .acceptedIntoStoredTurn
+        case .heldByHermes: return .holdForNextTurn
+        case .nextMessage: return .nextMessage
+        case .unknown: return .answerLost
+        }
+    }
+}

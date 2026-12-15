@@ -116,6 +116,8 @@ design's component names, used in code comments.
 - With a tool running, Hermes doesn't stop the tool: the redirect shows as a steer (§1).
 - `queued`: the gateway holds it for the next turn; it shows in the tray, read-only.
 - `rejected` (the reply ended first): it goes first in the app's queue and sends next.
+- `redirected` or `steered` after the turn has already ended here (its end came in before the
+  answer): Hermes took it into that turn, whose stored rows carry it; it isn't queued or sent again.
 - No answer: the text goes back in the field with "Couldn't redirect Hermes. Your message is
   back in the field."
 - Over the API server there is no redirect; Redirect sends a steer.

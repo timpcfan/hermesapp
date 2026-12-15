@@ -34,6 +34,22 @@ struct SendModelTests {
         #expect(SteerOutcome.redirect(result: .object(["status": .string("rejected")]), error: nil) == .nextMessage)
     }
 
+    @Test func anAcceptedRedirectWhoseTurnEndedIsNeverQueuedAgain() {
+        let redirected = JSONValue.object(["status": .string("redirected")])
+        let steered = JSONValue.object(["status": .string("steered")])
+        // Still running here: change the course on screen, or show it as a steer while a tool runs.
+        #expect(SteerOutcome.redirectPlacement(result: redirected, error: nil, turnRunning: true, toolRunning: false) == .changeCourse)
+        #expect(SteerOutcome.redirectPlacement(result: steered, error: nil, turnRunning: true, toolRunning: true) == .steerRunningTool)
+        // The turn ended here before Hermes answered: the stored chat carries the redirect, so it
+        // must not be queued as the next message and sent a second time.
+        #expect(SteerOutcome.redirectPlacement(result: redirected, error: nil, turnRunning: false, toolRunning: false) == .acceptedIntoStoredTurn)
+        #expect(SteerOutcome.redirectPlacement(result: steered, error: nil, turnRunning: false, toolRunning: true) == .acceptedIntoStoredTurn)
+        // The other answers keep their paths.
+        #expect(SteerOutcome.redirectPlacement(result: .object(["status": .string("queued")]), error: nil, turnRunning: true, toolRunning: false) == .holdForNextTurn)
+        #expect(SteerOutcome.redirectPlacement(result: .object(["status": .string("rejected")]), error: nil, turnRunning: true, toolRunning: false) == .nextMessage)
+        #expect(SteerOutcome.redirectPlacement(result: nil, error: GatewaySocket.Failure.closed("gone"), turnRunning: true, toolRunning: false) == .answerLost)
+    }
+
     @Test func overTheAPIServerARunThatCantTakeASteerSendsItNext() {
         #expect(SteerOutcome.apiServer(error: nil) == .accepted)
         // Waiting for the person's approval, queued or stopping.
@@ -159,6 +175,13 @@ struct SendModelTests {
         #expect(!UpNext.goesNow(turnRunning: false, waitsForChat: false, othersWaiting: true, queuePaused: false))
         // A queue Stop paused waits for the person's Send, not the new message.
         #expect(UpNext.goesNow(turnRunning: false, waitsForChat: false, othersWaiting: true, queuePaused: true))
+    }
+
+    @Test func sendNowNeverGoesWhileATurnRunsOrAnotherProcessHoldsTheChat() {
+        #expect(!UpNext.canSendNow(turnRunning: true, waitsForChat: false))
+        #expect(!UpNext.canSendNow(turnRunning: false, waitsForChat: true))
+        #expect(!UpNext.canSendNow(turnRunning: true, waitsForChat: true))
+        #expect(UpNext.canSendNow(turnRunning: false, waitsForChat: false))
     }
 
     // MARK: The gateway's own queue

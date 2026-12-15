@@ -111,7 +111,8 @@ A chat runs over one of two transports, decided when a turn starts (`usesGateway
   extras in this section only appear over the gateway protocol.
 
 Events are applied once per `seq` within their replay epoch: a replay after a reconnect
-(`session.events.since`) and live delivery can overlap. Hermes Agent 0.23 stamps each event with its
+(`session.events.since`) and live delivery can overlap. Helper events (`subagent.*`) are held and
+applied through the same intake as the turn's, so a replay can't repeat them. Hermes Agent 0.23 stamps each event with its
 session's `replay_epoch`; when it releases a session's replay (a restart, or the session went quiet),
 the next events count from 1 in a new epoch and apply although their seqs are lower
 (`ReplayCursor`). An event for a chat with no turn running starts one when it is a turn event

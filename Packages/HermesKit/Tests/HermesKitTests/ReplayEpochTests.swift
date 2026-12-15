@@ -145,4 +145,24 @@ struct ReplayEpochTests {
         live.noteGap()
         #expect(live.needsReload)
     }
+
+    /// A catch-up holds every live event until the replay has applied, helper events included:
+    /// applied immediately and again from the replay, a helper's tool or end landed twice.
+    @Test func helperEventsWaitForTheCatchUpAndApplyOnce() {
+        var cursor = ReplayCursor()
+        let start = event("subagent.start", seq: 10, epoch: "e1")
+        let tool = event("subagent.tool", seq: 11, epoch: "e1")
+        // Held during the catch-up, and the cursor doesn't move yet.
+        #expect(EventIntake.decide(catchingUp: true, event: start, cursor: &cursor) == .buffer)
+        #expect(cursor == ReplayCursor())
+        // The replay applies them, then live delivery of the same events is dropped.
+        #expect(EventIntake.decide(catchingUp: false, event: start, cursor: &cursor) == .apply)
+        #expect(EventIntake.decide(catchingUp: false, event: tool, cursor: &cursor) == .apply)
+        #expect(EventIntake.decide(catchingUp: false, event: tool, cursor: &cursor) == .drop)
+        #expect(cursor == ReplayCursor(seq: 11, epoch: "e1"))
+        // A helper event after the catch-up applies once: its replay is dropped.
+        let done = event("subagent.complete", seq: 12, epoch: "e1")
+        #expect(EventIntake.decide(catchingUp: false, event: done, cursor: &cursor) == .apply)
+        #expect(EventIntake.decide(catchingUp: false, event: done, cursor: &cursor) == .drop)
+    }
 }

@@ -84,6 +84,44 @@ struct GatewayHeldQueueTests {
         #expect(dropped.givenBack(stored: rows).map(\.entry.line) == ["thanks"])
     }
 
+    @Test func heldWordsOnlyMatchWholeWordsAndDontCorruptTheRow() throws {
+        // "foo" and "bar" never ran: "foobar" is a different message, so neither is a substring match.
+        var held = Self.holding([Message(text: "foo"), Message(text: "bar")])
+        let attached = held.attached(head: nil)
+        let dropped = try #require(attached)
+        let rows = try Self.stored(#"""
+        [{"id": 5, "role": "user", "content": "slow, count to ten"},
+         {"id": 6, "role": "user", "content": "foobar"}]
+        """#)
+        let given = dropped.givenBack(stored: rows)
+        #expect(given.map(\.entry.line) == ["foo", "bar"])
+        #expect(given.map(\.maybeSent) == [false, false])
+    }
+
+    @Test func aWholeWordLaterInTheRowStillMatches() throws {
+        // The first "one" in the row is inside "someone"; the whole-word "one" later is the
+        // message that ran, and "someone" must still match after it.
+        var held = Self.holding([Message(text: "one"), Message(text: "someone")])
+        let attached = held.attached(head: nil)
+        let dropped = try #require(attached)
+        let rows = try Self.stored(#"""
+        [{"id": 5, "role": "user", "content": "slow, count to ten"},
+         {"id": 6, "role": "user", "content": "someone one"}]
+        """#)
+        #expect(dropped.givenBack(stored: rows).isEmpty)
+    }
+
+    @Test func aLongerStoredWordDoesntCountAsTheHeldMessageRunning() throws {
+        var held = Self.holding([Message(text: "thanks")])
+        let attached = held.attached(head: nil)
+        let dropped = try #require(attached)
+        let rows = try Self.stored(#"""
+        [{"id": 5, "role": "user", "content": "slow, count to ten"},
+         {"id": 6, "role": "user", "content": "thanksgiving dinner"}]
+        """#)
+        #expect(dropped.givenBack(stored: rows).map(\.entry.line) == ["thanks"])
+    }
+
     @Test func messagesThatNeverRanComeBackInOrderWithTheirAttachments() throws {
         let photo = Message(text: "what is this?", photos: ["a.jpg", "b.jpg"])
         let file = Message(text: "and this file", photos: ["c.pdf"])

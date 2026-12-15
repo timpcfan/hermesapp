@@ -63,3 +63,18 @@ public struct ReplayCursor: Sendable, Equatable {
         if seq == nil { seq = replay.latestSeq }
     }
 }
+
+/// What a chat does with one event from its session's stream (`docs/chat.md` §2): hold it while
+/// the chat catches up on what it missed, drop it when the stream already delivered it, or apply
+/// it now. Helper events take the same road as the turn's: a replay after a reconnect can repeat
+/// them, and the team card must not take one twice.
+public enum EventIntake: Sendable, Equatable {
+    case buffer
+    case drop
+    case apply
+
+    public static func decide(catchingUp: Bool, event: GatewayEvent, cursor: inout ReplayCursor) -> EventIntake {
+        if catchingUp { return .buffer }
+        return cursor.admit(event) ? .apply : .drop
+    }
+}

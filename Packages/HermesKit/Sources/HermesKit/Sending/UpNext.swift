@@ -12,6 +12,12 @@ public enum UpNext {
         return !othersWaiting || queuePaused
     }
 
+    /// Whether a queued message the person sends by hand (Send Now, Steer Now) may go: never into
+    /// a running turn's queue, and never while another process holds the chat (`waitsForChat`).
+    public static func canSendNow(turnRunning: Bool, waitsForChat: Bool) -> Bool {
+        !turnRunning && !waitsForChat
+    }
+
     /// What Up Next waits on before it sends by itself.
     public struct Chat: Sendable, Equatable {
         /// A turn runs, finishes or is open here.

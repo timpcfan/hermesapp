@@ -80,6 +80,23 @@ struct ComposerSendTests {
         // A helper target with nothing typed sends nothing to it, and doesn't hold up the queue.
         #expect(ComposerSend.decide(.init(hasContent: false, hasQueued: true, steersHelper: true)) == .sendQueued)
     }
+
+    /// Another Hermes process holds the chat (`waitsForChat`): what's in the field queues, and an
+    /// empty field never offers `.sendQueued`, whatever the other turn flags say.
+    @Test func anotherProcessHoldingTheChatQueuesAndNeverSendsQueued() {
+        for bits in 0..<(1 << 5) {
+            func flag(_ n: Int) -> Bool { bits & (1 << n) != 0 }
+            let state = ComposerSend.State(
+                hasContent: true, hasQueued: flag(0), isWorking: flag(1), isStopping: flag(2),
+                isFinishing: flag(3), isTurnOpen: flag(4), waitsForChat: true
+            )
+            #expect(ComposerSend.decide(state) == .queue, "\(state)")
+            var empty = state
+            empty.hasContent = false
+            #expect(ComposerSend.decide(empty) == nil, "\(empty)")
+        }
+        #expect(ComposerSend.decide(.init(hasContent: true, steersHelper: true, waitsForChat: true)) == .steerHelper)
+    }
 }
 
 @Suite("A turn that holds the chat with nothing running")

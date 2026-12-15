@@ -115,6 +115,27 @@ struct TurnEventDecodingTests {
         #expect(events.map(\.event) == [.failed("provider exploded")])
     }
 
+    /// `assistant.completed` without `content` carries no final text: it must not emit an empty
+    /// `.finalText` that wipes the answer already streamed by `assistant.delta`.
+    @Test func assistantCompletedWithoutContentKeepsStreamedText() {
+        let events = sessionFrames("""
+        event: assistant.delta
+        data: {"message_id": "msg_1", "delta": "Hé", "session_id": "s1", "run_id": "run_9", "seq": 5, "ts": 1760200003.0}
+
+        event: assistant.completed
+        data: {"message_id": "msg_1", "completed": true, "run_id": "run_9", "seq": 6, "ts": 1760200004.0}
+
+        event: run.completed
+        data: {"message_id": "msg_1", "completed": true, "messages": [], "run_id": "run_9", "seq": 7, "ts": 1760200004.0}
+
+
+        """)
+        #expect(!events.contains { if case .finalText = $0.event { true } else { false } })
+        var live = LiveTurn(id: "t", sessionID: "s1")
+        for event in events { live.apply(event) }
+        #expect(live.turn.answer == "Hé")
+    }
+
     @Test func approvalChoicesFallBackToFlags() throws {
         let smart = try JSONDecoder().decode(ApprovalRequest.self, from: Data(#"{"command":"x","smart_denied":true}"#.utf8))
         #expect(smart.choices == [.once, .deny])

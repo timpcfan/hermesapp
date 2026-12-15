@@ -39,10 +39,12 @@ public enum ComposerSend: Equatable, Sendable {
         public var isReachable: Bool
         /// The words answer the question on show (`ComposerRoute.answers`).
         public var answersRequest: Bool
+        /// Another Hermes process holds the chat (`waitForChat`): what's sent waits in Up Next.
+        public var waitsForChat: Bool
 
         public init(hasContent: Bool, hasQueued: Bool = false, isWorking: Bool = false, isStopping: Bool = false,
                     isFinishing: Bool = false, isTurnOpen: Bool = false, steersHelper: Bool = false, isReachable: Bool = true,
-                    answersRequest: Bool = false) {
+                    answersRequest: Bool = false, waitsForChat: Bool = false) {
             self.hasContent = hasContent
             self.hasQueued = hasQueued
             self.isWorking = isWorking
@@ -52,10 +54,12 @@ public enum ComposerSend: Equatable, Sendable {
             self.steersHelper = steersHelper
             self.isReachable = isReachable
             self.answersRequest = answersRequest
+            self.waitsForChat = waitsForChat
         }
 
-        /// A turn holds the chat: a new one can't start until it ends.
-        public var isBusy: Bool { isWorking || isFinishing || isTurnOpen }
+        /// A turn holds the chat, or another process does (`waitsForChat`): a new one can't start
+        /// until it ends.
+        public var isBusy: Bool { isWorking || isFinishing || isTurnOpen || waitsForChat }
     }
 
     /// What Send does now, or `nil` when there's nothing for it (the trailing button is Stop or
@@ -70,7 +74,7 @@ public enum ComposerSend: Equatable, Sendable {
         // A question holds the turn until it's answered: the words answer it, whatever the turn
         // flags say, rather than going as a steer it never reads.
         if state.answersRequest { return .answer }
-        if state.isWorking, !state.isStopping { return .steer }
+        if state.isWorking, !state.isStopping, !state.waitsForChat { return .steer }
         return state.isBusy ? .queue : .send
     }
 }
