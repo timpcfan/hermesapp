@@ -7,7 +7,9 @@ import UserNotificationsUI
 /// The long-pressed approval or question (`blocks/notifications.elyx` `notificationExpanded`,
 /// `notificationExpandedQuestion`): the command, its risk and how long is left, or the question.
 /// A question's choices become its actions (`notificationActionsQuestion`), each answering in
-/// the background; the system menu can't hold more, so the rest stay in the app.
+/// the background; the system menu can't hold more, so the rest stay in the app. With Show
+/// Message Text off (`notificationHidden`), it shows only the kind and the gateway and offers no
+/// actions, so nothing is approved or chosen blind (`docs/notifications.md` §2 Hidden details).
 final class NotificationViewController: UIViewController, UNNotificationContentExtension {
     private var host: UIHostingController<RequestDetail>?
 
@@ -19,14 +21,30 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
     func didReceive(_ notification: UNNotification) {
         let content = notification.request.content
         let shared = PushShared.current
+        let expansion: NotificationExpansion
+        let actions: [UNNotificationAction]
         // What the envelope says, never the plain copy beside it, which the relay could have
         // written (`NotificationDelegate.notice(from:isRemote:)` in the app).
-        guard let envelope = PushEnvelope(payload: content.userInfo[PushUserInfo.envelope]),
-              let opened = shared.open(envelope) else { return }
-        var notice = opened.notice
-        notice.nameBot(chats: shared.botChats(gateway: opened.gateway.appID), names: shared.botNames(gateway: opened.gateway.appID))
-        let gateway = opened.gateway.name
-        let detail = RequestDetail(notice: notice, gateway: gateway, received: notification.date)
+        if let envelope = PushEnvelope(payload: content.userInfo[PushUserInfo.envelope]),
+           let opened = shared.open(envelope) {
+            var notice = opened.notice
+            notice.nameBot(chats: shared.botChats(gateway: opened.gateway.appID), names: shared.botNames(gateway: opened.gateway.appID))
+            let showDetails = shared.preferences.showDetails
+            expansion = NotificationExpansion(
+                notice: notice, gatewayName: opened.gateway.name, slot: opened.gateway.slot,
+                showDetails: showDetails
+            )
+            actions = NotificationExpansion.actions(for: notice, showDetails: showDetails)
+        } else {
+            extensionContext?.notificationActions = []
+            // A reused extension must not keep the previous notice's details on screen.
+            guard host != nil else { return }
+            expansion = .unavailable
+            actions = []
+        }
+        // This controller can be reused for the next notification in the same thread: replace
+        // both its content and its actions every time, never keeping the previous request's.
+        let detail = RequestDetail(expansion: expansion)
         if let host {
             host.rootView = detail
         } else {
@@ -45,10 +63,9 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
             host.didMove(toParent: self)
             self.host = host
         }
+        extensionContext?.notificationActions = actions
+        host?.view.layoutIfNeeded()
         preferredContentSize = host?.view.sizeThatFits(CGSize(width: view.bounds.width, height: .greatestFiniteMagnitude)) ?? preferredContentSize
-        if notice.kind == .question {
-            extensionContext?.notificationActions = NotificationCatalog.actions(for: .question, choices: notice.actionChoices)
-        }
     }
 
     override func preferredContentSizeDidChange(forChildContentContainer container: any UIContentContainer) {
@@ -59,35 +76,54 @@ final class NotificationViewController: UIViewController, UNNotificationContentE
 
 /// The expanded request, drawn on the system's notification material.
 struct RequestDetail: View {
-    let notice: PushNotice
-    let gateway: String?
-    let received: Date
-
-    private var context: String {
-        [place, gateway ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
-    }
+    let expansion: NotificationExpansion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        switch expansion {
+        case .hidden(let title, let body):
             VStack(alignment: .leading, spacing: 2) {
-                Text(heading)
+                Text(title)
                     .font(.headline)
                     .foregroundStyle(Palette.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
-                if !context.isEmpty {
-                    Text(context)
+                Text(body)
+                    .font(.body)
+                    .foregroundStyle(Palette.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 12)
+            .padding(.bottom, 16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityElement(children: .combine)
+        case .request(let detail):
+            request(detail)
+        case .unavailable:
+            EmptyView()
+        }
+    }
+
+    private func request(_ detail: NotificationExpansion.Request) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(detail.heading)
+                    .font(.headline)
+                    .foregroundStyle(Palette.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !detail.context.isEmpty {
+                    Text(detail.context)
                         .font(.footnote)
                         .foregroundStyle(Palette.textSecondary)
                 }
             }
-            if notice.kind == .approval, let command = notice.command, !command.isEmpty {
+            if let command = detail.command {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(command)
                         .font(.system(.footnote, design: .monospaced))
                         .foregroundStyle(Palette.textPrimary)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
-                    if let risk {
+                    if let risk = detail.risk {
                         Label(risk, systemImage: "exclamationmark.triangle.fill")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(Palette.warning)
@@ -98,8 +134,8 @@ struct RequestDetail: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Palette.surface, in: .rect(cornerRadius: 14))
             }
-            if notice.kind == .cardNeedsYou, !notice.body.isEmpty {
-                Text(notice.body)
+            if let body = detail.cardBody {
+                Text(body)
                     .font(.body)
                     .foregroundStyle(Palette.textPrimary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -108,12 +144,12 @@ struct RequestDetail: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Palette.surface, in: .rect(cornerRadius: 14))
             }
-            if notice.kind == .question, notice.questions.count > 1 {
-                Text("\(notice.questions.count) questions. Answer the first here, or open Hermes for all of them.")
+            if let note = detail.questionsNote {
+                Text(note)
                     .font(.footnote)
                     .foregroundStyle(Palette.textSecondary)
             }
-            Text(footer)
+            Text(detail.footer)
                 .font(.caption)
                 .foregroundStyle(Palette.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -123,39 +159,5 @@ struct RequestDetail: View {
         .padding(.bottom, 16)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityElement(children: .combine)
-    }
-
-    private var heading: String {
-        switch notice.kind {
-        case .approval:
-            (notice.command?.isEmpty ?? true) ? String(localized: "\(notice.bot ?? "Hermes") needs your permission") : String(localized: "Run this command?")
-        case .question:
-            notice.questions.first?.question ?? notice.body
-        case .cardNeedsYou:
-            String(localized: "\(notice.bot ?? "Hermes") needs you")
-        default:
-            notice.title
-        }
-    }
-
-    /// A card's title, else the chat, then the gateway.
-    private var place: String {
-        notice.kind == .cardNeedsYou ? (notice.cardTitle ?? notice.summary) : (notice.summary.isEmpty ? notice.subtitle : notice.summary)
-    }
-
-    /// Hermes's own description of the risk ("recursive delete"), as a sentence.
-    private var risk: String? {
-        guard let detail = notice.detail?.trimmingCharacters(in: .whitespaces), !detail.isEmpty else { return nil }
-        return detail.prefix(1).uppercased() + detail.dropFirst()
-    }
-
-    private var footer: String {
-        if notice.kind == .cardNeedsYou {
-            return String(localized: "Reply answers it on the card, and the card goes back to Ready.")
-        }
-        if notice.kind == .question {
-            return notice.isExpired() ? String(localized: "This question has expired.") : String(localized: "Hermes is waiting for your answer.")
-        }
-        return notice.expiryText() ?? String(localized: "Hermes is paused until you answer.")
     }
 }

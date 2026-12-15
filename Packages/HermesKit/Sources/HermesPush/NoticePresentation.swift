@@ -144,6 +144,12 @@ public struct NoticePresentation: Sendable, Equatable {
         }
     }
 
+    /// Whether a notification showing `body` showed this notice's content: false for a hidden
+    /// summary and for the relay's kind-only fallback (`PushResponder.showed`).
+    public func matchesShownBody(_ body: String) -> Bool {
+        !hidesDetails && self.body == body
+    }
+
     public static func category(for notice: PushNotice) -> NotificationCatalog.Category {
         switch notice.kind {
         case .approval:

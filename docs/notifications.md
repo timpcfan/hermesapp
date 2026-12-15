@@ -483,7 +483,10 @@ Rules:
   `hiddenPreviewsBodyPlaceholder` names that gateway. With iPhone's Show Previews at When Unlocked,
   a locked phone shows "Needs your OK on Home Server" (`notificationHidden`) and the text after Face
   ID. With Show Message Text off, every notification says only the kind and the gateway ("Reply
-  ready on Home Server").
+  ready on Home Server"), and the long-pressed content extension shows the same kind and gateway
+  with no command, risk, question, card body, chat or choices, and no actions; tapping the
+  notification still opens the app. Reused content-extension instances replace both the content
+  and the actions for each notification they receive (`NotificationExpansion`).
 
 ## 3. Answering from a notification
 
@@ -491,8 +494,10 @@ Rules:
   `.destructive`). The app wakes in the background, uses the gateway's live backend socket or opens
   a fresh one with the saved sign-in (`PushResponder`), and answers the request the notification
   showed, by id. Allow Once goes only when the notification's text is what this device makes of the
-  notice (`PushResponder.showed`): when the service extension didn't run, the text is the relay's,
-  and the chat opens instead:
+  notice (`PushResponder.showed`): when Show Message Text is off or the service extension didn't
+  run (the text is the relay's), the notification didn't show the request, and the chat opens
+  instead. Question choices and Reply… follow the same check, so a hidden or fallback notification
+  never chooses or answers blind; Deny and Don't Save only stop something and still answer:
   - `answer.via: "socket"`: the app resumes the session first (`session.resume`) and answers in the
     shape its snapshot asked in (`NotificationAnswer`), never both:
     - Hermes Agent 0.23 lists the session's `prompts`, and takes only `approval.respond
@@ -702,12 +707,13 @@ Rules:
 - iOS targets embedded in the app (`project.yml`): `HermesNotificationService` (opens notices, the
   communication intent), `HermesNotificationContent` for the `APPROVAL`, `QUESTION` and `CARD`
   categories and their slots (`notificationExpanded`: the command, Hermes's description of the risk,
-  how long is left; a question; a card's question), and `HermesWidgets` for the Live Activity.
+  how long is left; a question; a card's question; with Show Message Text off only the kind and the
+  gateway, and no actions), and `HermesWidgets` for the Live Activity.
 - Categories are registered at launch and whenever the gateways change (`NotificationCatalog`):
   `APPROVAL`, `QUESTION`, `REPLY`, `MESSAGE`, `TASK`, `OPEN`, `PASSWORD`, `MEMORY`, `CARD` and
   `BOARD`, each also once per gateway slot. A question's choices change per request: the payload
   carries them and the content extension sets them as the expanded notification's actions
-  (`extensionContext.notificationActions`).
+  (`extensionContext.notificationActions`) when text is shown; with text hidden it sets none.
 - Mac: the same categories, without hidden-preview text. A local question with choices gets its own
   category (`QUESTION.local.<id>`). Banners show the first action and an Options menu
   (`macNotification`).
@@ -723,7 +729,8 @@ Rules:
 - No notification payload contains a secret, password, code or sudo password; the relay sees only
   kind-only alerts and sealed envelopes, and its logs contain no content.
 - With Show Previews at When Unlocked, the locked screen shows only the kind and the gateway; with
-  Show Message Text off, so does every notification.
+  Show Message Text off, so does every notification and its long-press view, with no choices or
+  quick approval offered, and an Allow Once or question choice opens the app instead of answering.
 - No banner for the chat on screen; banners for other chats.
 - With two iPad scenes or two Mac windows on two gateways, each with a chat open, a reply or an
   approval in either chat posts no banner (for the iPad the mock sends nothing, and logs

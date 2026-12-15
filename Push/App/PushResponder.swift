@@ -76,6 +76,12 @@ enum PushResponder {
         case NotificationCatalog.Action.reply:
             let text = response.text?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !text.isEmpty else { return }
+            // A hidden notification, or the relay's fallback when the service extension didn't
+            // run, never showed what is being answered: open the app instead.
+            guard showed(notice, body: response.shownBody, center: center) else {
+                center.open(notice)
+                return
+            }
             await answer(notice, center: center, identifier: response.identifier) {
                 if notice.kind == .question {
                     try await answerQuestion(notice, with: text, center: center)
@@ -87,6 +93,12 @@ enum PushResponder {
             }
         default:
             if let index = NotificationCatalog.Action.choiceIndex(action), notice.actionChoices.indices.contains(index) {
+                // Never choose an option the person never saw (`Show Message Text` off, or the
+                // service extension didn't show the question).
+                guard showed(notice, body: response.shownBody, center: center) else {
+                    center.open(notice)
+                    return
+                }
                 await answer(notice, center: center, identifier: response.identifier) {
                     try await answerQuestion(notice, with: notice.actionChoices[index], center: center)
                 }
@@ -97,16 +109,15 @@ enum PushResponder {
         }
     }
 
-    /// Whether the notification said what this device makes of the notice: when the service
-    /// extension didn't run, the text on screen is the relay's, which could name another command
-    /// than the one the envelope holds.
+    /// Whether the notification said what this device makes of the notice: false when details
+    /// were hidden, and when the service extension didn't run and the text on screen is the
+    /// relay's, which could name another command than the one the envelope holds.
     @MainActor
     static func showed(_ notice: PushNotice, body: String, center: PushCenter) -> Bool {
-        guard notice.kind == .approval else { return true }
         let gateway = center.shared.gateway(notice.gateway?.id)
         let presentation = NoticePresentation(notice, gatewayName: gateway?.name, slot: gateway?.slot,
                                               showDetails: center.shared.preferences.showDetails)
-        return presentation.body == body
+        return presentation.matchesShownBody(body)
     }
 
     /// Runs one answer, keeping the app alive for it, and says so only if it failed.
