@@ -41,6 +41,13 @@ struct ShareInboxTests {
         }
     }
 
+    @MainActor
+    private final class ConsumeRace {
+        var places = 0
+        var started = false
+        var release: CheckedContinuation<Void, Never>?
+    }
+
     /// Every string a decoded JSON value holds, wherever it sits.
     private func strings(in value: Any) -> [String] {
         switch value {
@@ -58,6 +65,7 @@ struct ShareInboxTests {
     private func manifest(
         inbox: String? = nil,
         writtenAt: Date = Date(timeIntervalSince1970: 1_796_450_000),
+        gateway: UUID? = nil,
         profile: String? = nil,
         destination: ShareManifest.Destination = .newChat,
         note: String = "",
@@ -68,7 +76,7 @@ struct ShareInboxTests {
             inbox: inbox ?? inboxID,
             writtenAt: writtenAt,
             extensionBuild: "1",
-            gateway: gateway,
+            gateway: gateway ?? self.gateway,
             profile: profile,
             destination: destination,
             note: note,
@@ -108,6 +116,18 @@ struct ShareInboxTests {
         try container.inbox.begin(inboxID)
         try container.inbox.finish(manifest())
         #expect(container.inbox.pending() == [otherID, inboxID])
+    }
+
+    @Test func pendingForGatewaysSkipsAShareWhoseGatewayWasRemovedAndKeepsItInTheInbox() throws {
+        let container = Container()
+        let gone = UUID()
+        try container.inbox.begin(otherID)
+        try container.inbox.finish(manifest(inbox: otherID, writtenAt: Date(timeIntervalSince1970: 1_796_440_000), gateway: gone))
+        try container.inbox.begin(inboxID)
+        try container.inbox.finish(manifest())
+        #expect(container.inbox.pending() == [otherID, inboxID])
+        #expect(container.inbox.pending(forGateways: [gateway]) == [inboxID])
+        #expect(container.exists(otherID))
     }
 
     @Test func aFolderWithoutAManifestIsNotAShare() throws {
@@ -341,6 +361,35 @@ struct ShareInboxTests {
         await #expect(throws: ShareInbox.Failure.badManifest) {
             try await container.inbox.consume(inboxID) { _, _ in }
         }
+    }
+
+    @MainActor @Test func twoConsumesOfOneSharePlaceItOnlyOnce() async throws {
+        let container = Container()
+        _ = try container.inbox.begin(inboxID)
+        try container.inbox.finish(manifest(items: [.text("words")]))
+        let race = ConsumeRace()
+        let inbox = container.inbox
+        let first = Task { @MainActor in
+            try await inbox.consume(inboxID) { _, _ in
+                race.places += 1
+                await withCheckedContinuation { continuation in
+                    race.release = continuation
+                    race.started = true
+                }
+            }
+        }
+        while !race.started { await Task.yield() }
+        var secondError: (any Error)?
+        do {
+            try await inbox.consume(inboxID) { _, _ in race.places += 1 }
+        } catch {
+            secondError = error
+        }
+        #expect(secondError as? ShareInbox.Failure == .busy)
+        race.release?.resume()
+        _ = try await first.value
+        #expect(race.places == 1)
+        #expect(!container.exists(inboxID))
     }
 
     @Test func removeTakesOutOneShareAndNothingElse() throws {

@@ -76,30 +76,35 @@ struct ShareView: View {
             }
 
             Section(String(localized: "Destination")) {
-                if model.gateways.count > 1 {
-                    Picker(String(localized: "Gateway"), selection: $model.gatewayID) {
-                        ForEach(model.gateways, id: \.id) { gateway in
-                            Text(gateway.name).tag(Optional(gateway.id))
+                if let notice = model.snapshotNotice {
+                    Text(notice)
+                        .foregroundStyle(.secondary)
+                } else {
+                    if model.gateways.count > 1 {
+                        Picker(String(localized: "Gateway"), selection: $model.gatewayID) {
+                            ForEach(model.gateways, id: \.id) { gateway in
+                                Text(gateway.name).tag(Optional(gateway.id))
+                            }
                         }
                     }
-                }
-                Picker(String(localized: "Profile"), selection: $model.profile) {
-                    ForEach(model.profiles, id: \.name) { profile in
-                        // The gateway's own profile is marked, as it is in the app's New Chat menu.
-                        Text(profile.isHome ? String(localized: "\(profile.name)  Default") : profile.name)
-                            .tag(Optional(profile.name))
+                    Picker(String(localized: "Profile"), selection: $model.profile) {
+                        ForEach(model.profiles, id: \.name) { profile in
+                            // The gateway's own profile is marked, as it is in the app's New Chat menu.
+                            Text(profile.isHome ? String(localized: "\(profile.name)  Default") : profile.name)
+                                .tag(Optional(profile.name))
+                        }
                     }
-                }
-                if let bot = model.botChat {
-                    Picker(String(localized: "Send to"), selection: $model.destination) {
-                        Text(String(localized: "New chat")).tag(ShareManifest.Destination.newChat)
-                        Text(String(localized: "Bot Chat · \(bot.title)")).tag(ShareManifest.Destination.botChat(bot.profile))
-                    }
-                } else {
-                    // This profile has no Bot Chat: a new chat is the only place it can go.
-                    LabeledContent(String(localized: "Send to")) {
-                        Text(String(localized: "New chat"))
-                            .foregroundStyle(.secondary)
+                    if let bot = model.botChat {
+                        Picker(String(localized: "Send to"), selection: $model.destination) {
+                            Text(String(localized: "New chat")).tag(ShareManifest.Destination.newChat)
+                            Text(String(localized: "Bot Chat · \(bot.title)")).tag(ShareManifest.Destination.botChat(bot.profile))
+                        }
+                    } else {
+                        // This profile has no Bot Chat: a new chat is the only place it can go.
+                        LabeledContent(String(localized: "Send to")) {
+                            Text(String(localized: "New chat"))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }

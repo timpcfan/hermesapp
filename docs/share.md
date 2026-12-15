@@ -71,8 +71,9 @@ was written and the app's build.
 the picked profile's Bot Chat, so there is nothing else to pick from.
 
 A snapshot older than seven days is stale (`ShareSnapshot.isStale`); so is one written in the
-future, which means the device's clock moved. The extension shows the gateways and profiles a
-stale snapshot lists as "last known" and says when it was written.
+future, which means the device's clock moved. A stale snapshot offers no gateways or profiles, and
+the extension says the list is out of date and to open Hermes once; so does a missing snapshot or
+one this build's extension can't read.
 
 The app writes the snapshot when a gateway's roster connects, when its profiles are added, removed
 or renamed, when one of them gains or loses its Bot Chat, and shortly after its chat list changes,
@@ -96,6 +97,10 @@ right, and a `List` of sections.
   moves the Bot with it, and a profile without a Bot Chat goes back to a new chat. There is no list
   of Bots and no list of recent chats.
 - **Note**: optional.
+
+When the snapshot is stale, unreadable or missing, the Destination section says to open Hermes
+once instead of showing empty pickers; **Continue** stays off until a fresh snapshot lists a
+gateway.
 
 **Continue** copies each item into `ShareInbox/<uuid>/`, writes the manifest, tries to open the app
 at `"<scheme>://share?inbox=<uuid>"`, writes the manifest again with what that returned, and
@@ -134,7 +139,12 @@ what is there and starts nothing.
 4. The chat opens, and the files and words go in its composer only when the composer is empty. A
    share for another gateway or another chat never joins the one already there.
 5. `ShareInbox.consume` takes the share out of the inbox once it is in the composer. Anything that
-   failed stays for the next time the app opens.
+   failed stays for the next time the app opens. All of a share's files are read before any goes
+   into the composer, so a file that can't be read leaves the composer untouched, and only one take
+   of a share runs at a time.
+
+Only one share is arrived at a time: a scan triggered while one is arriving is folded into one
+fresh look after it finishes.
 
 The chat a share lands in is put on screen. A chat and the new-chat draft are Chats-mode screens,
 so the mode is put on screen first (`BotWorkspace.show(mode:)`) when the gateway was left on Bots;
@@ -143,7 +153,7 @@ stays saved for the next launch, and the other mode's remembered selection isn't
 the screen that opens.
 
 A gateway that was removed from the app leaves the share in the inbox: it never lands in another
-gateway's chat.
+gateway's chat, and it doesn't hold up shares for gateways that are still in the app.
 
 The model follows the profile the share goes to (`BotWorkspace.preferredModel(for:)`), not the one
 the open chat had. The profile the last share went to is kept under `share.lastProfile.<botID>`

@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The App Group folder the share extension leaves a share in and the app takes it from
 /// (`docs/share.md` §2): `ShareInbox/<inbox id>/` holding `manifest.json` and the copied files.
@@ -25,7 +26,13 @@ public struct ShareInbox: Sendable {
         case missingFile(String)
         /// The file the manifest names is larger than the app takes.
         case tooLarge(String)
+        /// Another `consume` of this share is already running.
+        case busy
     }
+
+    /// Shares being placed right now, by inbox folder, so two concurrent takes of one share can't
+    /// put it in a composer twice.
+    private static let consuming = Mutex<Set<String>>([])
 
     /// One of a share's files and where the inbox holds it. The app reads it the way it reads a
     /// picked file, so a folder or package goes as a zip of it and the app's own limit applies.
@@ -67,13 +74,23 @@ public struct ShareInbox: Sendable {
     /// A folder whose manifest can't be read isn't a share yet (the extension writes the manifest
     /// last) or is one that never finished (`abandoned`).
     public func pending() -> [String] {
-        var shares: [(id: String, writtenAt: Date)] = []
+        pendingManifests().map(\.id)
+    }
+
+    /// Every share left in the inbox whose gateway is in `gateways`, oldest first. A share for a
+    /// gateway that was removed from the app stays in the inbox, and doesn't hold up the others.
+    public func pending(forGateways gateways: Set<UUID>) -> [String] {
+        pendingManifests().filter { gateways.contains($0.manifest.gateway) }.map(\.id)
+    }
+
+    private func pendingManifests() -> [(id: String, manifest: ShareManifest)] {
+        var shares: [(id: String, manifest: ShareManifest)] = []
         for id in folderIDs() {
             guard let manifest = try? read(id) else { continue }
-            shares.append((id, manifest.writtenAt))
+            shares.append((id, manifest))
         }
-        shares.sort { $0.writtenAt == $1.writtenAt ? $0.id < $1.id : $0.writtenAt < $1.writtenAt }
-        return shares.map(\.id)
+        shares.sort { $0.manifest.writtenAt == $1.manifest.writtenAt ? $0.id < $1.id : $0.manifest.writtenAt < $1.manifest.writtenAt }
+        return shares
     }
 
     /// Folders that hold no manifest and haven't been touched for `unfinishedLifetime`: a share
@@ -107,8 +124,12 @@ public struct ShareInbox: Sendable {
     /// known until the app has zipped it, so that one is left to the app's own limit.
     @discardableResult
     public func consume(_ inbox: String, place: @MainActor (ShareManifest, [Stored]) async throws -> Void) async throws -> ShareManifest {
-        let manifest = try read(inbox)
         guard let folder = folder(inbox) else { throw Failure.badManifest }
+        let key = folder.standardizedFileURL.path(percentEncoded: false)
+        let claimed = Self.consuming.withLock { $0.insert(key).inserted }
+        guard claimed else { throw Failure.busy }
+        defer { Self.consuming.withLock { _ = $0.remove(key) } }
+        let manifest = try read(inbox)
         var stored: [Stored] = []
         for item in manifest.items {
             guard case .file(let file) = item else { continue }

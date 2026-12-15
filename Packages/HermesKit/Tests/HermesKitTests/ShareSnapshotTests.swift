@@ -92,6 +92,26 @@ struct ShareSnapshotTests {
         #expect(snapshot(version: ShareSnapshot.currentVersion + 1).offeredGateways(at: now).isEmpty)
     }
 
+    @Test func availabilitySaysWhyASnapshotCannotBeOffered() throws {
+        let store = defaults()
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .missing)
+        store.set(Data("not json".utf8), forKey: "share.snapshot")
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .unreadable)
+        let staleAt = now.addingTimeInterval(-ShareSnapshot.lifetime - 1)
+        try ShareSnapshotStore.write(snapshot(writtenAt: staleAt), to: store)
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .stale(writtenAt: staleAt))
+        #expect(ShareSnapshotStore.availability(in: store, at: now).gateways.isEmpty)
+        let future = now.addingTimeInterval(60)
+        try ShareSnapshotStore.write(snapshot(writtenAt: future), to: store)
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .stale(writtenAt: future))
+        try ShareSnapshotStore.write(snapshot(version: ShareSnapshot.currentVersion + 1), to: store)
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .unreadable)
+        try ShareSnapshotStore.write(snapshot(), to: store)
+        #expect(ShareSnapshotStore.availability(in: store, at: now) == .ready(snapshot().gateways))
+        #expect(ShareSnapshotStore.availability(in: store, at: now).gateways == snapshot().gateways)
+        store.removePersistentDomain(forName: store.description)
+    }
+
     // MARK: The starting profile
 
     @Test func aShareStartsInTheProfileTheLastOneWentTo() {

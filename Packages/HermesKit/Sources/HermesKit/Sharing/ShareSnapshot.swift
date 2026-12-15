@@ -172,6 +172,25 @@ public enum ShareSnapshotStore {
         case notFound
     }
 
+    /// What the extension has to work with from the App Group's snapshot (`docs/share.md` §3):
+    /// fresh gateways it can offer, a stale one it won't offer gateways from, or none it can read.
+    public enum Availability: Equatable, Sendable {
+        /// A fresh snapshot's gateways, in the snapshot's order.
+        case ready([ShareSnapshot.Gateway])
+        /// The snapshot is older than `ShareSnapshot.lifetime`, or written in the future.
+        case stale(writtenAt: Date)
+        /// There is a snapshot, but this build's extension can't read it.
+        case unreadable
+        /// The app has never written a snapshot.
+        case missing
+
+        /// The gateways the extension can offer; empty unless the snapshot is fresh.
+        public var gateways: [ShareSnapshot.Gateway] {
+            if case .ready(let gateways) = self { return gateways }
+            return []
+        }
+    }
+
     public static func write(_ snapshot: ShareSnapshot, to defaults: UserDefaults) throws {
         defaults.set(try snapshot.encoded(), forKey: snapshotKey)
     }
@@ -181,6 +200,15 @@ public enum ShareSnapshotStore {
     public static func read(from defaults: UserDefaults) -> ShareSnapshot? {
         guard let data = defaults.data(forKey: snapshotKey) else { return nil }
         return try? ShareSnapshot.decode(data)
+    }
+
+    /// What the extension can offer at `now`, and when it can't, why not: the extension shows
+    /// this so a disabled Continue says what to do instead of leaving the person guessing.
+    public static func availability(in defaults: UserDefaults, at now: Date = Date()) -> Availability {
+        guard let data = defaults.data(forKey: snapshotKey) else { return .missing }
+        guard let snapshot = try? ShareSnapshot.decode(data) else { return .unreadable }
+        guard !snapshot.isStale(at: now) else { return .stale(writtenAt: snapshot.writtenAt) }
+        return .ready(snapshot.gateways)
     }
 
     public static func lastShareProfile(for gateway: UUID, in defaults: UserDefaults) -> String? {

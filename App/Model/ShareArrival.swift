@@ -66,6 +66,8 @@ final class ShareArrival {
     private static let pollInterval: Duration = .milliseconds(250)
 
     @ObservationIgnored private var scan: Task<Void, Never>?
+    @ObservationIgnored private var needsScan = false
+    @ObservationIgnored private var pendingNamed: String?
 
     init(app: AppModel) {
         self.app = app
@@ -76,6 +78,13 @@ final class ShareArrival {
         } else {
             inbox = nil
         }
+    }
+
+    /// The same arrival with its inbox and defaults given, for a probe or a preview.
+    init(app: AppModel, inbox: ShareInbox?, defaults: UserDefaults?) {
+        self.app = app
+        self.inbox = inbox
+        self.defaults = defaults
     }
 
     /// A share the composer holds: the line above the field goes once the message has been sent or
@@ -92,16 +101,28 @@ final class ShareArrival {
     func scanInbox(_ named: String? = nil) {
         guard let inbox else { return }
         inbox.removeAbandoned()
-        let pending = inbox.pending()
+        let pending = inbox.pending(forGateways: Set(app.workspaces.keys))
         guard !pending.isEmpty else { return }
         // A share already in the composer stays there until it is sent or cleared.
         guard landed == nil else { return }
+        // One share lands at a time. A trigger while one is already arriving is folded into one
+        // fresh look after that arrival finishes, so two entries never race the same share.
+        guard scan == nil else {
+            needsScan = true
+            if let named { pendingNamed = named }
+            return
+        }
         let id = named.flatMap { pending.contains($0) ? $0 : nil } ?? pending[0]
-        scan?.cancel()
         scan = Task { [weak self] in
             guard let self else { return }
             await self.arrive(id, waiting: pending.count - 1, in: inbox)
             self.scan = nil
+            if self.needsScan {
+                self.needsScan = false
+                let next = self.pendingNamed
+                self.pendingNamed = nil
+                self.scanInbox(next)
+            }
         }
     }
 
@@ -148,8 +169,12 @@ final class ShareArrival {
             try await inbox.consume(id) { manifest, stored in
                 try await self.place(manifest, stored, in: workspace, outcome: outcome, target: target, others: others)
             }
+        } catch is CancellationError {
+            return
         } catch {
-            Self.logger.error("share: landing failed (\(String(describing: error), privacy: .public))")
+            // Domain and code only: an error's description can carry a shared file's name or path.
+            let failure = error as NSError
+            Self.logger.error("share: landing failed (\(failure.domain, privacy: .public) \(failure.code, privacy: .public))")
             return
         }
         waiting = nil
@@ -241,19 +266,33 @@ final class ShareArrival {
         // A share joins the composer only when it is empty: a draft being written is the person's,
         // and two shares for different places never share one field.
         guard conversation.draft.isEmpty, conversation.attachments.isEmpty, conversation.files.isEmpty else { throw Refusal.composerBusy }
+        // Read every file before putting any in the composer: one file that can't be read leaves
+        // the composer untouched, so the share stays in the inbox instead of leaving leftovers that
+        // block the next one.
+        var images: [ImageAttachment] = []
+        var files: [FileAttachment] = []
+        var banner: String?
         for file in stored {
             if file.file.kind == .image, conversation.supportsImages, let attachment = await ImageAttachment.make(from: (try? Data(contentsOf: file.url)) ?? Data()) {
-                conversation.attachments.append(attachment)
+                images.append(attachment)
                 continue
             }
             guard let attachment = try? FileAttachment.load(file.url) else { throw Refusal.unreadable(file.file.name) }
             if !conversation.usesGateway, attachment.inlineText == nil {
                 // An API-server-only connection can't take a file that isn't text: said, not dropped.
-                conversation.banner = .invalidResponse(String(localized: "“\(attachment.name)” isn't text, and this chat can only send text files and PDFs without a Hermes backend connection."))
+                banner = String(localized: "“\(attachment.name)” isn't text, and this chat can only send text files and PDFs without a Hermes backend connection.")
                 continue
             }
-            conversation.files.append(attachment)
+            files.append(attachment)
         }
+        // The person may have typed or attached something while the files loaded.
+        guard landed == nil,
+              conversation.draft.isEmpty, conversation.attachments.isEmpty, conversation.files.isEmpty
+        else { throw Refusal.composerBusy }
+        try Task.checkCancellation()
+        conversation.attachments.append(contentsOf: images)
+        conversation.files.append(contentsOf: files)
+        if let banner { conversation.banner = .invalidResponse(banner) }
         let text = manifest.fieldText
         if !text.isEmpty { conversation.draft = text }
         let profileName: String = switch outcome.placement {
@@ -332,7 +371,8 @@ final class ShareArrival {
         do {
             try ShareSnapshotStore.write(snapshot, to: defaults)
         } catch {
-            Self.logger.error("share: the snapshot couldn't be written (\(String(describing: error), privacy: .public))")
+            let failure = error as NSError
+            Self.logger.error("share: the snapshot couldn't be written (\(failure.domain, privacy: .public) \(failure.code, privacy: .public))")
         }
     }
 }

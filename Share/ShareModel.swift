@@ -32,6 +32,9 @@ final class ShareModel {
 
     private(set) var rows: [Row] = []
     private(set) var phase: Phase = .choosing
+    /// What the app's snapshot gives the extension at launch: the gateways it can offer, or why
+    /// there are none.
+    private(set) var availability: ShareSnapshotStore.Availability = .missing
     /// The gateways the app's snapshot offers; empty when it has none or it is too old to trust.
     private(set) var gateways: [ShareSnapshot.Gateway] = []
     var gatewayID: UUID? {
@@ -74,12 +77,14 @@ final class ShareModel {
                 isLoading: true
             )
         }
-        let snapshot = group.flatMap { UserDefaults(suiteName: $0) }.flatMap(ShareSnapshotStore.read(from:))
+        let defaults = group.flatMap { UserDefaults(suiteName: $0) }
+        let availability = defaults.map { ShareSnapshotStore.availability(in: $0) } ?? .missing
         #if DEBUG
-        let raw = group.flatMap { UserDefaults(suiteName: $0) }?.data(forKey: "share.snapshot")
-        ShareProbe.log("snapshot: group=\(group ?? "nil") raw=\(raw?.count ?? -1) decoded=\(snapshot != nil) gateways=\(snapshot?.gateways.count ?? -1)")
+        let raw = defaults?.data(forKey: "share.snapshot")
+        ShareProbe.log("snapshot: group=\(group ?? "nil") raw=\(raw?.count ?? -1) gateways=\(availability.gateways.count)")
         #endif
-        gateways = snapshot?.offeredGateways(at: Date()) ?? []
+        self.availability = availability
+        gateways = availability.gateways
         if let first = gateways.first {
             gatewayID = first.id
             profile = first.defaultProfile
@@ -102,6 +107,20 @@ final class ShareModel {
     /// Bot is shown under. Nil when the profile has no Bot Chat, and only a new chat is left.
     var botChat: (profile: String, title: String)? {
         gateway?.botChat(for: profile)
+    }
+
+    /// Why there is nowhere to send the share, when the snapshot has no gateway to offer. Shown in
+    /// place of the pickers so a disabled Continue says what to do.
+    var snapshotNotice: String? {
+        guard gateways.isEmpty else { return nil }
+        return switch availability {
+        case .stale:
+            String(localized: "This list is out of date. Open Hermes once to refresh it, then try again.")
+        case .missing, .unreadable:
+            String(localized: "Open Hermes once so it can list where shares can go, then try again.")
+        case .ready:
+            String(localized: "Add a gateway in Hermes, then try sharing again.")
+        }
     }
 
     /// Whether the share can be saved: a gateway to send it to, something to share, and every item
