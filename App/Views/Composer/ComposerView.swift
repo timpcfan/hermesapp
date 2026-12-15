@@ -1052,6 +1052,8 @@ struct ComposerView: View {
             }
             return true
         case .commandSend:
+            // A comment editor that is open owns ⌘Return; the composer stays put until it closes.
+            guard conversation.quoteEdit == nil else { return true }
             if let choice = selectedSlashChoice {
                 choose(choice)
             } else if conversation.canSteerHelper || conversation.canSend || conversation.canAnswer || conversation.canSendFollowUp || conversation.canQueue || conversation.editingQueued != nil {
@@ -1072,6 +1074,7 @@ struct ComposerView: View {
             return true
         case .redirect:
             // ⌘Return: Redirect while a turn runs (where the gateway can); otherwise Send.
+            guard conversation.quoteEdit == nil else { return true }
             if conversation.canSendFollowUp, sendWithReturn, conversation.availableFollowUpModes.contains(.redirect) {
                 conversation.sendFollowUp(.redirect)
             } else if conversation.canSteerHelper || conversation.canSend || conversation.canAnswer || conversation.canSendFollowUp || conversation.canQueue || conversation.editingQueued != nil {
@@ -1373,8 +1376,9 @@ private struct TrailingButton: View {
         .buttonStyle(PressableStyle())
         .composerHitAreaOutset()
         .disabled(!isEnabled)
-        // While a turn runs ⌘Return redirects; the field handles it.
-        .keyboardShortcut(mode == .send && !conversation.isWorking ? KeyboardShortcut(.return, modifiers: .command) : nil)
+        // While a turn runs ⌘Return redirects; the field handles it. Not while a passage's comment
+        // editor is open: ⌘Return there saves the comment, never sends the composer.
+        .keyboardShortcut(mode == .send && !conversation.isWorking && conversation.quoteEdit == nil ? KeyboardShortcut(.return, modifiers: .command) : nil)
         .accessibilityLabel(mode == .stop ? "Stop" : mode == .send ? (conversation.canSteerHelper ? "Send to helper" : conversation.composerRoute.answers || conversation.isWorking || conversation.canQueue ? sendLabel : "Send") : "Talk")
         .accessibilityIdentifier("composer.trailing")
         .help(mode == .stop ? "Stop (⌘.)" : mode == .send ? "Send (⌘↩)" : "Talk (⌥⌘V)")

@@ -2579,6 +2579,9 @@ final class ConversationModel: Identifiable {
     }
 
     func send() {
+        // A passage's comment editor that is open owns ⌘Return and the composer: nothing in the
+        // field goes out until the comment is saved or cancelled.
+        guard quoteEdit == nil else { return }
         guard allowsQuotedSend() else { return }
         if let target = helperSteerTarget, hasDraftText {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -3582,6 +3585,7 @@ final class ConversationModel: Identifiable {
     /// Sends what's in the field while a turn runs, the way `mode` says (the chip's pick, or the
     /// default). Editing a queued message, Send puts it back in its place.
     func sendFollowUp(_ mode: FollowUpMode? = nil) {
+        guard quoteEdit == nil else { return }
         guard allowsQuotedSend() else { return }
         guard editingQueued != nil || canSendFollowUp else { return }
         let route = composerRoute

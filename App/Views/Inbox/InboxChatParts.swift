@@ -481,23 +481,51 @@ struct CommentField: NSViewRepresentable {
 /// screen.
 final class CommentTextView: NSTextView {
     var onSave: (() -> Void)?
+    private var keyObserver: NSObjectProtocol?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        guard window != nil else { return }
+        if let keyObserver {
+            NotificationCenter.default.removeObserver(keyObserver)
+            self.keyObserver = nil
+        }
+        guard let window else { return }
+        // A popover's window takes the keys after it shows, and the same window can serve a
+        // second Quote: asking for them each time it becomes key keeps typing in this field.
+        keyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            self?.claimKeys()
+        }
+        claimKeys()
+    }
+
+    private func claimKeys() {
         DispatchQueue.main.async { [weak self] in
             guard let self, let window = self.window else { return }
-            window.makeFirstResponder(self)
+            if window.firstResponder !== self { window.makeFirstResponder(self) }
         }
     }
 
+    /// ⌘Return is a key equivalent, matched before any `keyDown` reaches a view: the popover's
+    /// window tries this first, so it must answer or the composer's Send button takes the keys
+    /// from the main window and sends what was only meant to be saved.
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if saves(event) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
     override func keyDown(with event: NSEvent) {
-        // Return and the keypad's Enter, with ⌘: Save, as the button says.
-        if event.keyCode == 36 || event.keyCode == 76, event.modifierFlags.contains(.command) {
-            onSave?()
-            return
-        }
+        if saves(event) { return }
         super.keyDown(with: event)
+    }
+
+    /// Return or the keypad's Enter, with ⌘ and nothing else: Save.
+    private func saves(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        guard flags == .command, event.keyCode == 36 || event.keyCode == 76 else { return false }
+        onSave?()
+        return true
     }
 }
 #endif

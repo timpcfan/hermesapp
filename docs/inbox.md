@@ -557,7 +557,9 @@ removed with the passage; Cancel leaves the draft unchanged. Each comment is sto
 its passage in the versioned envelope. A nonempty comment can be sent without an overall message.
 On the Mac the editor is a popover, a window of its own: it takes the keys as it opens, so Quote can
 be followed by typing, and the composer's field lets go of them until it closes, or taking them back
-would close the editor's caret as it appeared.
+would close the editor's caret as it appeared. While it is open ⌘Return belongs to it — Save there,
+never Send in the composer, whose Send shortcut is off and whose send paths wait until the comment is
+saved or cancelled.
 The same form carries four or more passages, while legacy messages retain their three-quote boundary.
 Sent bubbles show each comment beneath its passage; queued messages open back into the composer.
 Old block quotes and version 1 and 2 envelopes remain readable. Version 1 has no boundary after the
