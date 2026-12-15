@@ -421,10 +421,12 @@ page: the app never reads or sends it.
 - **Mac:** while Hermes runs.
 
 The web view's cookies and storage are the app's own, one store per gateway
-(`WKWebsiteDataStore(forIdentifier:)`), apart from the Preview's. Sign-ins stay until Settings →
+(`WKWebsiteDataStore(forIdentifier:)`), apart from the Preview's and the official Server Web App's
+(`GatewayWebStores`). Sign-ins stay until Settings →
 Browser → **Clear Browsing Data in This App** (which empties the store and keeps it, since a page
-may be open), or until the gateway is removed. Removing it closes the page at once and deletes the
-store at the app's next launch, never while a page uses it (`docs/connecting-and-voice.md` §7). A chat
+may be open), or until the gateway is removed. Removing it closes the page at once and retires
+its three stores (Preview, browser and Server Web App) for deletion at the app's next launch, never
+while a page uses one (`docs/connecting-and-voice.md` §7). A chat
 that closes gives its browser back and closes the page.
 
 ### 6.6 Setup

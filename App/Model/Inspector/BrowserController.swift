@@ -124,35 +124,18 @@ final class BrowserController: NSObject {
 
     static let browserProfileID = "hermes-app"
 
-    private static func storeKey(_ gateway: UUID) -> String { "browserController.store.\(gateway.uuidString)" }
-
-    /// Each gateway's pages keep their own cookies and storage, apart from the Preview's.
+    /// Each gateway's pages keep their own cookies and storage, apart from the Preview's and the
+    /// official Server Web App's (`GatewayWebStores`).
     static func dataStoreID(gateway: UUID) -> UUID {
-        if let text = UserDefaults.standard.string(forKey: storeKey(gateway)), let id = UUID(uuidString: text) { return id }
-        let id = UUID()
-        UserDefaults.standard.set(id.uuidString, forKey: storeKey(gateway))
-        return id
+        GatewayWebStores.browserStoreID(gateway: gateway)
     }
 
     /// Settings → Browser → Clear Browsing Data: every sign-in the app's browser kept for a gateway.
     /// The store stays (a web view may be using it); everything in it goes.
     static func clearData(gateway: UUID) async {
-        guard let text = UserDefaults.standard.string(forKey: storeKey(gateway)), let id = UUID(uuidString: text) else { return }
+        guard let id = GatewayWebStores.madeBrowserStoreID(gateway: gateway) else { return }
         let store = WKWebsiteDataStore(forIdentifier: id)
         await store.removeData(ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
-    }
-
-    /// The gateway's store, if its browser ever made one.
-    static func madeStoreID(gateway: UUID) -> UUID? {
-        UserDefaults.standard.string(forKey: storeKey(gateway)).flatMap(UUID.init(uuidString:))
-    }
-
-    /// The gateway is gone: the key that named its store goes now, and the store's id is returned
-    /// for `RetiredWebStores`, which deletes it at the next launch (`docs/web.md` §6.5).
-    static func retireStore(gateway: UUID) -> UUID? {
-        let id = madeStoreID(gateway: gateway)
-        UserDefaults.standard.removeObject(forKey: storeKey(gateway))
-        return id
     }
 
     // MARK: Attaching

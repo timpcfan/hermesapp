@@ -110,6 +110,25 @@ struct PushSharedTests {
         #expect(shared.gatewayCheck(appID: home, hasToken: false, canNotify: true) == .status)
         #expect(shared.gatewayCheck(appID: home, hasToken: true, canNotify: false) == .status)
     }
+
+    /// Removing a gateway sends its last `unregister` while the gateway still counts as here; its
+    /// local push state is forgotten only once that request has gone, even across a suspension.
+    @Test @MainActor func forgettingAGatewayWaitsForItsDeviceToLeave() async {
+        let shared = shared()
+        let chat = UnreadChat(key: "chat_a", ids: ["chat_a"], since: .now)
+        shared.recordCountable(CountableChats(ids: ["chat_a"]), gateway: home)
+        var keptDuringUnregister: Bool?
+        var countedDuringUnregister: Bool?
+        await shared.forget(appID: home) {
+            await Task.yield()
+            keptDuringUnregister = shared.gateways.values.contains { $0.appID == home }
+            countedDuringUnregister = shared.recordUnread([chat], gateway: home)
+        }
+        #expect(keptDuringUnregister == true)
+        #expect(countedDuringUnregister == true)
+        #expect(!shared.gateways.values.contains { $0.appID == home })
+        #expect(!shared.recordUnread([chat], gateway: home))
+    }
 }
 
 /// Check Again on a gateway's push row (`docs/notifications.md` §5): an Offline row asks its

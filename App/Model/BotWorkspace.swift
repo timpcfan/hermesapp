@@ -3724,13 +3724,26 @@ final class BotWorkspace: Identifiable {
     func forgetLocalData() {
         widgets.forgetDevice()
         WidgetCache.removeAll(gateway: id)
-        for conversation in conversations.values { conversation.forgetLocalData() }
-        // The chats let go this launch kept theirs on the device all the same (`ConversationModel`).
-        for key in releasedConversationKeys {
-            UserDefaults.standard.removeObject(forKey: "parts.\(key)")
-            UserDefaults.standard.removeObject(forKey: "goal.\(key)")
+        let held = Array(conversations.values) + backgroundChats + [draft]
+        for conversation in held { conversation.forgetLocalData() }
+        var botNames = Set((roster?.profiles ?? []).map(\.name))
+        if let roster { botNames.formUnion(roster.botConversations.keys) }
+        // Every chat it listed, not only those held in memory: a chat never opened this launch
+        // keeps its goal, its message parts and its Up Next queue all the same. A Bot Chat's queue
+        // and goal are under its Bot's keys (`ChatLocalData`).
+        let keys = ChatLocalData.keys(
+            gateway: id,
+            sessions: allSessions.map(\.stableID),
+            waiting: waitingChats,
+            bots: Array(botNames),
+            extras: Array(releasedConversationKeys) + held.compactMap(\.stableKey)
+        )
+        ChatLocalData.forget(keys) { key in
             FollowUpQueueStore.save([], key: key)
             FollowUpQueueStore.saveOutbox([], key: key)
+        }
+        // The chats let go this launch kept theirs on the device all the same (`ConversationModel`).
+        for key in releasedConversationKeys {
             KeptTurns().set(KeptTurn(), for: "\(id.uuidString)-\(key)")
         }
         releasedConversationKeys = []
@@ -3738,7 +3751,7 @@ final class BotWorkspace: Identifiable {
         WaitingChatStore.save([], gateway: id)
         UserDefaults.standard.removeObject(forKey: Self.selectedProfileKey(id))
         UserDefaults.standard.removeObject(forKey: Self.profileRailOrderKey(id))
-        draft.forgetLocalData()
+        backgroundChats.removeAll()
     }
 
     /// The gateway is being removed: every page its chats show closes, the Preview's and the
@@ -3765,7 +3778,7 @@ final class BotWorkspace: Identifiable {
         // Chats not filed under a session yet: the draft, project drafts, background sends.
         draft.cancelAll()
         backgroundChats.forEach { $0.cancelAll() }
-        backgroundChats.removeAll()
+        // Kept until `forgetLocalData` has cleared their keys after the connection is down.
         projects.disconnected()
         settled.tearDown()
         snoozed.tearDown()

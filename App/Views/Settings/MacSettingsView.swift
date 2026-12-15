@@ -141,6 +141,7 @@ private struct ServersPane: View {
     @State private var pairing: UUID?
     @State private var diagnostics: BotWorkspace?
     @State private var removing: BotConfiguration?
+    @State private var isRemoving = false
     @State private var removeError: String?
     /// The tallest row as drawn (40 pt at the default size), so the list is as tall as its rows.
     @State private var rowHeight: CGFloat = 40
@@ -180,11 +181,15 @@ private struct ServersPane: View {
                         }
                         Divider()
                         Button("Remove…", role: .destructive) { removing = bot }
+                            .disabled(isRemoving)
                     }
                 } primaryAction: { ids in
                     editing = bot(in: ids)
                 }
-                .onDeleteCommand { removing = app.bots.first { $0.id == selection } }
+                .onDeleteCommand {
+                    guard !isRemoving else { return }
+                    removing = app.bots.first { $0.id == selection }
+                }
                 .frame(height: CGFloat(min(max(app.bots.count, 1), Self.visibleRows)) * rowHeight + 10)
 
                 Divider()
@@ -198,7 +203,7 @@ private struct ServersPane: View {
                     Button { removing = selected } label: {
                         Image(systemName: "minus").frame(width: 22, height: 22).contentShape(Rectangle())
                     }
-                    .disabled(selected == nil)
+                    .disabled(selected == nil || isRemoving)
                     .help("Remove Server…")
                     .accessibilityLabel("Remove Server…")
                     Spacer()
@@ -257,12 +262,16 @@ private struct ServersPane: View {
         ) {
             Button("Cancel", role: .cancel) {}
             Button("Remove", role: .destructive) {
-                guard let bot = removing else { return }
-                do {
-                    try app.removeBot(bot.id)
-                    selection = nil
-                } catch {
-                    removeError = error.localizedDescription
+                guard let bot = removing, !isRemoving else { return }
+                isRemoving = true
+                Task {
+                    defer { isRemoving = false }
+                    do {
+                        try await app.removeBot(bot.id)
+                        if selection == bot.id { selection = nil }
+                    } catch {
+                        removeError = error.localizedDescription
+                    }
                 }
             }
         } message: {

@@ -731,15 +731,19 @@ final class ConversationModel: Identifiable {
     /// The gateway was removed: what this chat kept on the device goes too (how sent messages
     /// were made, the goal, messages waiting to send).
     func forgetLocalData() {
-        if let stableKey {
-            UserDefaults.standard.removeObject(forKey: "parts.\(stableKey)")
-            UserDefaults.standard.removeObject(forKey: "goal.\(stableKey)")
+        var keys: Set<String> = []
+        if let stableKey { keys.insert(stableKey) }
+        if let queueKey { keys.insert(queueKey) }
+        if let waitingChat {
+            keys.insert(waitingChat.key)
+            keys.insert(waitingChat.outboxKey)
+            keys.insert(waitingChat.rowKey)
+        }
+        ChatLocalData.forget(keys) { key in
+            FollowUpQueueStore.save([], key: key)
+            FollowUpQueueStore.saveOutbox([], key: key)
         }
         keptTurn = KeptTurn()
-        if let queueKey {
-            FollowUpQueueStore.save([], key: queueKey)
-            FollowUpQueueStore.saveOutbox([], key: queueKey)
-        }
         waitingChat = nil
     }
 

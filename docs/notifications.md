@@ -115,7 +115,9 @@ chat, and an older Hermes gets the command without a session, as before. `/app-w
   two gateways each tell theirs; scenes on the same gateway share its open chat (`VisibleChats`,
   `WindowGateways.visibleGateways`). A scene in the background shows nothing.
 - Removing a gateway from the app, or Stop Notifications on its detail page, sends `unregister`.
-  On every device a stop sticks (`PushShared.stopPush`, kept by gateway in the App Group, on the
+  Removing a gateway waits for it over the gateway's still-open connection before it forgets the
+  gateway and tears its workspace down; a stop sends it in the background because the gateway
+  stays. On every device a stop sticks (`PushShared.stopPush`, kept by gateway in the App Group, on the
   Mac in the app's own defaults): every check after it (the page's, the hourly one, a new push
   address, the gateway coming back, a relaunch, and on the Mac a read or the Dock's) asks
   `gatewayCheck`, which answers `stopped`, so this device never registers there on its own again,

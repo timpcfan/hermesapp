@@ -673,25 +673,48 @@ final class PushCenter {
     }
     #endif
 
-    /// The gateway was removed from the app: forget this device there too.
-    func forget(_ workspace: BotWorkspace) {
-        leave(workspace, removed: true)
+    /// The gateway was removed from the app: forget this device there too, while its connection can
+    /// still carry the last `unregister` (`AppModel.removeBot` waits for this before it tears the
+    /// workspace down).
+    func forget(_ workspace: BotWorkspace) async {
+        let deviceID = shared.deviceID
+        beginLeaving(workspace)
+        await shared.forget(appID: workspace.id) {
+            await Self.unregister(workspace, deviceID: deviceID)
+        }
+        finishLeaving(workspace, removed: true)
     }
 
     /// Stop Notifications on the gateway's page: this device leaves its push list, and the gateway
     /// stays in the app.
     func stopNotifications(from workspace: BotWorkspace) {
-        leave(workspace, removed: false)
+        let deviceID = shared.deviceID
+        beginLeaving(workspace)
+        // Its gateway stays in the app, so the request can go while the workspace lives; the stop
+        // holds even when it doesn't (`keepOff` asks again).
+        Task { await Self.unregister(workspace, deviceID: deviceID) }
+        shared.stopPush(appID: workspace.id)
+        finishLeaving(workspace, removed: false)
     }
 
-    private func leave(_ workspace: BotWorkspace, removed: Bool) {
-        let deviceID = shared.deviceID
+    /// The checks and work that stop before a gateway leaves, before its `unregister`.
+    private func beginLeaving(_ workspace: BotWorkspace) {
         checkAgainGenerations[workspace.id, default: 0] += 1
         checksAgain.removeValue(forKey: workspace.id)?.cancel()
         checkingAgain.remove(workspace.id)
-        if let roster = workspace.roster, roster.state.isOnline {
-            Task { _ = try? await AppPushClient { try await roster.request($0, $1) }.unregister(deviceID: deviceID) }
-        }
+    }
+
+    /// Sends the gateway's `unregister` over its live connection. A removal awaits it; a stop sends
+    /// it in the background.
+    private static func unregister(_ workspace: BotWorkspace, deviceID: String) async {
+        guard let roster = workspace.roster, roster.state.isOnline else { return }
+        let client = AppPushClient { try await roster.request($0, $1, timeout: .seconds(20)) }
+        _ = try? await client.unregister(deviceID: deviceID)
+    }
+
+    /// Everything else that changes here when a gateway leaves, once its `unregister` has gone when
+    /// the gateway is being removed.
+    private func finishLeaving(_ workspace: BotWorkspace, removed: Bool) {
         if removed {
             shared.forget(appID: workspace.id)
         } else {

@@ -53,6 +53,8 @@ struct BotEditorView: View {
 
     @State private var phase = Phase.idle
     @State private var confirmingDelete = false
+    @State private var isRemoving = false
+    @State private var removeError: String?
     @State private var showsSetupHelp = false
     /// The connection check in flight; Cancel stops it before anything is saved.
     @State private var submitTask: Task<Void, Never>?
@@ -102,7 +104,7 @@ struct BotEditorView: View {
     }
 
     private var canSubmit: Bool {
-        guard phase != .checking else { return false }
+        guard phase != .checking, !isRemoving else { return false }
         guard backendURL != nil else { return false }
 
         if access.method == .serviceToken,
@@ -249,14 +251,29 @@ struct BotEditorView: View {
                     Button("Remove Server", role: .destructive) {
                         confirmingDelete = true
                     }
+                    .disabled(isRemoving)
                 } footer: {
                     Text("Removes it from this device. Conversations stay on the server.")
                 }
                 .confirmationDialog("Remove \(bot.name)?", isPresented: $confirmingDelete, titleVisibility: .visible) {
                     Button("Remove", role: .destructive) {
-                        try? app.removeBot(bot.id)
-                        onDone()
+                        guard !isRemoving else { return }
+                        isRemoving = true
+                        Task {
+                            do {
+                                try await app.removeBot(bot.id)
+                                onDone()
+                            } catch {
+                                isRemoving = false
+                                removeError = error.localizedDescription
+                            }
+                        }
                     }
+                }
+                .alert("Couldn't Remove", isPresented: Binding(get: { removeError != nil }, set: { if !$0 { removeError = nil } })) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(removeError ?? "")
                 }
             }
         }

@@ -154,7 +154,7 @@ enum MacDebugDriver {
             case "unread", "read":
                 result = mark(argument, unread: parts[0] == "unread", in: workspace())
             case "remove":
-                result = remove(argument, in: app)
+                result = await remove(argument, in: app)
             case "stopnotifications":
                 result = stopNotifications(argument, in: app)
             case "setup":
@@ -236,7 +236,7 @@ enum MacDebugDriver {
 
     /// `remove gateway <name>`: what Remove does once its alert is confirmed. Only a gateway on
     /// this Mac, so a drive aimed at the shared Hermes Dev preferences can't remove a real one.
-    private static func remove(_ argument: String, in app: AppModel) -> String {
+    private static func remove(_ argument: String, in app: AppModel) async -> String {
         guard argument.hasPrefix("gateway ") else { return "remove needs gateway <name>" }
         let name = String(argument.dropFirst("gateway ".count))
         guard let bot = app.bots.first(where: { $0.name == name }) else { return "no gateway named that" }
@@ -244,7 +244,7 @@ enum MacDebugDriver {
             return "refused: not a gateway on this Mac"
         }
         do {
-            try app.removeBot(bot.id)
+            try await app.removeBot(bot.id)
             return "removed"
         } catch {
             return "failed: \((error as NSError).domain) \((error as NSError).code)"

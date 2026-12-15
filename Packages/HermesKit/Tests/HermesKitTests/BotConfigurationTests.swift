@@ -1087,6 +1087,94 @@ struct BotConfigurationTests {
             return
         }
     }
+
+    @Test func removingAGatewaysCredentialsRemovesEverySecretTheKeychainKeeps() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let bot = BotConfiguration(
+            id: id, name: "Home", baseURL: URL(string: "http://127.0.0.1:8642")!, accent: "gold",
+            backend: BackendLink(url: URL(string: "http://127.0.0.1:9119")!, signIn: .token),
+            access: GatewayAccess(method: .serviceToken, clientID: "access-client")
+        )
+        defer { fixture.tearDown([]) }
+        try fixture.store.save([bot], edited: bot)
+        try fixture.store.setAPIKey("key", for: id)
+        try fixture.store.setBackendCredential(.sessionToken("backend"), for: id)
+        try fixture.store.setAccessSecret("secret", for: id)
+        try fixture.store.setAccessSession(
+            AccessSession(cookies: ["CF_Authorization": "cookie"], expires: nil, email: nil, signedInAt: .now),
+            for: id
+        )
+
+        try fixture.store.removeCredentials(for: id)
+
+        for account in [id.uuidString, "\(id.uuidString).backend", "\(id.uuidString).access",
+                        "\(id.uuidString).access-session", "\(id.uuidString).destinations"] {
+            #expect(try fixture.keychain.string(for: account) == nil)
+        }
+    }
+
+    /// A secret that couldn't be deleted says so, and the API key is still there: the gateway stays
+    /// in the app, so removing it again can finish the job.
+    @Test func aFailedCredentialRemovalKeepsTheAPIKeyAndThrows() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let bot = BotConfiguration(
+            id: id, name: "Home", baseURL: URL(string: "http://127.0.0.1:8642")!, accent: "gold",
+            backend: BackendLink(url: URL(string: "http://127.0.0.1:9119")!, signIn: .token),
+            access: GatewayAccess(method: .serviceToken, clientID: "access-client")
+        )
+        defer { fixture.tearDown([]) }
+        try fixture.store.save([bot], edited: bot)
+        try fixture.store.setAPIKey("key", for: id)
+        try fixture.store.setBackendCredential(.sessionToken("backend"), for: id)
+        try fixture.store.setAccessSecret("secret", for: id)
+
+        fixture.fail { account, writing in
+            writing && account == "\(id.uuidString).access" ? errSecInteractionNotAllowed : nil
+        }
+        #expect(throws: KeychainStore.Failure.unexpectedStatus(errSecInteractionNotAllowed)) {
+            try fixture.store.removeCredentials(for: id)
+        }
+        #expect(try fixture.keychain.string(for: id.uuidString) == "key")
+        #expect(try fixture.keychain.string(for: "\(id.uuidString).access") == "secret")
+        #expect(try fixture.keychain.string(for: "\(id.uuidString).backend") == nil)
+    }
+
+    /// Once the Keychain answers again, removing the gateway's credentials finishes what the
+    /// failed attempt left behind: its API key stayed for this retry.
+    @Test func removingCredentialsAgainFinishesAfterAFailedAttempt() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let bot = BotConfiguration(
+            id: id, name: "Home", baseURL: URL(string: "http://127.0.0.1:8642")!, accent: "gold",
+            backend: BackendLink(url: URL(string: "http://127.0.0.1:9119")!, signIn: .token),
+            access: GatewayAccess(method: .serviceToken, clientID: "access-client")
+        )
+        defer { fixture.tearDown([]) }
+        try fixture.store.save([bot], edited: bot)
+        try fixture.store.setAPIKey("key", for: id)
+        try fixture.store.setBackendCredential(.sessionToken("backend"), for: id)
+        try fixture.store.setAccessSecret("secret", for: id)
+        try fixture.store.setAccessSession(
+            AccessSession(cookies: ["CF_Authorization": "cookie"], expires: nil, email: nil, signedInAt: .now),
+            for: id
+        )
+
+        fixture.fail { account, writing in
+            writing && account == "\(id.uuidString).access" ? errSecInteractionNotAllowed : nil
+        }
+        #expect(throws: KeychainStore.Failure.unexpectedStatus(errSecInteractionNotAllowed)) {
+            try fixture.store.removeCredentials(for: id)
+        }
+        fixture.fail(nil)
+        try fixture.store.removeCredentials(for: id)
+
+        for account in [id.uuidString, "\(id.uuidString).backend", "\(id.uuidString).access",
+                        "\(id.uuidString).access-session", "\(id.uuidString).destinations"] {
+            #expect(try fixture.keychain.string(for: account) == nil)
+        }
+    }
 }
 
 /// A Bot store on a Keychain whose reads and writes a test can make fail, as a locked or refusing

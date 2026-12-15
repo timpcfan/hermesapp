@@ -936,14 +936,23 @@ public struct BotStore: Sendable {
         try keychain.setString(key, for: bot.uuidString)
     }
 
-    /// Forgets the key, the access gateway's secret and session, and where they could go.
+    /// Forgets everything the Keychain keeps for a removed gateway: its Bot Mode sign-in, its key,
+    /// the access gateway's secret and session, and where they could go. Throws when any of them
+    /// can't be deleted: the caller keeps the gateway so removal can be tried again.
+    public func removeCredentials(for bot: BotConfiguration.ID) throws {
+        try setBackendCredential(nil, for: bot)
+        try removeAPIKey(for: bot)
+    }
+
+    /// Forgets the key, the access gateway's secret and session, and where they could go. The API
+    /// key goes last: if deleting another secret fails, the key is still there for a retry.
     public func removeAPIKey(for bot: BotConfiguration.ID) throws {
         verified.set(nil, for: bot)
         refused.forget(bot)
+        try keychain.removeValue(for: "\(bot.uuidString).access-session")
+        try keychain.removeValue(for: "\(bot.uuidString).access")
+        try keychain.removeValue(for: "\(bot.uuidString).destinations")
         try keychain.removeValue(for: bot.uuidString)
-        try? keychain.removeValue(for: "\(bot.uuidString).access")
-        try? keychain.removeValue(for: "\(bot.uuidString).access-session")
-        try? keychain.removeValue(for: "\(bot.uuidString).destinations")
     }
 
     /// Removes only the legacy API server key (`<id>`) and re-pins `<id>.destinations`,

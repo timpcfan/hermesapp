@@ -3,8 +3,8 @@ import Foundation
 /// The web data stores of gateways removed from this device, waiting to be deleted
 /// (`docs/connecting-and-voice.md` §7). WebKit deletes a store safely only once no web view uses it,
 /// and deleting one under a live web view crashed the app, so a removed gateway's stores (its
-/// Preview's and its in-app browser's) are written down here and deleted at the next launch, before
-/// any web view is made, one at a time.
+/// Preview's, its in-app browser's and the official Server Web App's) are written down here and
+/// deleted at the next launch, before any web view is made, one at a time.
 @MainActor
 public final class RetiredWebStores {
     private let defaults: UserDefaults

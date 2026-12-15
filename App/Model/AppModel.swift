@@ -613,24 +613,48 @@ final class AppModel {
         workspaces[bot.id]?.update(bot: bot, apiKey: nil, keyChanged: true)
     }
 
-    func removeBot(_ botID: UUID) throws {
+    func removeBot(_ botID: UUID) async throws {
+        guard let index = bots.firstIndex(where: { $0.id == botID }) else { return }
+        let certificate = bots[index].access?.clientCertificate?.fingerprint
         var updated = bots
-        let certificate = bots.first { $0.id == botID }?.access?.clientCertificate?.fingerprint
-        updated.removeAll { $0.id == botID }
+        updated.remove(at: index)
         try store.save(updated)
-        try? store.removeAPIKey(for: botID)
-        try? store.setBackendCredential(nil, for: botID)
-        GatewayAccessRegistry.shared.forget(botID)
+        do {
+            try store.removeCredentials(for: botID)
+        } catch {
+            // The gateway stays in the app: put its record back, so removing it again can finish
+            // the job instead of claiming credentials that may still be in the Keychain are gone.
+            try? store.save(bots)
+            throw error
+        }
         // Its pages close before anything else touches the gateway's stores.
-        workspaces[botID]?.closeWebViews()
-        #if HERMES_PUSH
-        if let workspace = workspaces[botID] { PushCenter.shared.forget(workspace) }
+        let workspace = workspaces[botID]
+        workspace?.closeWebViews()
+        // Take it out of the app before awaiting its last `unregister`: an edit or another removal
+        // meanwhile works from `bots` without it, so it can't put the removed record back or lose
+        // what changed, and its windows leave it at once. The local workspace stays alive for the
+        // cleanup after the request.
+        bots = updated
+        workspaces[botID] = nil
+        #if os(iOS)
+        share.writeSnapshot()
         #endif
-        workspaces[botID]?.forgetLocalData()
-        workspaces[botID]?.plugins.forget()
-        workspaces[botID]?.pluginHub.forget()
-        workspaces[botID]?.tearDown()
-        workspaces[botID]?.imageStore.removeAll()
+        releaseCertificate(certificate)
+        keptConnected.remove(botID)
+        updateWindows { $0.remove(gateway: botID, fallback: bots.first?.id) }
+        // Its widget key leaves over the same connection the `unregister` needs, before teardown.
+        workspace?.widgets.forgetDevice()
+        #if HERMES_PUSH
+        if let workspace { await PushCenter.shared.forget(workspace) }
+        #endif
+        // Cut the connection before clearing what its chats kept: while the `unregister` was on
+        // its way, a turn or a reply could still write them back.
+        workspace?.tearDown()
+        workspace?.forgetLocalData()
+        GatewayAccessRegistry.shared.forget(botID)
+        workspace?.plugins.forget()
+        workspace?.pluginHub.forget()
+        workspace?.imageStore.removeAll()
         TranscriptCache.removeAll(gateway: botID)
         KeptTurns().removeAll(gateway: botID)
         RosterCache.remove(botID)
@@ -642,21 +666,13 @@ final class AppModel {
         for key in UserDefaults.standard.dictionaryRepresentation().keys where inspectorKeys.contains(where: key.hasPrefix) {
             UserDefaults.standard.removeObject(forKey: key)
         }
-        // Its Preview pages' cookies and storage, and the in-app browser's sign-ins on it
-        // (`docs/web.md` §6.5), go at the next launch: deleting a store under a web view that
-        // still uses it crashes WebKit, and a page on screen lets its web view go only later.
-        retiredWebStores.retire([botID] + [BrowserController.retireStore(gateway: botID)].compactMap { $0 })
-        workspaces[botID] = nil
-        bots = updated
-        #if os(iOS)
-        share.writeSnapshot()
-        #endif
-        releaseCertificate(certificate)
+        // Its Preview pages' cookies and storage, the in-app browser's sign-ins on it and the
+        // official Server Web App's store (`docs/web.md` §6.5) go at the next launch: deleting a
+        // store under a web view that still uses it crashes WebKit, and a page on screen lets its
+        // web view go only later.
+        retiredWebStores.retire(GatewayWebStores.retire(gateway: botID))
         UserDefaults.standard.removeObject(forKey: "model.\(botID.uuidString)")
         UserDefaults.standard.removeObject(forKey: "effort.\(botID.uuidString)")
-        // Windows on it go to the first gateway left.
-        keptConnected.remove(botID)
-        updateWindows { $0.remove(gateway: botID, fallback: bots.first?.id) }
     }
 
     /// Deletes the stores removed gateways left behind (`docs/connecting-and-voice.md` §7), at
@@ -672,8 +688,7 @@ final class AppModel {
         let logs = false
         #endif
         guard logs || !retiredWebStores.pending.isEmpty else { return }
-        var inUse = Set(bots.map(\.id))
-        inUse.formUnion(bots.compactMap { BrowserController.madeStoreID(gateway: $0.id) })
+        let inUse = GatewayWebStores.inUse(gateways: bots.map(\.id))
         webStoreSweep = Task { [retiredWebStores] in
             // WebKit's class methods for stores answer on its main run loop, which only exists once
             // WebKit has started in this process: before that, they crash on a background thread

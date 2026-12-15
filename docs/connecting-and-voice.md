@@ -246,11 +246,17 @@ The sheet also explains how to turn the API server on: a snippet for `~/.hermes/
   gateway keeps trying: its checks, the app coming to the front and the device unlocking read it
   again (`BotStore.needsAnotherRead`). The refusal is logged as its OSStatus alone, in the
   connection log.
-- Removing a gateway deletes its key, its Bot Mode credential, its cached transcripts and sent
-  images, its Inspector tabs and its web data on this device. Its chats stay on the gateway.
-- Its web data (the Preview's cookies and storage, and the in-app browser's sign-ins) goes at the
-  app's next launch. Removing the gateway closes its pages first and writes their two stores down
-  (`RetiredWebStores`, kept in `UserDefaults`). At the next launch the app deletes each one in
+- Removing a gateway deletes its key, its Bot Mode credential, its access secret and sign-in
+  session, its cached transcripts and sent images, its Inspector tabs, its chats' local data and
+  its web data on this device. That local data is cleared for every chat the gateway listed, not
+  only those opened this launch, and for its Bot Chats: goals, message parts, Up Next queues and
+  outboxes (`ChatLocalData`). It waits for the device's last `unregister` while the gateway's
+  connection is still open before its workspace closes. If the list or the Keychain can't be
+  written, the removal fails and the gateway stays in the app. Its chats stay on the gateway.
+- Its web data (the Preview's cookies and storage, the in-app browser's sign-ins, and the official
+  Server Web App's store: `GatewayWebStores`) goes at the app's next launch. Removing the gateway
+  closes its chat pages and writes their three stores down (`RetiredWebStores`, kept in
+  `UserDefaults`). At the next launch the app deletes each one in
   turn, awaited on the main actor, and never a store a current gateway uses, so no web view can be
   using it: a store deleted under a web view that still uses it crashes WebKit, and a page on
   screen lets its web view go only after the screen changes. With nothing waiting, launch doesn't

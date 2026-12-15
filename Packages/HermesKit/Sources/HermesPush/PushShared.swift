@@ -238,6 +238,15 @@ public final class PushShared: @unchecked Sendable {
         countableLists[appID.uuidString] = nil
     }
 
+    /// The gateway was removed and this device still has to leave its push list: the unregister goes
+    /// first, while the gateway's connection can still carry it, and only then is the gateway
+    /// forgotten here (`PushCenter.forget` awaits this before it tears the connection down).
+    @MainActor
+    public func forget(appID: UUID, after unregister: @MainActor () async -> Void) async {
+        await unregister()
+        forget(appID: appID)
+    }
+
     // MARK: Badge
 
     private var openCounts: [String: OpenCount] {

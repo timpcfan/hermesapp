@@ -180,9 +180,10 @@ public struct KeychainStore: Sendable {
     }
 
     public func removeValue(for account: String) throws {
+        // A delete is a write to the Keychain, and a locked or refusing one can turn it down too.
         if let status = fault?(account, true) {
-            if status == errSecItemNotFound { return }
-            throw Failure.unexpectedStatus(status)
+            guard status == errSecItemNotFound else { throw Failure.unexpectedStatus(status) }
+            return
         }
         #if os(macOS)
         let acceptable: Set<OSStatus> = [errSecSuccess, errSecItemNotFound, errSecMissingEntitlement]
