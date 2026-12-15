@@ -518,7 +518,7 @@ final class TalkSession: Identifiable, TalkDisplay {
                 self.activateTalkLease(backend)
             },
             realtimeOffered: { [weak self] backend in
-                guard let self else { return false }
+                guard self != nil else { return false }
                 return await Self.realtimeOffered(backend)
             },
             takeAudio: { [weak self] in

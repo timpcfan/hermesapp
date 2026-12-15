@@ -129,7 +129,7 @@ nonisolated enum MarkdownCache {
         MarkdownCache.clearStreams()
     }
     #else
-    private static let memoryPressureSource: DispatchSourceMemoryPressure = {
+    private static let memoryPressureSource: any DispatchSourceMemoryPressure = {
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical], queue: DispatchQueue.global(qos: .utility))
         source.setEventHandler { MarkdownCache.clearStreams() }
