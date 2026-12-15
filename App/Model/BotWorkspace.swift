@@ -2834,7 +2834,9 @@ final class BotWorkspace: Identifiable {
             profileModelLoadTokens[profile] = nil
         }
         guard let roster, roster.isConnected else {
-            profileModelOptionsError[profile] = BackendCapabilities.Failure.needsSignIn(domain: .models).localizedDescription
+            profileModelOptionsError[profile] = self.roster?.isSignInRequired == true
+                ? BackendCapabilities.Failure.needsSignIn(domain: .models).localizedDescription
+                : String(localized: "\(bot.name) isn't connected.")
             return
         }
         let token = UUID()

@@ -193,9 +193,10 @@ public actor BackendClient {
         authCoordinator: BackendAuthCoordinator = BackendAuthCoordinator(),
         onCredentialChange: (@Sendable (BackendCredential) -> Void)? = nil
     ) {
+        let resolvedSignInMode = signInMode ?? Self.inferredSignInMode(baseURL: baseURL, credential: credential)
         self.baseURL = baseURL
-        self.signInMode = signInMode ?? Self.inferredSignInMode(baseURL: baseURL, credential: credential)
-        self.rereadsSessionToken = rereadsSessionToken ?? (signInMode == .automatic && Self.isLoopbackURL(baseURL))
+        self.signInMode = resolvedSignInMode
+        self.rereadsSessionToken = rereadsSessionToken ?? (resolvedSignInMode == .automatic && Self.isLoopbackURL(baseURL))
         self.credential = credential
         self.authCoordinator = authCoordinator
         self.onCredentialChange = onCredentialChange
@@ -204,6 +205,8 @@ public actor BackendClient {
 
     private static func inferredSignInMode(baseURL: URL, credential: BackendCredential?) -> BackendLink.SignIn {
         if case .cookies? = credential { return .password }
+        // A stored session token is a pasted Token link unless the link says Automatic.
+        if case .sessionToken? = credential { return .token }
         return isLoopbackURL(baseURL) ? .automatic : .token
     }
 

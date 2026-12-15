@@ -335,11 +335,13 @@ struct AppBehaviorProbeTests {
         }
 
         struct BotConfigurationProbe {
+            var name: String = "Mac"
             var profileName: String? = "default"
         }
 
         final class RosterProbe {
             var isConnected = true
+            var isSignInRequired = false
             var handler: ((String, [String: JSONValue], Duration) async throws -> JSONValue)?
 
             func request(_ method: String, _ params: [String: JSONValue], timeout: Duration) async throws -> JSONValue {
@@ -453,8 +455,24 @@ struct AppBehaviorProbeTests {
         }
         offlineSemaphore.wait()
         precondition(
-            offlineProbe.profileModelOptionsError["alt"] != nil,
-            "offline foreign profile stayed silent"
+            offlineProbe.profileModelOptionsError["alt"] == "Mac isn't connected.",
+            "offline foreign profile showed wrong error: \(String(describing: offlineProbe.profileModelOptionsError))"
+        )
+
+        let signInProbe = ModelOptionsProbe()
+        let signInRoster = RosterProbe()
+        signInRoster.isConnected = false
+        signInRoster.isSignInRequired = true
+        signInProbe.roster = signInRoster
+        let signInSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            await signInProbe.loadModelOptions(for: "alt")
+            signInSemaphore.signal()
+        }
+        signInSemaphore.wait()
+        precondition(
+            signInProbe.profileModelOptionsError["alt"] == "Sign in required",
+            "sign-in-required foreign profile showed wrong error: \(String(describing: signInProbe.profileModelOptionsError))"
         )
 
         let raceProbe = ModelOptionsProbe()

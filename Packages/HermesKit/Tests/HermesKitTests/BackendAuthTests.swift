@@ -421,8 +421,8 @@ struct BackendAuthTests {
         #expect(passwordStartPageHits.withLock { $0 } == 0)
     }
 
-    /// A pasted session token stops at the first refusal even when the client's sign-in mode is
-    /// inferred from a loopback address: only an explicit Automatic link re-reads the start page.
+    /// A pasted session token without an explicit sign-in mode is inferred as a Token link, even
+    /// on loopback, so it stops at the first refusal and never reads the start page.
     @Test func pastedTokenWithoutExplicitSignInModeStopsAtTheFirstRefusal() async throws {
         let host = "127.0.0.26"
         defer { StubProtocol.removeRoute(host) }
@@ -440,6 +440,7 @@ struct BackendAuthTests {
             return .init(status: 401, body: Data(#"{"error":"unauthenticated"}"#.utf8))
         }
 
+        #expect(client.signInMode == .token)
         await #expect(throws: BackendClient.Failure.unauthorized) {
             _ = try await client.skills()
         }
@@ -452,5 +453,35 @@ struct BackendAuthTests {
             _ = try await client.skills()
         }
         #expect(apiHits.withLock { $0 } == 1)
+    }
+
+    /// A loopback client with no credential infers Automatic sign-in, and its re-read gate follows
+    /// that inferred mode: a 401 after a token is set reads the start page once and retries.
+    @Test func inferredAutomaticLoopbackClientRereadsSessionToken() async throws {
+        let host = "127.0.0.27"
+        defer { StubProtocol.removeRoute(host) }
+
+        let startPageHits = Mutex(0)
+        let apiHits = Mutex(0)
+        let client = makeClient(host: host, credential: nil, signInMode: nil) { request in
+            let path = request.url?.path() ?? ""
+            if path == "/" || path.isEmpty {
+                startPageHits.withLock { $0 += 1 }
+                let html = #"<html><script>window.__HERMES_SESSION_TOKEN__="inferred-token";</script></html>"#
+                return .init(status: 200, headers: ["Content-Type": "text/html"], body: Data(html.utf8))
+            }
+            apiHits.withLock { $0 += 1 }
+            if request.value(forHTTPHeaderField: "X-Hermes-Session-Token") == "inferred-token" {
+                return .init(status: 200, body: Data("[]".utf8))
+            }
+            return .init(status: 401, body: Data(#"{"error":"unauthenticated"}"#.utf8))
+        }
+
+        #expect(client.signInMode == .automatic)
+        await client.useSessionToken("stale-token")
+        _ = try await client.skills()
+        #expect(startPageHits.withLock { $0 } == 1)
+        #expect(apiHits.withLock { $0 } == 2)
+        #expect(await client.credential == .sessionToken("inferred-token"))
     }
 }
