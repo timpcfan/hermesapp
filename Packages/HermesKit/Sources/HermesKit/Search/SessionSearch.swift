@@ -240,99 +240,17 @@ public enum SessionSearch {
         results.filter { !$0.isToolOutput }
     }
 
-    /// The Bots an All or Bots search looks in (`docs/search.md` §2): the roster's visible Bots
-    /// except the gateway's own profile, once each in roster order. A home with no other Bot has
-    /// nothing for the Bots filter to search.
-    public static func botProfiles(in bots: [BotProfile], home: String?) -> [BotProfile] {
-        var seen = Set<String>()
-        return bots.filter { bot in
-            !bot.name.isEmpty
+    /// The Bot the Bots filter searches (`docs/search.md` §2): `profile` must be one of `bots`
+    /// (the roster's visible Bots) and not the gateway's own profile or a default Bot. Nil for the
+    /// home profile, a hidden Bot, or a profile the list doesn't offer, so the chip stays out of
+    /// those and never falls back to another profile.
+    public static func botProfile(named profile: String?, in bots: [BotProfile], home: String?) -> BotProfile? {
+        guard let profile, !profile.isEmpty else { return nil }
+        return bots.first { bot in
+            bot.name == profile
                 && !bot.isDefault
                 && !ProfileRows.isHome(bot.name, isDefault: bot.isDefault, home: home)
-                && seen.insert(bot.name).inserted
         }
-    }
-
-    /// One search per Bot in parallel (`docs/search.md` §2), keeping each Bot's name beside its
-    /// results. A Bot that fails is left out when another answers; when every Bot fails the first
-    /// error is thrown, so a failed search never looks like an empty one. Cancellation is always
-    /// thrown, never turned into an empty result.
-    public static func searchBots(
-        _ bots: [BotProfile],
-        using search: @escaping @Sendable (String) async throws -> [SessionSearchResult]
-    ) async throws -> [(bot: String, results: [SessionSearchResult])] {
-        let found = try await searchInParallel(bots.map(\.name), using: search)
-        return found.map { (bot: $0.source, results: $0.results) }
-    }
-
-    /// All's search (`docs/search.md` §2): the gateway's own profile and every visible Bot, in
-    /// parallel. Each source that answers is kept; a source that fails is left out while another
-    /// answers, and the first error is thrown only when every source fails, so a failed search never
-    /// looks like an empty one. Cancellation is always thrown, never turned into an empty result.
-    public static func searchAll(
-        home: @escaping @Sendable () async throws -> [SessionSearchResult],
-        bots: [BotProfile],
-        botSearch: @escaping @Sendable (String) async throws -> [SessionSearchResult]
-    ) async throws -> [(bot: String?, results: [SessionSearchResult])] {
-        enum Source: Sendable {
-            case home
-            case bot(String)
-        }
-        let sources: [Source] = [.home] + bots.map { .bot($0.name) }
-        let found = try await searchInParallel(sources) { source in
-            switch source {
-            case .home: try await home()
-            case .bot(let name): try await botSearch(name)
-            }
-        }
-        return found.map { item in
-            switch item.source {
-            case .home: (bot: nil, results: item.results)
-            case .bot(let name): (bot: name, results: item.results)
-            }
-        }
-    }
-
-    /// One search per source in parallel, keeping each source beside its results. A source that
-    /// fails is left out when another answers; when every source fails the first error is thrown.
-    /// Cancellation is always thrown, never turned into an empty result.
-    private static func searchInParallel<Source: Sendable>(
-        _ sources: [Source],
-        using search: @escaping @Sendable (Source) async throws -> [SessionSearchResult]
-    ) async throws -> [(source: Source, results: [SessionSearchResult])] {
-        try Task.checkCancellation()
-        guard !sources.isEmpty else { return [] }
-        let found = try await withThrowingTaskGroup(of: (Source, Result<[SessionSearchResult], any Error>).self) { group in
-            for source in sources {
-                group.addTask {
-                    do {
-                        try Task.checkCancellation()
-                        let results = try await search(source)
-                        try Task.checkCancellation()
-                        return (source, .success(results))
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        if Task.isCancelled { throw CancellationError() }
-                        return (source, .failure(error))
-                    }
-                }
-            }
-            var found: [(Source, [SessionSearchResult])] = []
-            var firstFailure: (any Error)?
-            for try await (source, result) in group {
-                switch result {
-                case .success(let results):
-                    found.append((source, results))
-                case .failure(let error):
-                    if firstFailure == nil { firstFailure = error }
-                }
-            }
-            try Task.checkCancellation()
-            if found.isEmpty, let firstFailure { throw firstFailure }
-            return found
-        }
-        return found.map { (source: $0.0, results: $0.1) }
     }
 
     /// Chats whose title matches every word of `query` (prefix match, case and diacritics

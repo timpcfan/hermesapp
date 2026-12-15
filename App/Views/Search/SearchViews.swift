@@ -69,10 +69,11 @@ struct SearchChips: View {
 
     private var filters: [ChatSearch.Filter] {
         let home = workspace.bot.profileName
-        let bots = workspace.roster.map { SessionSearch.botProfiles(in: $0.visibleBots, home: home) } ?? []
+        let bots = workspace.roster?.visibleBots ?? []
+        let canSearchBots = SessionSearch.botProfile(named: workspace.selectedProfile, in: bots, home: home) != nil
         return ChatSearch.Filter.allCases.filter { filter in
             switch filter {
-            case .bots: !bots.isEmpty
+            case .bots: canSearchBots
             default: true
             }
         }
