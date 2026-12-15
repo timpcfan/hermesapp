@@ -193,10 +193,9 @@ public actor BackendClient {
         authCoordinator: BackendAuthCoordinator = BackendAuthCoordinator(),
         onCredentialChange: (@Sendable (BackendCredential) -> Void)? = nil
     ) {
-        let resolvedSignInMode = signInMode ?? Self.inferredSignInMode(baseURL: baseURL, credential: credential)
         self.baseURL = baseURL
-        self.signInMode = resolvedSignInMode
-        self.rereadsSessionToken = rereadsSessionToken ?? (resolvedSignInMode == .automatic && Self.isLoopbackURL(baseURL))
+        self.signInMode = signInMode ?? Self.inferredSignInMode(baseURL: baseURL, credential: credential)
+        self.rereadsSessionToken = rereadsSessionToken ?? (signInMode == .automatic && Self.isLoopbackURL(baseURL))
         self.credential = credential
         self.authCoordinator = authCoordinator
         self.onCredentialChange = onCredentialChange
