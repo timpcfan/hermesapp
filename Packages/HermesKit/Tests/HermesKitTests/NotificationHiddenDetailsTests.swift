@@ -79,6 +79,8 @@ import UserNotifications
         #expect(content.subtitle.isEmpty)
         #expect(content.body == "Needs your OK on Home Server")
         #expect(!content.body.contains("rm -rf"))
+        // The category stays per gateway slot for its hidden-preview placeholder; the actions it
+        // carries are dropped when it's registered with Show Message Text off.
         #expect(content.categoryIdentifier == "APPROVAL.2")
     }
 
@@ -183,6 +185,40 @@ import UserNotifications
         #expect(next.isEmpty)
     }
 
+    @Test func hiddenDetailsRegisterCategoriesWithoutActions() {
+        let slots = [2: "Home Server"]
+        let localQuestion = ["QUESTION.local.q1": ["Postgres", "SQLite"]]
+        let hidden = NotificationCatalog.categories(
+            slots: slots, questionChoices: localQuestion, showDetails: .never
+        )
+        for identifier in [
+            "APPROVAL.2", "QUESTION.2", "REPLY.2", "MESSAGE.2", "TASK.2", "MEMORY.2",
+            "CARD.2", "BOARD.2", "QUESTION.local.q1",
+        ] {
+            let category = hidden.first { $0.identifier == identifier }
+            #expect(category != nil, "Missing \(identifier)")
+            #expect(category?.actions.isEmpty == true, "\(identifier) still offers actions")
+        }
+        #if os(iOS)
+        // The slot categories stay for a locked phone's hidden preview, which names the gateway.
+        #expect(hidden.first { $0.identifier == "APPROVAL.2" }?.hiddenPreviewsBodyPlaceholder
+            == "Needs your OK on Home Server")
+        #endif
+
+        let shown = NotificationCatalog.categories(
+            slots: slots, questionChoices: localQuestion, showDetails: .always
+        )
+        #expect(shown.first { $0.identifier == "APPROVAL.2" }?.actions.map(\.identifier)
+            == ["approval.once", "approval.deny", "approval.more"])
+        #expect(shown.first { $0.identifier == "MEMORY.2" }?.actions.map(\.identifier)
+            == ["memory.save", "memory.dontsave"])
+        #expect(shown.first { $0.identifier == "QUESTION.local.q1" }?.actions.map(\.identifier)
+            == ["question.choice.0", "question.choice.1", "reply"])
+        // With Show Previews at When Unlocked the text appears once unlocked, so actions stay.
+        let unlocked = NotificationCatalog.categories(showDetails: .unlocked)
+        #expect(unlocked.first { $0.identifier == "APPROVAL" }?.actions.count == 3)
+    }
+
     @Test func showedRequiresDetailsThatWereActuallyDisplayed() {
         let approval = Self.venueApproval()
         let shownHidden = NoticePresentation(approval, gatewayName: "Home Server", slot: 2, showDetails: .never)
@@ -205,5 +241,12 @@ import UserNotifications
         let visibleQuestion = NoticePresentation(question, gatewayName: "Home Server", slot: 2, showDetails: .always)
         #expect(visibleQuestion.matchesShownBody(visibleQuestion.body))
         #expect(!visibleQuestion.matchesShownBody("Open Hermes to answer."))
+
+        for notice in [Self.memorySave(), Self.card()] {
+            let hidden = NoticePresentation(notice, gatewayName: "Home Server", slot: 2, showDetails: .never)
+            #expect(!hidden.matchesShownBody(hidden.body))
+            let visible = NoticePresentation(notice, gatewayName: "Home Server", slot: 2, showDetails: .always)
+            #expect(visible.matchesShownBody(visible.body))
+        }
     }
 }

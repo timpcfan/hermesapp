@@ -709,11 +709,12 @@ Rules:
   categories and their slots (`notificationExpanded`: the command, Hermes's description of the risk,
   how long is left; a question; a card's question; with Show Message Text off only the kind and the
   gateway, and no actions), and `HermesWidgets` for the Live Activity.
-- Categories are registered at launch and whenever the gateways change (`NotificationCatalog`):
-  `APPROVAL`, `QUESTION`, `REPLY`, `MESSAGE`, `TASK`, `OPEN`, `PASSWORD`, `MEMORY`, `CARD` and
-  `BOARD`, each also once per gateway slot. A question's choices change per request: the payload
-  carries them and the content extension sets them as the expanded notification's actions
-  (`extensionContext.notificationActions`) when text is shown; with text hidden it sets none.
+- Categories are registered at launch, whenever the gateways change and when Show Message Text
+  changes (`NotificationCatalog`): `APPROVAL`, `QUESTION`, `REPLY`, `MESSAGE`, `TASK`, `OPEN`,
+  `PASSWORD`, `MEMORY`, `CARD` and `BOARD`, each also once per gateway slot. With text hidden they
+  carry no actions, so no quick approval or choice is offered anywhere; a question's choices change
+  per request: the payload carries them and the content extension sets them as the expanded
+  notification's actions (`extensionContext.notificationActions`) when text is shown.
 - Mac: the same categories, without hidden-preview text. A local question with choices gets its own
   category (`QUESTION.local.<id>`). Banners show the first action and an Options menu
   (`macNotification`).

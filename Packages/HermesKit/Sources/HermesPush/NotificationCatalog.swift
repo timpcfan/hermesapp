@@ -89,24 +89,33 @@ public enum NotificationCatalog {
         }
     }
 
-    /// Every category: the base set plus one set per named gateway slot (`slot → name`).
-    public static func categories(slots: [Int: String] = [:], questionChoices: [String: [String]] = [:]) -> Set<UNNotificationCategory> {
+    /// Every category: the base set plus one set per named gateway slot (`slot → name`). With
+    /// Show Message Text off (`showDetails` `.never`) none carries actions: a hidden notice offers
+    /// no quick approval or choice, also where no content extension draws its view.
+    public static func categories(
+        slots: [Int: String] = [:], questionChoices: [String: [String]] = [:],
+        showDetails: PushPreferences.ShowDetails = .always
+    ) -> Set<UNNotificationCategory> {
         var all = Set<UNNotificationCategory>()
+        let includingActions = showDetails != .never
         for category in Category.allCases {
-            all.insert(make(category, identifier: category.rawValue, gateway: nil))
+            all.insert(make(category, identifier: category.rawValue, gateway: nil, includingActions: includingActions))
             for (slot, name) in slots where slot < slotCount {
-                all.insert(make(category, identifier: category.identifier(slot: slot), gateway: name))
+                all.insert(make(category, identifier: category.identifier(slot: slot), gateway: name, includingActions: includingActions))
             }
         }
         // Mac: local questions carry their choices as a category of their own.
         for (identifier, choices) in questionChoices {
-            all.insert(make(.question, identifier: identifier, gateway: nil, choices: choices))
+            all.insert(make(.question, identifier: identifier, gateway: nil, choices: choices, includingActions: includingActions))
         }
         return all
     }
 
-    static func make(_ category: Category, identifier: String, gateway: String?, choices: [String] = []) -> UNNotificationCategory {
-        let actions = actions(for: category, choices: choices)
+    static func make(
+        _ category: Category, identifier: String, gateway: String?, choices: [String] = [],
+        includingActions: Bool = true
+    ) -> UNNotificationCategory {
+        let actions = includingActions ? actions(for: category, choices: choices) : []
         #if os(iOS)
         return UNNotificationCategory(
             identifier: identifier, actions: actions, intentIdentifiers: [],

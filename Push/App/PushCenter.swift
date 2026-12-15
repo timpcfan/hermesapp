@@ -61,6 +61,11 @@ final class PushCenter {
         didSet {
             guard preferences != oldValue else { return }
             shared.preferences = preferences
+            #if os(iOS)
+            // Show Message Text decides the categories' actions too: a hidden notice offers none,
+            // also where the content extension doesn't draw its view (`docs/notifications.md` §2).
+            if preferences.showDetails != oldValue.showDetails { registerCategories() }
+            #endif
             schedulePreferenceSync()
         }
     }
@@ -735,8 +740,14 @@ final class PushCenter {
         for gateway in shared.gateways.values {
             if let slot = gateway.slot { slots[slot] = gateway.name }
         }
+        #if os(iOS)
+        let showDetails = preferences.showDetails
+        #else
+        // Show Message Text is iPhone and iPad only: the Mac's notices always show their request.
+        let showDetails = PushPreferences.ShowDetails.always
+        #endif
         UNUserNotificationCenter.current().setNotificationCategories(
-            NotificationCatalog.categories(slots: slots, questionChoices: questionChoices)
+            NotificationCatalog.categories(slots: slots, questionChoices: questionChoices, showDetails: showDetails)
         )
     }
 
