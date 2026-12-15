@@ -138,7 +138,7 @@ struct StreamingParseTests {
         #expect(stream.continues("- a\n- b\n\n- c\n\nThen more, and more."))
     }
 
-    /// A "~~~" fence isn't counted, so once one appears nothing after it is cut.
+    /// A "~~~" fence is tracked like a backtick one: no cut inside it, and cuts resume after it.
     @Test func aTildeFenceStopsTheCuts() {
         let text = "Intro.\n\nMore intro.\n\n~~~\ncode\n\nstill code\n~~~\n\nAfter.\n\nMore"
         var stream = MarkdownDocument.Stream()
@@ -147,7 +147,8 @@ struct StreamingParseTests {
             prefix.append(character)
             #expect(stream.blocks(for: prefix) == MarkdownDocument(parsing: prefix).blocks)
         }
-        #expect(stream.parsedLength == "Intro.\n\n".utf8.count)
+        #expect(stream.parsedLength == "Intro.\n\nMore intro.\n\n~~~\ncode\n\nstill code\n~~~\n\nAfter.\n\n".utf8.count)
+        #expect(stream.continues(text + " after."))
     }
 
     // MARK: Code

@@ -283,25 +283,36 @@ final class DrawnBlockRenderer: NSObject, WKNavigationDelegate {
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-        loaded?.resume(returning: true)
-        loaded = nil
+        guard webView === web else { return }
+        finishLoad(true)
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: any Error) {
-        loaded?.resume(returning: false)
-        loaded = nil
+        guard webView === web else { return }
+        finishLoad(false)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: any Error) {
-        loaded?.resume(returning: false)
-        loaded = nil
+        guard webView === web else { return }
+        finishLoad(false)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        guard webView === web else { return }
+        // A load waiting on the dead process has to finish, or every drawing waits forever.
+        finishLoad(false)
         // Made again for the next drawing.
         self.web = nil
         page = nil
         libraries = []
+    }
+
+    /// Answers a page load still waiting exactly once.
+    private func finishLoad(_ finished: Bool) {
+        expectsLoad = false
+        guard let continuation = loaded else { return }
+        loaded = nil
+        continuation.resume(returning: finished)
     }
 
     /// `NSCache` wants an object for a key.

@@ -712,10 +712,15 @@ code with syntax colours, a language label and Copy, horizontal rules, and image
   [commands-and-references.md](commands-and-references.md) §3).
 - **Streaming**: finished paragraphs are parsed once and kept (`MarkdownDocument.Stream`), and the
   search for the next safe cut carries on from where it stopped, so an update parses only the text
-  after the last safe cut and never scans the finished part again. A code block still arriving
-  keeps its finished lines tinted (`CodeHighlighter.Stream`) and tints only new ones. Both give
+  after the last safe cut and never scans the finished part again. Fences follow CommonMark by
+  marker, run length and trailing text (backtick or tilde, a shorter or longer run, or a ``` inside
+  code never ends another fence), and a closed fence lets cuts resume; part of an open fenced code
+  block still arriving keeps its finished lines parsed instead of parsing the whole block again on
+  each update. A code block still arriving keeps its finished lines tinted
+  (`CodeHighlighter.Stream`) and tints only new ones. Both give
   exactly what parsing the whole text gives. An opened bold or code span is shown closed until its
-  closer arrives, so raw `**` and backticks never flash. New words fade in along the line, a
+  closer arrives, so raw `**` and backticks never flash; the code state follows the same fences, so
+  a ``` inside code doesn't change it. New words fade in along the line, a
   little behind the stream; blocks such as lists and tables fade in as they arrive. The words'
   fade moves with each redraw, never frame by frame, and once the words pause the rest of it goes
   in three short steps (`StreamingFade`); words that come after a pause fade in on their own and
@@ -731,6 +736,9 @@ code with syntax colours, a language label and Copy, horizontal rules, and image
   once.
 - **Caching**: finished replies are parsed off the main thread when a transcript arrives
   (`MarkdownCache`), so opening a chat or scrolling back doesn't parse on the main thread.
+  Streaming parsers are kept in one byte budget across replies and code blocks, dropped on a
+  memory warning or pressure, and removed when their reply or code block finishes; every cache is
+  charged in UTF-8 bytes or UTF-16 storage bytes.
 - **Selection**: on the Mac, a finished reply is one text (`ReplyTextView`): one drag selects
   across its paragraphs, headings, lists, checklists and quotes, over its code blocks, tables,
   images and rules, and Cmd-A inside it selects that reply and nothing else. Clicking elsewhere
@@ -901,7 +909,9 @@ A reply's Mermaid diagrams, display math and SVG pictures are drawn on the devic
 4. **Kept.** A drawing is kept in memory by its source, colours, type size and scale, up to about
    64 MB, never per frame or per width: scrolling back past a reply draws nothing again, and
    changing the appearance draws once more. A failure is kept too. The web view goes after 30 s
-   with nothing to draw and on a memory warning, and is made again for the next drawing.
+   with nothing to draw and on a memory warning, and is made again for the next drawing. If its
+   content process stops while the page is loading, the load fails instead of hanging and the next
+   drawing makes a new page.
 5. **Streaming.** While a reply writes, a diagram or SVG at its end shows as its source until the
    fence closes and the reply moves past it, then it is drawn; a formula is drawn once its block
    closes (`markdownOpenTail`).

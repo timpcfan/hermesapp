@@ -1,9 +1,13 @@
 import CryptoKit
+import Dispatch
 import Foundation
 import HermesKit
 import HermesMarkdown
 import os
 import SwiftUI
+#if os(iOS)
+import UIKit
+#endif
 
 /// Parsed Markdown and tokenized code, kept by their text, so a reply is parsed once: not on every
 /// redraw, not again when the chat is opened again, and ahead of time off the main thread
@@ -60,9 +64,9 @@ nonisolated enum MarkdownCache {
 
     // Every cache is bounded by bytes as well as by a count of entries: an entry is as large as
     // the reply it was built from, so a count alone let a few long replies (a pasted file, a
-    // tutorial) take as much memory as hundreds of ordinary ones. Each value is charged what it
-    // was built from: the bytes of its text, or the characters it holds. NSCache is thread-safe,
-    // evicts to stay within the budget, and gives memory back under pressure.
+    // tutorial) take as much memory as hundreds of ordinary ones. Each value is charged in UTF-8
+    // bytes (or the bytes of its storage), never characters or UTF-16 units. NSCache is
+    // thread-safe, evicts to stay within the budget, and gives memory back under pressure.
 
     /// Parsed replies: 64 MB, at most 400.
     nonisolated(unsafe) private static let documents: NSCache<DigestKey, DocumentBox> = {
@@ -91,10 +95,11 @@ nonisolated enum MarkdownCache {
     }()
 
     static func highlighted(_ code: String, language: String?, build: ([CodeHighlighter.Token]) -> AttributedString) -> AttributedString {
+        streams.removeCode(code, language: language)
         let key = digest(language ?? "", code)
         if let hit = highlighted.object(forKey: key) { return hit.text }
         let text = build(tokens(for: code, language: language))
-        highlighted.setObject(HighlightBox(text), forKey: key, cost: text.characters.count)
+        highlighted.setObject(HighlightBox(text), forKey: key, cost: MarkdownCacheCost.highlighted(text))
         return text
     }
 
@@ -105,86 +110,65 @@ nonisolated enum MarkdownCache {
     // lines of a code block, tinted (`CodeHighlighter.Stream`), for the few replies streaming
     // now; each redraw parses and tints only what is new, so the cost stays flat however long the
     // reply grows.
-    private struct CodeStream: Sendable {
-        var stream: CodeHighlighter.Stream
-        /// The tokens handed out for good, tinted.
-        var text = AttributedString()
-        /// The code last asked for and what it drew, for a block that has finished arriving
-        /// but is drawn again while the rest of its reply streams.
-        var code = ""
-        var drawn = AttributedString()
-    }
-
-    private struct Streams: Sendable {
-        var replies: [MarkdownDocument.Stream] = []
-        var code: [CodeStream] = []
-    }
-
     /// Replies streaming at once (a group chat's Bots), and the code blocks in them. Every code
     /// block of a streaming reply is drawn again on each redraw, in order, and each one drawn goes
     /// to the front: a reply with more blocks than are kept would push out each block just before
     /// it is drawn and tint them all from scratch every time, so a long tutorial's worth are kept.
+    /// All of them together are capped in bytes and dropped under memory pressure.
     private static let repliesKept = 6
     private static let codeKept = 64
-    private static let streams = OSAllocatedUnfairLock(initialState: Streams())
+    private static let streams: MarkdownStreamCache = {
+        _ = observeMemory
+        return MarkdownStreamCache(repliesKept: repliesKept, codeKept: codeKept)
+    }()
+
+    #if os(iOS)
+    nonisolated(unsafe) private static let memoryObserver: NSObjectProtocol? = NotificationCenter.default.addObserver(
+        forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+    ) { _ in
+        MarkdownCache.clearStreams()
+    }
+    #else
+    private static let memoryPressureSource: DispatchSourceMemoryPressure = {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical], queue: DispatchQueue.global(qos: .utility))
+        source.setEventHandler { MarkdownCache.clearStreams() }
+        source.resume()
+        return source
+    }()
+    #endif
+
+    private static let observeMemory: Void = {
+        #if os(iOS)
+        _ = memoryObserver
+        #else
+        _ = memoryPressureSource
+        #endif
+    }()
+
+    private static func clearStreams() {
+        streams.removeAll()
+    }
 
     /// The blocks of a reply still streaming, the same as parsing the whole text.
     static func streamingBlocks(for text: String) -> [MarkdownBlock] {
-        // The stream is taken out while it parses, so the lock is never held for a parse.
-        var stream = streams.withLock { streams in
-            let best = streams.replies.indices
-                .filter { streams.replies[$0].continues(text) }
-                .max { streams.replies[$0].parsedLength < streams.replies[$1].parsedLength }
-            return best.map { streams.replies.remove(at: $0) } ?? MarkdownDocument.Stream()
-        }
-        let blocks = stream.blocks(for: text)
-        let parsed = stream
-        streams.withLock { streams in
-            streams.replies.insert(parsed, at: 0)
-            streams.replies = Array(streams.replies.prefix(repliesKept))
-        }
-        return blocks
+        streams.blocks(for: text)
     }
 
     /// Code still streaming, tinted with `build`: the lines tinted before are kept, only the new
     /// ones are tokenized.
     static func streamingHighlight(_ code: String, language: String?, build: ([CodeHighlighter.Token]) -> AttributedString) -> AttributedString {
-        // A block already drawn as it is now is answered as it was; otherwise the stream that has
-        // the most of it finished goes on from there.
-        let found: (kept: CodeStream, same: Bool) = streams.withLock { streams in
-            if let same = streams.code.firstIndex(where: { $0.code == code && $0.stream.language == language }) {
-                let kept = streams.code.remove(at: same)
-                streams.code.insert(kept, at: 0)
-                return (kept, true)
-            }
-            let best = streams.code.indices
-                .filter { streams.code[$0].stream.continues(code, language: language) }
-                .max { streams.code[$0].stream.finishedLength < streams.code[$1].stream.finishedLength }
-            return (best.map { streams.code.remove(at: $0) } ?? CodeStream(stream: CodeHighlighter.Stream(language: language)), false)
-        }
-        guard !found.same else { return found.kept.drawn }
-        var kept = found.kept
-        let (final, rest) = kept.stream.advance(to: code)
-        if !final.isEmpty { kept.text.append(build(final)) }
-        var result = kept.text
-        result.append(build(rest))
-        kept.code = code
-        kept.drawn = result
-        let done = kept
-        streams.withLock { streams in
-            streams.code.insert(done, at: 0)
-            streams.code = Array(streams.code.prefix(codeKept))
-        }
-        return result
+        streams.highlight(code, language: language, build: build)
     }
 
     // MARK: Finished text
 
     static func document(for text: String) -> MarkdownDocument {
+        streams.removeReply(for: text)
         let key = digest(text)
         if let hit = documents.object(forKey: key) { return hit.document }
         let document = MarkdownDocument(parsing: text)
-        documents.setObject(DocumentBox(document), forKey: key, cost: text.utf8.count)
+        documents.setObject(DocumentBox(document), forKey: key, cost: MarkdownCacheCost.text(text))
         return document
     }
 
@@ -192,7 +176,7 @@ nonisolated enum MarkdownCache {
         let key = digest(language ?? "", code)
         if let hit = tokens.object(forKey: key) { return hit.tokens }
         let result = CodeHighlighter.tokenize(code, language: language)
-        tokens.setObject(TokensBox(result), forKey: key, cost: result.reduce(0) { $0 + $1.text.utf8.count })
+        tokens.setObject(TokensBox(result), forKey: key, cost: MarkdownCacheCost.tokens(result))
         return result
     }
 
@@ -229,7 +213,7 @@ nonisolated enum MarkdownCache {
         let reply = ReplyText.build(
             document(for: text).blocks, compact: compact, scale: scale, named: named, typeSize: typeSize, legibility: legibility)
         // A reply that built to nothing holds nothing.
-        replies.setObject(ReplyBox(reply), forKey: key, cost: reply?.storage.length ?? 0)
+        replies.setObject(ReplyBox(reply), forKey: key, cost: MarkdownCacheCost.reply(reply?.storage))
         return reply
     }
 
@@ -254,7 +238,7 @@ nonisolated enum MarkdownCache {
         if let hit = splitReplies.object(forKey: key) { return hit.segments }
         let split = ReplySplitter.split(text, inlineWidgets: inlineWidgets, typedAsText: typedAsText, attachments: attachments)
         // The pieces share the text's storage: what they add is the split itself.
-        splitReplies.setObject(SegmentsBox(split), forKey: key, cost: text.utf8.count)
+        splitReplies.setObject(SegmentsBox(split), forKey: key, cost: MarkdownCacheCost.text(text))
         return split
     }
 
