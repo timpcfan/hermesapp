@@ -87,6 +87,79 @@ struct SessionSearchTests {
         #expect(SessionSearch.botProfiles(in: [bot("default", isDefault: true)], home: "default").isEmpty)
     }
 
+    private struct SearchFailure: Error, Equatable {
+        var message: String
+    }
+
+    private actor CallLog {
+        private(set) var names: [String] = []
+        func record(_ name: String) { names.append(name) }
+    }
+
+    private func profile(_ name: String, isDefault: Bool = false) -> BotProfile {
+        BotProfile(json: .object(["name": .string(name), "is_default": .bool(isDefault)]))
+    }
+
+    @Test func everyBotIsSearchedOnceAndKeepsItsName() async throws {
+        let log = CallLog()
+        let bots = [profile("work"), profile("ops")]
+        let found = try await SessionSearch.searchBots(bots) { name in
+            await log.record(name)
+            return [SessionSearchResult(sessionID: "s-\(name)", profile: name)]
+        }
+        let names = await log.names
+        #expect(Set(names) == ["work", "ops"] && names.count == 2)
+        #expect(Set(found.map(\.bot)) == ["work", "ops"])
+        #expect(found.allSatisfy { part in part.results.map(\.profile) == [part.bot] })
+        let none = try await SessionSearch.searchBots([]) { _ in [SessionSearchResult(sessionID: "unexpected")] }
+        #expect(none.isEmpty)
+    }
+
+    @Test func aSearchWhereEveryBotFailsThrowsItsFailure() async {
+        let bots = [profile("work"), profile("ops")]
+        let thrown = await #expect(throws: SearchFailure.self) {
+            _ = try await SessionSearch.searchBots(bots) { _ in throw SearchFailure(message: "offline") }
+        }
+        #expect(thrown?.message == "offline")
+    }
+
+    @Test func aBotThatFailsIsLeftOutWhenAnotherAnswers() async throws {
+        let bots = [profile("work"), profile("ops")]
+        let found = try await SessionSearch.searchBots(bots) { name in
+            if name == "work" { throw SearchFailure(message: "offline") }
+            return [SessionSearchResult(sessionID: "s-ops", profile: name)]
+        }
+        #expect(found.map(\.bot) == ["ops"])
+        #expect(found.first?.results.map(\.sessionID) == ["s-ops"])
+    }
+
+    @Test func aCancelledBotSearchThrowsCancellation() async {
+        await #expect(throws: CancellationError.self) {
+            _ = try await SessionSearch.searchBots([profile("work")]) { _ in throw CancellationError() }
+        }
+    }
+
+    @Test func cancellingAwaitedBotsThrowsCancellationInsteadOfPartialResults() async {
+        let started = AsyncStream.makeStream(of: Void.self)
+        let continuation = started.continuation
+        let task = Task {
+            try await SessionSearch.searchBots([profile("work"), profile("ops")]) { _ in
+                continuation.yield()
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    // A search that swallows cancellation itself: the helper still has to notice.
+                    return []
+                }
+                return []
+            }
+        }
+        var iterator = started.stream.makeAsyncIterator()
+        await iterator.next()
+        task.cancel()
+        await #expect(throws: CancellationError.self) { try await task.value }
+    }
+
     @Test func resultsKeepTheirOwnProfileKeys() {
         let home = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", profile: "default")
         #expect(home.foreignProfile(home: nil) == nil)

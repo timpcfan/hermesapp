@@ -254,20 +254,13 @@ final class ChatSearch {
     /// binds its Bot's name and asks for `botResultLimit` results (`docs/search.md` §1–2).
     private func botHits(_ text: String, home: String?, roster: BotRoster) async throws -> [Hit] {
         let bots = SessionSearch.botProfiles(in: roster.visibleBots, home: home)
-        return try await withThrowingTaskGroup(of: [Hit].self) { group in
-            for bot in bots {
-                let name = bot.name
-                group.addTask {
-                    let results = (try? await roster.searchSessions(
-                        text, limit: Self.botResultLimit, profile: name, sources: [],
-                        excludeSources: [SessionSearch.taskSource]
-                    )) ?? []
-                    return SessionSearch.said(results).map { Hit(result: $0, botName: name) }
-                }
-            }
-            var hits: [Hit] = []
-            for try await part in group { hits += part }
-            return hits
+        let limit = Self.botResultLimit
+        let search: @Sendable (String) async throws -> [SessionSearchResult] = { profile in
+            try await roster.searchSessions(text, limit: limit, profile: profile, sources: [],
+                                           excludeSources: [SessionSearch.taskSource])
+        }
+        return try await SessionSearch.searchBots(bots, using: search).flatMap { part in
+            SessionSearch.said(part.results).map { Hit(result: $0, botName: part.bot) }
         }
     }
 

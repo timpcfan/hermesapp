@@ -253,6 +253,50 @@ public enum SessionSearch {
         }
     }
 
+    /// One search per Bot in parallel (`docs/search.md` §2), keeping each Bot's name beside its
+    /// results. A Bot that fails is left out when another answers; when every Bot fails the first
+    /// error is thrown, so a failed search never looks like an empty one. Cancellation is always
+    /// thrown, never turned into an empty result.
+    public static func searchBots(
+        _ bots: [BotProfile],
+        using search: @escaping @Sendable (String) async throws -> [SessionSearchResult]
+    ) async throws -> [(bot: String, results: [SessionSearchResult])] {
+        try Task.checkCancellation()
+        guard !bots.isEmpty else { return [] }
+        let found = try await withThrowingTaskGroup(of: (String, Result<[SessionSearchResult], any Error>).self) { group in
+            for bot in bots {
+                let name = bot.name
+                group.addTask {
+                    do {
+                        try Task.checkCancellation()
+                        let results = try await search(name)
+                        try Task.checkCancellation()
+                        return (name, .success(results))
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        return (name, .failure(error))
+                    }
+                }
+            }
+            var found: [(String, [SessionSearchResult])] = []
+            var firstFailure: (any Error)?
+            for try await (name, result) in group {
+                switch result {
+                case .success(let results):
+                    found.append((name, results))
+                case .failure(let error):
+                    if firstFailure == nil { firstFailure = error }
+                }
+            }
+            try Task.checkCancellation()
+            if found.isEmpty, let firstFailure { throw firstFailure }
+            return found
+        }
+        return found.map { (bot: $0.0, results: $0.1) }
+    }
+
     /// Chats whose title matches every word of `query` (prefix match, case and diacritics
     /// ignored), scoped to `profile`.
     public static func titleMatches(
