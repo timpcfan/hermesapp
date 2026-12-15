@@ -1679,8 +1679,10 @@ final class ConversationModel: Identifiable {
         // rows for history and kept the live copy too. The turn's end fetches the chat itself.
         guard !Task.isCancelled, !isWorking, !isFinishing, live == nil else { return }
         // Rebuilt meanwhile (a turn ended, a page came): those rows are at least as new, but this
-        // page's newest rows still belong after them rather than waiting for the next load.
+        // page's newest rows still belong after them rather than waiting for the next load. A
+        // page behind the rows now held is stale and must not roll them back.
         if generation != rowsGeneration {
+            guard !transcript.isBehind(rawMessages.last) else { return }
             guard let remerged = merge(transcript) else { return }
             rows = remerged
             generation = rowsGeneration

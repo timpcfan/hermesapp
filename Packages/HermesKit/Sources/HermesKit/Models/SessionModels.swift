@@ -523,6 +523,17 @@ public struct SessionTranscript: Sendable {
         return earlier.filter { ($0.id ?? .max) < firstID } + messages
     }
 
+    /// Whether this page ends before the newest row now held, so applying it after a rebuild
+    /// would roll back rows that arrived since it was fetched (a turn ended, a newer page came).
+    /// A page ending at the same row, or with newer rows, still merges with the rows held.
+    public func isBehind(_ heldNewest: SessionMessage?) -> Bool {
+        guard let heldNewest else { return false }
+        guard let incoming = messages.last else { return true }
+        if incoming == heldNewest { return false }
+        guard let incomingID = incoming.id, let heldID = heldNewest.id else { return true }
+        return incomingID < heldID
+    }
+
     /// Whether the reply a notification announced (sent at `sentAt`) is in these rows: the newest
     /// is Hermes's, stored no earlier than 15 s before the notice went out (Hermes stamps a row as
     /// it stores it, and notifies as the turn ends). Without a send time: any reply newer than the

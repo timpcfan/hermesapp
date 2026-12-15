@@ -322,8 +322,31 @@ struct TranscriptTests {
         // The newest page overlaps what's held (rows arrived since): earlier rows stay once.
         let page = SessionTranscript(sessionID: "s", messages: rows(6...12), hasEarlier: true)
         #expect(page.appending(toEarlier: rows(1...8)).compactMap(\.id) == Array(1...12))
+        #expect(!page.isBehind(rows(1...8).last))
         // An earlier page overlapping the rows held (offset counted after new rows came).
         #expect(SessionTranscript.merge(earlier: rows(3...7), before: rows(6...12)).compactMap(\.id) == Array(3...12))
+    }
+
+    /// A page fetched before a turn ended or a newer page landed must not be applied after the
+    /// rows now held: its tail is older, so merging it would drop the newer rows.
+    @Test func aPageBehindTheRowsHeldIsStale() {
+        func message(_ id: Int?) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text("\(id ?? -1)"))
+        }
+        let held = message(214)
+        // The page is newer than the rows held: it merges.
+        #expect(!SessionTranscript(sessionID: "s", messages: [message(187), message(210)], hasEarlier: true).isBehind(message(200)))
+        // Same newest row (an earlier page loaded above meanwhile): it merges.
+        #expect(!SessionTranscript(sessionID: "s", messages: [message(210)], hasEarlier: true).isBehind(message(210)))
+        // Older tail, catch-up page or full history page: stale.
+        #expect(SessionTranscript(sessionID: "s", messages: [message(210)], hasEarlier: true).isBehind(held))
+        #expect(SessionTranscript(sessionID: "s", messages: [message(200)], hasEarlier: false).isBehind(held))
+        // No rows held yet: the page applies; an empty page never replaces held rows.
+        #expect(!SessionTranscript(sessionID: "s", messages: [message(210)], hasEarlier: true).isBehind(nil))
+        #expect(SessionTranscript(sessionID: "s", messages: [], hasEarlier: true).isBehind(held))
+        // Rows without ids can't be ordered: only the same row is safe.
+        #expect(SessionTranscript(sessionID: "s", messages: [message(nil)], hasEarlier: true).isBehind(held))
+        #expect(!SessionTranscript(sessionID: "s", messages: [message(nil)], hasEarlier: true).isBehind(message(nil)))
     }
 
     /// What the app keeps next to a message (an answer to Hermes's question, `docs/quick-actions.md`
