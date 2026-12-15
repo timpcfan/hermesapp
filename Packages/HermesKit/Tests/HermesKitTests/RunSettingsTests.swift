@@ -17,6 +17,7 @@ struct RunSettingsTests {
         enum Event: Equatable, Sendable {
             case set(runtime: String, key: String, value: String)
             case confirmedSet(runtime: String, key: String, value: String)
+            case mutate(runtime: String, model: String?, effort: String?)
             case asked(selection: ModelSelection, message: String)
             case reattach
         }
@@ -389,6 +390,117 @@ struct RunSettingsTests {
         #expect(outcome.runtime == "runtime-2")
         #expect(outcome.modelApplied)
         #expect(outcome.applied?.model == gpt)
+        #expect(await events.events == [
+            .set(runtime: "runtime-1", key: "model", value: gptValue),
+            .reattach,
+        ])
+    }
+
+    @Test func aPickWhoseSessionVanishedIsResumedAndSetAgain() async throws {
+        let events = Events()
+        let pick = ModelSwitchCall(profile: nil) { method, params in
+            if method == "session.resume" {
+                return .object([
+                    "session_id": params["session_id"] ?? .string("runtime-2"),
+                    "revision": .number(1), "execution_generation": .number(0),
+                ])
+            }
+            let runtime = params["session_id"]?.stringValue ?? ""
+            var payload: [String: JSONValue] = [:]
+            if case .object(let object)? = params["payload"] { payload = object }
+            await events.add(.mutate(
+                runtime: runtime,
+                model: payload["model"]?.stringValue,
+                effort: payload["reasoning"]?.stringValue
+            ))
+            if runtime == "runtime-1" {
+                throw GatewayRPCError(code: 4001, message: "not_found", data: .object([
+                    "reason": .string("not_found"),
+                ]))
+            }
+            return .object([
+                "session_id": .string(runtime), "revision": .number(2),
+                "execution_generation": .number(1), "operation": .string("model"),
+                "model": .string("openai/gpt-5"), "provider": .string("openrouter"),
+            ])
+        }
+        let outcome = try await RunSettingsApply.run(
+            wanted: RunSettings(model: gpt, effort: .high),
+            applied: RunSettings(model: sonnet, effort: nil),
+            runtime: "runtime-1",
+            set: { _, _, _ in
+                Issue.record("a session-authority pick must not use config.set")
+                return .object(["applied": .bool(true)])
+            },
+            reattach: {
+                await events.add(.reattach)
+                return .init(runtime: "runtime-2", applied: RunSettings(model: sonnet, effort: nil))
+            },
+            confirm: { _, _ in .keepCurrentModel },
+            mutate: { runtime, model, effort, _ in
+                guard let model else { return .failed(message: "no model") }
+                do {
+                    return try await pick.pickModel(
+                        sessionID: runtime, model: model, effort: effort, confirm: nil
+                    ).configSetAnswer
+                } catch {
+                    return ConfigSetAnswer(result: nil, error: error)
+                }
+            }
+        )
+        #expect(outcome.runtime == "runtime-2")
+        #expect(outcome.modelApplied)
+        #expect(outcome.applied == RunSettings(model: gpt, effort: .high))
+        #expect(await events.events == [
+            .mutate(runtime: "runtime-1", model: gpt.model, effort: "high"),
+            .reattach,
+            .mutate(runtime: "runtime-2", model: gpt.model, effort: "high"),
+        ])
+    }
+
+    @Test func aCancelledResumeEndsTheRunWithoutSendingOnTheOldModel() async throws {
+        let events = Events()
+        await #expect(throws: CancellationError.self) {
+            _ = try await RunSettingsApply.run(
+                wanted: RunSettings(model: gpt, effort: nil),
+                applied: RunSettings(model: sonnet, effort: nil),
+                runtime: "runtime-1",
+                set: { runtime, key, value in
+                    await events.add(.set(runtime: runtime, key: key, value: value))
+                    throw GatewayRPCError(code: 4001, message: "session not found")
+                },
+                reattach: {
+                    await events.add(.reattach)
+                    throw CancellationError()
+                },
+                confirm: { _, _ in .keepCurrentModel }
+            )
+        }
+        // Nothing was set on the old runtime after the resume was cancelled.
+        #expect(await events.events == [
+            .set(runtime: "runtime-1", key: "model", value: gptValue),
+            .reattach,
+        ])
+    }
+
+    @Test func aResumeThatFailsEndsTheRunInsteadOfRevertingToTheOldModel() async throws {
+        let events = Events()
+        await #expect(throws: GatewayRPCError.self) {
+            _ = try await RunSettingsApply.run(
+                wanted: RunSettings(model: gpt, effort: nil),
+                applied: RunSettings(model: sonnet, effort: nil),
+                runtime: "runtime-1",
+                set: { runtime, key, value in
+                    await events.add(.set(runtime: runtime, key: key, value: value))
+                    throw GatewayRPCError(code: 4001, message: "session not found")
+                },
+                reattach: {
+                    await events.add(.reattach)
+                    throw GatewayRPCError(code: 5001, message: "session resume failed")
+                },
+                confirm: { _, _ in .keepCurrentModel }
+            )
+        }
         #expect(await events.events == [
             .set(runtime: "runtime-1", key: "model", value: gptValue),
             .reattach,

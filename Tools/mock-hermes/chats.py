@@ -351,11 +351,20 @@ def config_set(params):
 
 
 def pending_model_takes_over(sid):
-    """A deferred `config.set model` takes effect as the next turn starts (Hermes's own switch)."""
+    """A deferred `config.set model` or session mutation takes effect as the next turn starts
+    (Hermes's own switch)."""
     with B["LOCK"]:
-        value = (B["RUNTIME"].get(sid) or {}).pop("pending_model", None)
+        runtime = B["RUNTIME"].get(sid) or {}
+        value = runtime.pop("pending_model", None)
+        has_reasoning = "pending_reasoning" in runtime
+        reasoning = runtime.pop("pending_reasoning", None)
     if value:
         switch_model(sid, value)
+    if has_reasoning:
+        with B["LOCK"]:
+            current = B["RUNTIME"].get(sid)
+            if current is not None:
+                current["reasoning"] = reasoning
 
 
 def switch_model(sid, value):

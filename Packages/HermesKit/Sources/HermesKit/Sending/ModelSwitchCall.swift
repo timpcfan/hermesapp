@@ -15,9 +15,10 @@ import Foundation
 ///   applies it (`gateway/session_mutation_model.py` `_selection_guard_refusal`);
 /// - a running turn: `{status: "deferred", …}` — the pick lands for the next turn.
 ///
-/// A pick that lost a race with another change answers `revision_conflict`/`stale_generation` with
-/// the fresh fences, and is sent once more with them and the same request id, so Hermes applies it
-/// at most once.
+/// A pick whose session vanished before the change answers `.sessionNotFound` so
+/// `RunSettingsApply` resumes the chat and sets the pick again on the new runtime. A pick that lost
+/// a race with another change answers `revision_conflict`/`stale_generation` with the fresh fences,
+/// and is sent once more with them and the same request id, so Hermes applies it at most once.
 public struct ModelSwitchCall: Sendable {
     public typealias Send = @Sendable (_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue
 
@@ -27,6 +28,8 @@ public struct ModelSwitchCall: Sendable {
         case applied(deferred: Bool)
         /// A selection guard held it: nothing changed, and `token` is what applies it.
         case confirmRequired(message: String, token: String)
+        /// The runtime is gone: resume the chat and set the pick again on the new one.
+        case sessionNotFound
         /// Hermes refused it, or the call failed: nothing changed.
         case failed(message: String)
 
@@ -35,6 +38,7 @@ public struct ModelSwitchCall: Sendable {
             switch self {
             case .applied(let deferred): .applied(deferred: deferred)
             case .confirmRequired(let message, _): .confirmRequired(message: message)
+            case .sessionNotFound: .sessionNotFound
             case .failed(let message): .failed(message: message)
             }
         }
@@ -92,6 +96,11 @@ public struct ModelSwitchCall: Sendable {
                     fences = fresh
                     retried = true
                     continue
+                }
+                if error.isSessionNotFound {
+                    // The runtime went away between the fences and the change: let
+                    // `RunSettingsApply` resume the chat and set the pick on the new runtime.
+                    return .sessionNotFound
                 }
                 if error.isMethodNotFound {
                     // A gateway without the session authority: its picks are `config.set`

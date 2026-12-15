@@ -181,10 +181,11 @@ switch carries the level.
 A runtime Hermes no longer has answers 4001 (another client closed the chat, or a restart). The app
 resumes the stored session, sets the chat's model and effort on the new runtime, and only then
 submits the prompt; the image upload's and the prompt's own resume do the same. So the first message
-after a pick is the one that runs on it, never the one after. A set that didn't take (a 4001 that
-keeps failing, 5001, another refusal) is never recorded: the chat goes back to the model Hermes
-reports, and a notice in the chat says "Hermes didn't switch this chat to <model>. This message runs
-on <model>." A reasoning effort that didn't take is left for the next send and doesn't hold the
+after a pick is the one that runs on it, never the one after. If resuming fails, or is cancelled by
+Stop, the send ends there and nothing is submitted. A set that didn't take (a 4001 that keeps
+failing, 5001, another refusal) is never recorded: the chat goes back to the model Hermes reports,
+and a notice in the chat says "Hermes didn't switch this chat to <model>. This message runs on
+<model>." A reasoning effort that didn't take is left for the next send and doesn't hold the
 message.
 
 Provider keys are entered during setup, not in the picker: `model.save_key {slug, api_key}` with

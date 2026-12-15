@@ -12,7 +12,11 @@ to a stored chat is one `session.mutate` that names its operation and carries th
   `editor_mcp`, `edit_policy`) must carry (the socket strips `profile` first), else `invalid_params`;
 - a stale revision or generation is refused `revision_conflict` / `stale_generation` (4001) with the fresh
   `revision` and `execution_generation` in `error.data`, so a client retries once without a re-read;
-- a running turn refuses with `session_busy`;
+- `model` (`payload {model, provider?, reasoning?, confirm?}`) switches the model (and level), with an
+  expensive target (`opus` / `expensive`) held until the target-bound `confirm` token comes back;
+  `reasoning` (`payload {effort}`, null for Auto) sets the level. Either answers `status: "deferred"`
+  while a turn runs and takes over as the next one starts;
+- a running turn refuses other operations with `session_busy`;
 - the same `request_id` answers the first result again, so a retry is applied at most once.
 
 `session.resume` adds `subscription_id`, `revision` and `stored_session_id` and leaves out `inflight` and
@@ -31,8 +35,10 @@ B = G = C = P = None
 FIELDS = {"session_id", "request_id", "expected_revision", "operation", "payload"}
 # Operations that change how the next turn runs, so they must name the generation they saw.
 POLICY = {"model", "reasoning", "workspace", "editor_mcp", "edit_policy"}
+MODEL_OPERATIONS = {"model", "reasoning"}
 RETIRED = ("session.branch", "session.undo", "session.close", "session.workspace.move")
-STATE = {"revision": {}, "results": {}, "conflicts": 0, "subscriptions": {}, "log": []}
+STATE = {"revision": {}, "results": {}, "conflicts": 0, "subscriptions": {}, "guards": {}, "log": []}
+MISSING = object()
 
 
 def install(backend_globals, gateway_module, chats_module, projects_module):
@@ -72,7 +78,7 @@ def refuse(reason, **data):
 def resolve(session_id):
     """The runtime and stored id a `session_id` names: the authority takes either."""
     runtime = B["RUNTIME"].get(session_id)
-    if runtime is not None:
+    if runtime is not None and not runtime.get("dead"):
         return session_id, runtime, runtime["stored"]
     for sid, candidate in B["RUNTIME"].items():
         if candidate["stored"] == session_id and not candidate.get("dead"):
@@ -111,9 +117,10 @@ def session_mutate(params):
         raise refuse("revision_conflict", revision=revision, execution_generation=generation)
     if params.get("expected_generation") is not None and params["expected_generation"] != generation:
         raise refuse("stale_generation", revision=revision, execution_generation=generation)
-    if runtime is not None and runtime.get("running"):
-        raise refuse("session_busy")
     operation, payload = params["operation"], params["payload"]
+    if runtime is not None and runtime.get("running") and operation not in MODEL_OPERATIONS:
+        raise refuse("session_busy")
+    changed = True
     if operation == "branch":
         result = branch(stored, payload)
     elif operation == "rewind":
@@ -122,11 +129,116 @@ def session_mutate(params):
             runtime["generation"] = generation + 1
     elif operation == "workspace":
         result = workspace(stored, payload, generation)
+    elif operation == "model":
+        result, changed = model_mutation(sid, runtime, stored, payload)
+    elif operation == "reasoning":
+        result, changed = reasoning_mutation(runtime, stored, payload)
     else:
         raise refuse("invalid_params", field="operation")
-    STATE["revision"][stored] = revision + 1
+    if changed:
+        revision += 1
+        STATE["revision"][stored] = revision
+    if operation in MODEL_OPERATIONS:
+        result = {"session_id": params["session_id"], "revision": revision,
+                  "execution_generation": (runtime or {}).get("generation", generation),
+                  "operation": operation, **result}
     STATE["results"][key] = result
     return result
+
+
+def needs_confirmation(model, provider):
+    return any(word in f"{model} {provider}".lower() for word in ("opus", "expensive"))
+
+
+def update_stored_model(stored, model, provider):
+    if C.store_of(stored) == "backend":
+        with B["LOCK"]:
+            row = B["STORED"].get(stored)
+            if row is None:
+                return None
+            row["model"] = model
+            if provider:
+                row["_provider"] = provider
+    else:
+        with G.LOCK:
+            row = G.SESSIONS.get(stored)
+            if row is None:
+                return None
+            row["model"] = model
+            if provider:
+                row["_provider"] = provider
+    return C.session_model(stored)
+
+
+def model_mutation(sid, runtime, stored, payload):
+    """`operation: "model"` (`gateway/session_mutation_model.py`): switch the model and level, a
+    selection guard holding an expensive target until its own `confirm` token comes back, and a
+    running turn deferring the pick to the next turn."""
+    if set(payload) - {"model", "provider", "reasoning", "confirm"}:
+        raise refuse("invalid_params", field="payload")
+    model, provider = payload.get("model"), payload.get("provider")
+    reasoning, confirm = payload.get("reasoning", MISSING), payload.get("confirm")
+    if not isinstance(model, str) or not model.strip():
+        raise refuse("invalid_params", field="model")
+    if provider is not None and not isinstance(provider, str):
+        raise refuse("invalid_params", field="provider")
+    if reasoning is not MISSING and reasoning is not None and not isinstance(reasoning, str):
+        raise refuse("invalid_params", field="reasoning")
+    if confirm is not None and not isinstance(confirm, str):
+        raise refuse("invalid_params", field="confirm")
+    model = model.strip()
+    provider = (provider or "").strip() or None
+    current = C.session_model(stored)
+    provider = provider or current["provider"]
+    target = (stored, model, provider, reasoning)
+    if needs_confirmation(model, provider):
+        token = confirm if isinstance(confirm, str) else None
+        if not token or STATE["guards"].get(token) != target:
+            issued = f"confirm-{uuid.uuid4().hex[:12]}"
+            STATE["guards"][issued] = target
+            message = f"{model} costs about 5x more per token than your current model."
+            return ({"status": "confirmation_required", "confirm_required": True, "confirm": issued,
+                     "confirm_message": message, "warning": message, "applied": False,
+                     "model": model, "provider": provider}, False)
+    if (current["model"] == model and current["provider"] == provider
+            and (reasoning is MISSING or (runtime or {}).get("reasoning") == reasoning)):
+        return ({"status": "noop", "model": current["model"], "provider": current["provider"]}, False)
+    result = {"model": model, "provider": provider}
+    if reasoning is not MISSING:
+        result["reasoning"] = reasoning
+    if runtime is not None and runtime.get("running"):
+        runtime["pending_model"] = f"{model} --provider {provider}"
+        if reasoning is not MISSING:
+            runtime["pending_reasoning"] = reasoning
+        return ({"status": "deferred", **result}, True)
+    if runtime is not None:
+        C.switch_model(sid, f"{model} --provider {provider}")
+        if reasoning is not MISSING:
+            runtime["reasoning"] = reasoning
+        info = C.session_model(stored)
+    else:
+        info = update_stored_model(stored, model, provider) or result
+    applied = {"model": info["model"], "provider": info["provider"]}
+    if reasoning is not MISSING:
+        applied["reasoning"] = reasoning
+    return (applied, True)
+
+
+def reasoning_mutation(runtime, stored, payload):
+    """`operation: "reasoning"`: set the level (null for Auto), deferred while a turn runs."""
+    if set(payload) - {"effort"} or "effort" not in payload:
+        raise refuse("invalid_params", field="effort")
+    effort = payload["effort"]
+    if effort is not None and (not isinstance(effort, str) or not effort):
+        raise refuse("invalid_params", field="effort")
+    current = C.session_model(stored)
+    if runtime is not None and runtime.get("running"):
+        runtime["pending_reasoning"] = effort
+        return ({"status": "deferred", "model": current["model"], "provider": current["provider"],
+                 "effort": effort}, True)
+    if runtime is not None:
+        runtime["reasoning"] = effort
+    return ({"model": current["model"], "provider": current["provider"], "effort": effort}, True)
 
 
 def branch(stored, payload):

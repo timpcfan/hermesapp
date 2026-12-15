@@ -204,6 +204,31 @@ struct ModelSwitchCallTests {
             == .applied(deferred: true))
     }
 
+    @Test func aSessionThatVanishedBeforeTheMutationIsReportedForResume() async throws {
+        let sent = Sent()
+        let call = ModelSwitchCall(profile: nil) { method, params in
+            if method == "session.resume" {
+                return .object([
+                    "session_id": .string("local-x"), "revision": .number(3),
+                    "execution_generation": .number(1),
+                ])
+            }
+            await sent.add(.mutate(
+                operation: params["operation"]?.stringValue ?? "",
+                payload: jsonObject(params["payload"]),
+                revision: params["expected_revision"]?.truncatedIntValue ?? -1,
+                generation: params["expected_generation"]?.truncatedIntValue ?? -1,
+                requestID: params["request_id"]?.stringValue ?? ""
+            ))
+            throw GatewayRPCError(code: 4001, message: "not_found", data: .object([
+                "reason": .string("not_found"),
+            ]))
+        }
+        let result = try await call.pickModel(sessionID: "local-x", model: minimax, effort: .high, confirm: nil)
+        #expect(result.configSetAnswer == .sessionNotFound)
+        #expect(await sent.calls.count == 1)
+    }
+
     private actor RetryState {
         private(set) var first = true
         func spent() { first = false }

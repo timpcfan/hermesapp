@@ -682,9 +682,14 @@ exactly `session_id`, `request_id`, `expected_revision`, `operation` and `payloa
 `expected_generation`, which only the policy operations (`model`, `reasoning`, `workspace`,
 `editor_mcp`, `edit_policy`) must carry (else 4001 `invalid_params`); `branch` (`through_message_id`) answers
 `branched_session_id`, `rewind` (`target_message_id`, a user row) drops that row and everything
-after it and moves the generation on, and `workspace` (`cwd`) moves the chat. A stale fence answers
-`revision_conflict` or `stale_generation` with the fresh `revision` and `execution_generation` in
-`data`, a running turn `session_busy`, and the same `request_id` again answers the first result.
+after it and moves the generation on, `workspace` (`cwd`) moves the chat, `model` (`payload {model,
+provider?, reasoning?, confirm?}`) switches the model and level (an `opus`/`expensive` target is held
+as `status: "confirmation_required"` until its target-bound `confirm` token comes back), and
+`reasoning` (`payload {effort}`, null for Auto) sets the level. A running turn answers `status:
+"deferred"` for a model or reasoning change and takes it over as the next turn starts; other
+operations are refused `session_busy`. A mutation on a gone runtime answers 4001 `not_found`. A
+stale fence answers `revision_conflict` or `stale_generation` with the fresh `revision` and
+`execution_generation` in `data`, and the same `request_id` again answers the first result.
 `mock.mutate.conflict {count}` makes the next mutations lose a race, to see the app's one retry.
 `session.detach` takes exactly `session_id` and `subscription_id` (and an `end_reason`) and answers
 `detached: false` for a subscription that isn't this socket's. Its tests: `python3 -I -m unittest

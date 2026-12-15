@@ -63,6 +63,78 @@ class Mutations(MockCase):
         again = self.mutate(ws, snapshot, "branch", {"through_message_id": rows[0]["id"]}, "once")
         self.assertEqual(first["result"], again["result"])
 
+    def test_a_model_mutation_switches_the_model_and_bumps_the_revision(self):
+        ws, _sid, stored = self.open_chat()
+        snapshot = self.fences(ws, stored)
+        answer = self.mutate(ws, snapshot, "model",
+                             {"model": "openai/gpt-5", "provider": "openrouter", "reasoning": "high"}, "model-1")
+        result = answer["result"]
+        self.assertEqual((result["operation"], result["model"], result["provider"]),
+                         ("model", "openai/gpt-5", "openrouter"))
+        self.assertEqual(result["revision"], snapshot["revision"] + 1)
+        self.assertEqual(result["execution_generation"], snapshot["execution_generation"])
+        after = self.fences(ws, stored)
+        self.assertEqual(after["revision"], snapshot["revision"] + 1)
+        self.assertEqual((after["info"]["model"], after["info"]["provider"]), ("openai/gpt-5", "openrouter"))
+
+    def test_an_expensive_model_mutation_waits_for_a_confirm_token_for_its_target(self):
+        ws, _sid, stored = self.open_chat()
+        snapshot = self.fences(ws, stored)
+        payload = {"model": "anthropic/claude-opus-4.6", "provider": "openrouter"}
+        refused = self.mutate(ws, snapshot, "model", payload, "guard-1")["result"]
+        self.assertEqual(refused["status"], "confirmation_required")
+        self.assertIs(refused["confirm_required"], True)
+        token = refused["confirm"]
+        self.assertTrue(token)
+        self.assertEqual(self.fences(ws, stored)["info"]["model"], "anthropic/claude-sonnet-4.6")
+        # The token names one target: another expensive model still waits.
+        other = self.mutate(ws, snapshot, "model",
+                            {**payload, "model": "anthropic/claude-opus-5.5"}, "guard-2")["result"]
+        self.assertEqual(other["status"], "confirmation_required")
+        cross = self.mutate(ws, snapshot, "model",
+                            {**payload, "model": "anthropic/claude-opus-5.5", "confirm": token}, "guard-3")["result"]
+        self.assertEqual(cross["status"], "confirmation_required")
+        # The exact target with its own token switches; a guard changes no revision.
+        confirmed = self.mutate(ws, snapshot, "model", {**payload, "confirm": token}, "guard-4")["result"]
+        self.assertEqual((confirmed["model"], confirmed["provider"]), (payload["model"], payload["provider"]))
+        self.assertEqual(confirmed["revision"], snapshot["revision"] + 1)
+        self.assertEqual(self.fences(ws, stored)["info"]["model"], payload["model"])
+
+    def test_a_reasoning_mutation_sets_the_level(self):
+        ws, _sid, stored = self.open_chat()
+        snapshot = self.fences(ws, stored)
+        result = self.mutate(ws, snapshot, "reasoning", {"effort": "high"}, "reason-1")["result"]
+        self.assertEqual(result["operation"], "reasoning")
+        self.assertEqual(result["effort"], "high")
+        self.assertEqual(result["model"], "anthropic/claude-sonnet-4.6")
+        self.assertEqual(result["revision"], snapshot["revision"] + 1)
+        cleared = self.mutate(ws, self.fences(ws, stored), "reasoning", {"effort": None}, "reason-2")["result"]
+        self.assertIsNone(cleared["effort"])
+
+    def test_a_model_mutation_during_a_turn_is_deferred_and_takes_over_the_next_turn(self):
+        ws, sid, stored = self.open_chat()
+        self.submit(ws, sid, "short hello")
+        self.until_event(ws, "message.start")
+        snapshot = self.fences(ws, stored)
+        result = self.mutate(ws, snapshot, "model",
+                             {"model": "openai/gpt-5", "provider": "openrouter"}, "defer-1")["result"]
+        self.assertEqual(result["status"], "deferred")
+        self.until_event(ws, "session.info", seconds=40, where=lambda p: p.get("running") is False)
+        self.submit(ws, sid, "short hello")
+        self.until_event(ws, "message.complete")
+        _, calls = self.call("GET", f"/api/mock/calls?stored={stored}")
+        submits = [call for call in calls["calls"] if call["method"] == "prompt.submit"]
+        self.assertEqual([call["model"] for call in submits], ["anthropic/claude-sonnet-4.6", "openai/gpt-5"])
+
+    def test_a_model_mutation_on_a_closed_runtime_is_not_found(self):
+        ws, _sid, stored = self.open_chat()
+        snapshot = self.fences(ws, stored)
+        status, closed = self.call("POST", "/api/mock/close-sessions", {"session_id": stored})
+        self.assertEqual((status, closed["closed"]), (200, 1))
+        answer = self.mutate(ws, snapshot, "model",
+                             {"model": "openai/gpt-5", "provider": "openrouter"}, "gone")
+        self.assertEqual(self.refusal(answer)[:2], (4001, "not_found"))
+
     def test_a_lost_race_is_refused_with_the_fresh_fences(self):
         ws, _sid, stored = self.chat_with_a_turn()
         snapshot = self.fences(ws, stored)

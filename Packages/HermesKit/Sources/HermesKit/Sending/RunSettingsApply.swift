@@ -67,6 +67,7 @@ public enum RunSettingsApply {
     ///   - runtime: The runtime id to set them on.
     ///   - set: one `config.set`: runtime, key, value.
     ///   - reattach: resumes the chat after 4001 and says what Hermes reports for the new runtime.
+    ///     Throwing ends the run before anything is sent, `CancellationError` (Stop) included.
     ///   - confirmSet: the `config.set` after the person confirmed a switch, with
     ///     `confirm_expensive_model: true`. Nil uses `set`.
     ///   - confirm: asks the person about a switch Hermes held for confirmation, and returns only
@@ -119,10 +120,10 @@ public enum RunSettingsApply {
 
         /// A new runtime starts from what Hermes reports for it, so what this device knew about the
         /// old one is set again where it differs. One resume per send: a second 4001 is a failure.
-        func resume() async -> Bool {
+        func resume() async throws -> Bool {
             guard !reattached else { return false }
             reattached = true
-            guard let resumed = try? await reattach() else { return false }
+            let resumed = try await reattach()
             runtime = resumed.runtime
             if let updated = resumed.wanted { wanted = updated }
             effective = resumed.applied ?? RunSettings()
@@ -159,7 +160,7 @@ public enum RunSettingsApply {
         func applyOnce() async throws -> Bool {
             if !modelApplied, !modelSettled, let model = wanted.model {
                 let answer = await setModel(model)
-                if case .sessionNotFound = answer, await resume() { return true }
+                if case .sessionNotFound = answer, try await resume() { return true }
                 switch answer {
                 case .applied:
                     modelTook(model)
@@ -174,7 +175,7 @@ public enum RunSettingsApply {
                         case .switchToThePickedModel:
                             confirmedModel = model
                             let confirmed = await setModel(model)
-                            if case .sessionNotFound = confirmed, await resume() { return true }
+                            if case .sessionNotFound = confirmed, try await resume() { return true }
                             switch confirmed {
                             case .applied:
                                 modelTook(model)
@@ -200,7 +201,7 @@ public enum RunSettingsApply {
                 } else {
                     answer = await setConfig(set, "reasoning", effort.rawValue)
                 }
-                if case .sessionNotFound = answer, await resume() { return true }
+                if case .sessionNotFound = answer, try await resume() { return true }
                 if case .applied = answer {
                     effortApplied = true
                     effective.effort = effort
