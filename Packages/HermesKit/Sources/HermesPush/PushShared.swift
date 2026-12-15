@@ -83,20 +83,30 @@ public final class PushShared: @unchecked Sendable {
     }
 
     public func gateway(_ installationID: String?) -> Gateway? {
-        installationID.flatMap { gateways[$0] }
+        guard let id = installationID?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+        return gateways[id]
     }
 
-    /// Remembers a gateway, giving it the first free category slot.
+    /// Remembers a gateway, giving it the first free category slot. A blank id (the relay hasn't
+    /// registered this gateway yet) changes nothing and takes no slot.
     @discardableResult
     public func remember(installationID: String, appID: UUID, name: String) -> Gateway {
+        let id = installationID.trimmingCharacters(in: .whitespacesAndNewlines)
         var all = gateways
-        for (key, value) in all where value.appID == appID && key != installationID {
-            all[key] = nil  // the gateway's Hermes home changed (a new installation)
+        guard !id.isEmpty else {
+            if let existing = all.first(where: { $0.value.appID == appID && !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                return existing.value
+            }
+            return Gateway(appID: appID, name: name, slot: nil)
         }
-        let taken = Set(all.filter { $0.key != installationID }.compactMap(\.value.slot))
-        let slot = all[installationID]?.slot ?? (0..<NotificationCatalog.slotCount).first { !taken.contains($0) }
+        for (key, value) in all where (value.appID == appID && key != id)
+            || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            all[key] = nil  // the gateway's Hermes home changed (a new installation), or an old blank
+        }
+        let taken = Set(all.filter { $0.key != id }.compactMap(\.value.slot))
+        let slot = all[id]?.slot ?? (0..<NotificationCatalog.slotCount).first { !taken.contains($0) }
         let record = Gateway(appID: appID, name: name, slot: slot)
-        all[installationID] = record
+        all[id] = record
         gateways = all
         openCounts = openCounts.filter { all[$0.key] != nil }
         return record

@@ -270,6 +270,37 @@ import Testing
         #expect(shared.deviceID == shared.deviceID && shared.deviceID.hasPrefix("dev-"))
     }
 
+    @Test func blankInstallationIDsAreNotRemembered() {
+        let shared = PushShared(suiteName: "push-tests-\(UUID().uuidString)")
+        let home = UUID(), vps = UUID()
+        #expect(shared.remember(installationID: "inst_home", appID: home, name: "Home").slot == 0)
+        // A blank id from a gateway whose relay registration failed leaves the known gateway alone.
+        #expect(shared.remember(installationID: "  ", appID: home, name: "Home").slot == 0)
+        #expect(shared.gateways.keys.sorted() == ["inst_home"])
+        #expect(shared.gateways["inst_home"]?.slot == 0)
+        // Nor does it create a blank gateway or take the next free category slot.
+        #expect(shared.remember(installationID: "", appID: vps, name: "VPS").slot == nil)
+        #expect(shared.gateways[""] == nil && shared.gateways["  "] == nil)
+        #expect(shared.remember(installationID: "inst_vps", appID: vps, name: "VPS").slot == 1)
+    }
+
+    @Test func appPushClientTreatsABlankInstallationIDAsAbsent() async throws {
+        let client = AppPushClient { _, params in
+            let arg = params["arg"]?.stringValue ?? ""
+            if arg.hasPrefix("status") {
+                return .object(["type": .string("plugin"), "output": .string(#"{"ok": true, "version": "1.0.0", "registered": false, "open": 0, "gateway": {"id": "", "name": "mac"}}"#)])
+            }
+            return .object(["type": .string("plugin"), "output": .string(#"{"ok": true, "gateway": {"id": "", "name": "mac"}, "relay": "error: relay down", "version": "1.0.0"}"#)])
+        }
+        let status = try await client.status(deviceID: "dev-1")
+        #expect(status.installationID == nil)
+        let device = AppPushClient.Device(id: "dev-1", token: "ab12", topic: "co.caffeinatedcode.hermes.dev", environment: "development",
+                                          publicKey: "B6N8vBQgk8i3VdwbEOhstCY3StFqqFPtC9/AsrhtHHw=", platform: "ios", name: "iPhone", appVersion: "1.0")
+        let registration = try await client.register(device, preferences: PushPreferences())
+        #expect(registration.installationID.isEmpty)
+        #expect(registration.relay == "error: relay down")
+    }
+
     @Test func preferencesUseThePluginsKeys() throws {
         var prefs = PushPreferences()
         prefs.replyAfter = 45

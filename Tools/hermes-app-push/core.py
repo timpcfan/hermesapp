@@ -272,8 +272,11 @@ class Push:
         notice = notices.Notice(kind="test", id=f"test-{int(time.time())}", title="Push notifications are on",
                                 body=f"{self.gateway_name()} can reach this device.",
                                 hidden=f"Test from {self.gateway_name()}")
-        result = self.relay.post(notices.apns_request(device, notice, self.gateway(), 0, [],
-                                                      recent_reads(self.store.read())))
+        try:
+            result = self.relay.send(notices.apns_request(device, notice, self.gateway(), 0, [],
+                                                          recent_reads(self.store.read())))
+        except Exception as exc:
+            return {"ok": False, "error": f"app push: {exc}"}
         self._handle_result(device_id, result)
         return {"ok": result.get("status") == 200, "status": result.get("status"), "reason": result.get("reason")}
 
@@ -951,18 +954,32 @@ class Push:
                                   text=text, failed=failed)
         state = self.store.read()
         sent = 0
+        tracked = []  # devices sent this reply: a read elsewhere clears it there, like deliver()
+        errors = []
         read = recent_reads(state)
         for device_id, device in state["devices"].items():
             if not self._wants(device_id, device, notice):
                 continue
             request = notices.apns_request(device, notice, self.gateway(), len(state["requests"]), [], read)
             try:
-                result = await asyncio.to_thread(self.relay.post, request)
+                result = await asyncio.to_thread(self.relay.send, request)
             except Exception as exc:
-                return {"error": f"app push: {exc}"}
+                errors.append(f"{device_id}: {exc}")
+                continue
             self._handle_result(device_id, result)
-            sent += 1
-        return {"success": True, "message_id": notice.id, "devices": sent}
+            if result.get("status") == 200:
+                sent += 1
+                tracked.append(device_id)
+            else:
+                reason = str(result.get("reason") or "")
+                errors.append(f"{device_id}: APNs HTTP {result.get('status')}" + (f" {reason}" if reason else ""))
+        self._delivered(notice, tracked)
+        if errors and not sent:
+            return {"error": f"app push: {'; '.join(errors)}"}
+        answer = {"success": True, "message_id": notice.id, "devices": sent}
+        if errors:
+            answer["errors"] = errors
+        return answer
 
     # -- helpers for hooks -----------------------------------------------------------------------------------
 

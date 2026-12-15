@@ -124,9 +124,14 @@ public struct AppPushClient: Sendable {
         let answer = try await run("register", args)
         guard let id = answer["gateway"]?["id"]?.stringValue else { throw Failure.malformed }
         return Registration(
-            installationID: id, gatewayName: answer["gateway"]?["name"]?.stringValue ?? "",
+            installationID: Self.nonEmptyID(id) ?? "", gatewayName: answer["gateway"]?["name"]?.stringValue ?? "",
             relay: answer["relay"]?.stringValue ?? "ok", version: answer["version"]?.stringValue
         )
+    }
+
+    private static func nonEmptyID(_ raw: String?) -> String? {
+        guard let id = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !id.isEmpty else { return nil }
+        return id
     }
 
     public func unregister(deviceID: String) async throws {
@@ -223,7 +228,7 @@ public struct AppPushClient: Sendable {
             version: answer["version"]?.stringValue,
             registered: answer["registered"]?.boolValue ?? false,
             open: Int(answer["open"]?.doubleValue ?? 0),
-            installationID: answer["gateway"]?["id"]?.stringValue,
+            installationID: Self.nonEmptyID(answer["gateway"]?["id"]?.stringValue),
             relayError: answer["relay_error"]?.stringValue,
             reads: Self.reads(in: answer)
         )

@@ -29,6 +29,7 @@ logger = logging.getLogger("hermes_app_push")
 
 DEFAULT_RELAY = "https://push.hermesapp.dev"
 CLIENT = "hermes-app-push/1.0"
+MAX_ATTEMPTS = 3
 # APNs reasons that mean the token will never work again: forget the device.
 DEAD_TOKEN_REASONS = {"BadDeviceToken", "Unregistered", "DeviceTokenNotForTopic", "ExpiredToken"}
 
@@ -42,7 +43,24 @@ class Delivery:
 
 
 class RelayError(Exception):
-    pass
+    def __init__(self, message: str, retryable: bool = True):
+        super().__init__(message)
+        self.retryable = retryable
+
+
+def _status(result: dict) -> int:
+    try:
+        return int(result.get("status") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _dead_token(result: dict) -> bool:
+    return _status(result) == 410 or result.get("reason") in DEAD_TOKEN_REASONS
+
+
+def _transient(status: int) -> bool:
+    return status == 0 or status == 429 or status >= 500
 
 
 class Relay:
@@ -90,7 +108,12 @@ class Relay:
     # -- sending ------------------------------------------------------------------------------------
 
     def post(self, request: dict, client=None) -> dict:
-        """Send one push now (blocking). Re-registers once if the relay no longer knows us."""
+        """Send one push now (blocking). Re-registers once if the relay no longer knows us.
+
+        The relay answers HTTP 200 with APNs's own status in the body. A dead token is returned so
+        the caller forgets the device; any other non-200 APNs status raises instead of looking like
+        success.
+        """
         import httpx
         owns = client is None
         client = client or httpx.Client(timeout=10.0)
@@ -104,20 +127,63 @@ class Relay:
                 if response.status_code == 401 and attempt == 0:
                     self.store.forget_relay_credentials()
                     continue
+                if response.status_code == 401:
+                    raise RelayError("relay refused this installation", retryable=False)
                 if response.status_code == 429:
                     raise RelayError("relay rate limit")
                 if response.status_code >= 500:
                     raise RelayError(f"relay HTTP {response.status_code}")
+                if response.status_code >= 300:
+                    raise RelayError(f"relay refused the push: HTTP {response.status_code}", retryable=False)
                 try:
                     body = response.json()
                 except ValueError:
-                    body = {}
+                    raise RelayError("relay answered with invalid JSON", retryable=False)
+                if not isinstance(body, dict):
+                    raise RelayError("relay answered with a malformed body", retryable=False)
                 body.setdefault("status", response.status_code)
-                return body
-            raise RelayError("relay refused this installation")
+                status = _status(body)
+                if status == 200 or _dead_token(body):
+                    return body
+                reason = str(body.get("reason") or "")
+                detail = f"APNs HTTP {status}" + (f" {reason}" if reason else "")
+                raise RelayError(detail, retryable=_transient(status))
+            raise RelayError("relay refused this installation", retryable=False)
         finally:
             if owns:
                 client.close()
+
+    def send(self, request: dict, client=None, delivery: Delivery | None = None) -> dict:
+        """Send one push with bounded retries for transient failures. Raises when it gives up."""
+        attempts = delivery.attempts if delivery is not None else 0
+        while True:
+            try:
+                result = self.post(request, client)
+            except Exception as exc:
+                attempts += 1
+                if delivery is not None:
+                    delivery.attempts = attempts
+                self.last_error = str(exc)
+                if not getattr(exc, "retryable", True) or attempts >= MAX_ATTEMPTS:
+                    raise
+                time.sleep(min(2 ** attempts, 8))
+                continue
+            status = _status(result)
+            if status == 200:
+                self.last_ok_at, self.last_error = time.time(), None
+                return result
+            reason = str(result.get("reason") or "")
+            detail = f"APNs HTTP {status}" + (f" {reason}" if reason else "")
+            if _dead_token(result):
+                self.last_error = detail
+                return result
+            attempts += 1
+            if delivery is not None:
+                delivery.attempts = attempts
+            self.last_error = detail
+            if not _transient(status) or attempts >= MAX_ATTEMPTS:
+                raise RelayError(detail, retryable=_transient(status))
+            time.sleep(min(2 ** attempts, 8))
 
     def enqueue(self, delivery: Delivery) -> None:
         try:
@@ -147,18 +213,11 @@ class Relay:
                     self._queue.task_done()
 
     def _deliver(self, delivery: Delivery, client) -> None:
-        while True:
-            try:
-                result = self.post(delivery.request, client)
-                break
-            except Exception as exc:  # network, relay down, rate limit
-                delivery.attempts += 1
-                self.last_error = str(exc)
-                if delivery.attempts >= 3:
-                    logger.warning("app push: gave up on a notification: %s", exc)
-                    return
-                time.sleep(min(2 ** delivery.attempts, 8))
-        self.last_ok_at, self.last_error = time.time(), None
+        try:
+            result = self.send(delivery.request, client, delivery=delivery)
+        except Exception as exc:  # network, relay down, APNs transient or refused
+            logger.warning("app push: gave up on a notification: %s", exc)
+            return
         if delivery.on_done is not None:
             try:
                 delivery.on_done(result)

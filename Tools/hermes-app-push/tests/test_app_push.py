@@ -58,9 +58,11 @@ sys.path.insert(0, str(SOURCE))
 
 class FakeRelay(BaseHTTPRequestHandler):
     pushes: list[dict] = []
+    delivered: list[dict] = []
     raw: list[str] = []
     installations = 0
     dead_tokens: set[str] = set()
+    failures: dict[str, int] = {}
 
     def log_message(self, *args):
         pass
@@ -84,8 +86,12 @@ class FakeRelay(BaseHTTPRequestHandler):
             FakeRelay.raw.append(body)
             request = json.loads(body)
             FakeRelay.pushes.append(request)
+            if FakeRelay.failures.get(request["token"], 0) > 0:
+                FakeRelay.failures[request["token"]] -= 1
+                return self._json(200, {"status": 500, "reason": "InternalServerError"})
             if request["token"] in FakeRelay.dead_tokens:
                 return self._json(200, {"status": 410, "reason": "Unregistered"})
+            FakeRelay.delivered.append(request)
             return self._json(200, {"status": 200, "apns_id": f"apns-{len(FakeRelay.pushes)}"})
         self._json(404, {})
 
@@ -2438,3 +2444,105 @@ def test_an_approval_withdrawn_by_stop_comes_off(reading):
     assert result.get("cancelled")
     wait_for(lambda: _open_count(handler, "stopped-phone") == before)
     assert request_id not in push.store.read()["requests"]
+
+
+def _relay_module():
+    return sys.modules[_core_module().__name__.rsplit(".", 1)[0] + ".relay"]
+
+
+def test_transient_apns_failure_is_retried_and_success_not_repeated(hermes, monkeypatch):
+    plugins, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    monkeypatch.setattr(_relay_module(), "time", types.SimpleNamespace(sleep=lambda _s: None, time=time.time))
+    key, token = make_device(handler, "retry-phone", reply_after=0)
+    FakeRelay.failures[token] = 1
+    presence(handler, "retry-phone", state="away")
+    finish_turn(plugins, "20261215_retry_chat", "retry-turn-1")
+    sent = wait_for(lambda: next((p for p in FakeRelay.delivered if p["token"] == token and p["push_type"] == "alert"), None))
+    assert opened(key, sent)["kind"] == "reply"
+    # APNs's 500 was HTTP 200 from the relay: it is retried, and the success is delivered exactly once.
+    assert len(pushes_for(token, "alert")) == 2
+    assert sum(1 for p in FakeRelay.delivered if p["token"] == token and p["push_type"] == "alert") == 1
+    FakeRelay.failures.pop(token, None)
+
+
+def test_a_permanent_apns_failure_retries_boundedly_and_the_worker_recovers(hermes, monkeypatch):
+    plugins, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    monkeypatch.setattr(_relay_module(), "time", types.SimpleNamespace(sleep=lambda _s: None, time=time.time))
+    key, token = make_device(handler, "retry-never", reply_after=0)
+    FakeRelay.failures[token] = 99
+    presence(handler, "retry-never", state="away")
+    finish_turn(plugins, "20261215_retry_fail_chat", "retry-turn-2")
+    wait_for(lambda: len(pushes_for(token, "alert")) == 3)
+    time.sleep(0.2)
+    assert len(pushes_for(token, "alert")) == 3
+    assert not any(p["token"] == token for p in FakeRelay.delivered)
+    # A later notice still gets its own bounded attempts; the queue worker survived the failure.
+    FakeRelay.failures.pop(token, None)
+    before = len(pushes_for(token, "alert"))
+    finish_turn(plugins, "20261215_retry_ok_chat", "retry-turn-3")
+    wait_for(lambda: len(pushes_for(token, "alert")) == before + 1)
+    sent = wait_for(lambda: next((p for p in FakeRelay.delivered if p["token"] == token and p["push_type"] == "alert"), None))
+    assert opened(key, sent)["kind"] == "reply"
+    assert sum(1 for p in FakeRelay.delivered if p["token"] == token) == 1
+
+
+def test_cron_retries_transient_failures_without_repeating_successes(reading, monkeypatch):
+    plugins, handler, push, later = reading
+    monkeypatch.setattr(_relay_module(), "time", types.SimpleNamespace(sleep=lambda _s: None, time=time.time))
+    import asyncio
+    key, token = make_device(handler, "cron-retry", tasks="all")
+    _fail_key, fail_token = make_device(handler, "cron-retry-fail", tasks="all")
+    FakeRelay.failures[token] = 1
+    FakeRelay.failures[fail_token] = 99
+    before_token = len(pushes_for(token, "alert"))
+    before_fail = len(pushes_for(fail_token, "alert"))
+    before_delivered = len(FakeRelay.delivered)
+    res = asyncio.run(push.send_cron("all", "Cronjob Response: Retry\n(job_id: job_cron_retry)\n----\n\nDone."))
+    assert res["success"]
+    assert any("dev-cron-retry-fail" in err for err in res.get("errors", []))
+    delivered = [p for p in FakeRelay.delivered[before_delivered:] if p["token"] in (token, fail_token)]
+    assert [p["token"] for p in delivered].count(token) == 1
+    assert not any(p["token"] == fail_token for p in delivered)
+    assert len(pushes_for(token, "alert")) == before_token + 2  # one 500, then one success
+    assert len(pushes_for(fail_token, "alert")) == before_fail + 3  # bounded attempts
+    alert = pushes_for(token, "alert")[-1]
+    assert opened(key, alert)["kind"] == "task"
+    FakeRelay.failures.pop(token, None)
+    FakeRelay.failures.pop(fail_token, None)
+
+
+def test_cron_bot_chat_reply_is_recorded_and_cleared_by_a_read(reading):
+    plugins, handler, push, later = reading
+    import asyncio
+    from cron import jobs as cron_jobs
+    key, token = make_device(handler, "cron-read-phone", tasks="all", replies=False)
+    session = "bot-chat-cron-read"
+    job = cron_jobs.create_job(prompt="Summarize cron read", schedule="every 1h", name="Cron read",
+                               deliver=f"local:{session},apppush:all")
+    # The Bot Chat exists in the app's list, but nobody marked it unread when leaving: the cron reply
+    # itself is what makes it unread, and a read elsewhere must clear it and wake this device.
+    presence(handler, "cron-read-phone", state="away", unread={"chats": [], "rooms": []},
+             listed={"chats": [session], "rooms": []})
+    later.run()  # flush the presence badge timer, leaving only the cron reply's timer
+    before = time.time()
+    res = asyncio.run(push.send_cron(
+        "all", f"Cronjob Response: Cron read\n(job_id: {job['id']})\n-------------\n\nAll green."))
+    assert res["success"]
+    alert = next(p for p in pushes_for(token, "alert") if p.get("collapse_id") == res["message_id"])
+    content = opened(key, alert)
+    assert content["kind"] == "reply" and content["session_id"] == session
+    state = push.store.read()
+    assert state["delivered"]["dev-cron-read-phone"]["chats"][session] >= before - 0.01
+    assert session in state["badges"]["dev-cron-read-phone"]["chats"]
+    assert later.delays(("badge", "dev-cron-read-phone")) == [3.0]
+    # Read on another device: the phone owes a read push and loses the delivered/unread mark.
+    read(handler, "cron-read-tablet", chats=[session])
+    assert ("read", "dev-cron-read-phone") in push._due
+    state = push.store.read()
+    assert session not in state["delivered"]["dev-cron-read-phone"]["chats"]
+    assert list(state["cleared"]["dev-cron-read-phone"]["chats"]) == [session]
+    later.run()
+    body = opened(key, wait_for(lambda: next(iter(reads_for(key, token)), None)))
+    assert list(read_times(body)) == [session]

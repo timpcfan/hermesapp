@@ -470,8 +470,10 @@ final class PushCenter {
                     _ = try? await client.unregister(deviceID: shared.deviceID)
                     return
                 }
-                shared.remember(installationID: registration.installationID, appID: id, name: workspace.bot.name)
-                if !registration.installationID.isEmpty { shared.registeredOwnKey(installation: registration.installationID) }
+                if !registration.installationID.isEmpty {
+                    shared.remember(installationID: registration.installationID, appID: id, name: workspace.bot.name)
+                    shared.registeredOwnKey(installation: registration.installationID)
+                }
                 notePluginVersion(registration.version, of: workspace)
                 registerCategories()
                 gatewayStates[id] = .on(relay: registration.relay == "ok" ? nil : registration.relay)
@@ -479,7 +481,7 @@ final class PushCenter {
             } else {
                 let status = try await client.status(deviceID: shared.deviceID)
                 if stoppedMeanwhile(id) { return }
-                if let installation = status.installationID {
+                if let installation = status.installationID, !installation.isEmpty {
                     shared.remember(installationID: installation, appID: id, name: workspace.bot.name)
                 }
                 notePluginVersion(status.version, of: workspace)
@@ -495,7 +497,7 @@ final class PushCenter {
             let status = try await client.status(deviceID: shared.deviceID)
             if stoppedMeanwhile(id) { return }
             // Its open requests count in the Dock badge, as on the iPhone: they're kept by installation.
-            if let installation = status.installationID {
+            if let installation = status.installationID, !installation.isEmpty {
                 shared.remember(installationID: installation, appID: id, name: workspace.bot.name)
                 shared.recordOpen(status.open, gateway: installation)
                 if let reads = status.reads { followReads(reads, in: workspace) }
@@ -849,7 +851,8 @@ final class PushCenter {
     #endif
 
     func installationID(for appID: UUID) -> String? {
-        shared.gateways.first { $0.value.appID == appID }?.key
+        shared.gateways.first { $0.value.appID == appID
+            && !$0.key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }?.key
     }
 
     // MARK: - Badge
@@ -863,7 +866,7 @@ final class PushCenter {
         for workspace in model.workspaces.values where gatewayStates[workspace.id]?.isOn == true {
             guard let roster = workspace.roster, roster.state.isOnline,
                   let status = try? await AppPushClient(transport: { try await roster.request($0, $1) }).status(deviceID: deviceID),
-                  let installation = status.installationID
+                  let installation = status.installationID, !installation.isEmpty
             else { continue }
             shared.recordOpen(status.open, gateway: installation)
             if let reads = status.reads { followReads(reads, in: workspace) }
