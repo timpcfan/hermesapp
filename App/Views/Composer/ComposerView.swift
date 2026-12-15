@@ -1012,6 +1012,8 @@ struct ComposerView: View {
     private func sendRecording() {
         Task {
             guard let recording = await recorder.finish() else {
+                // A finished recording that couldn't be joined says why instead.
+                guard recorder.failure == nil else { return }
                 // Too short to be a message.
                 showsHoldHint = true
                 try? await Task.sleep(for: .seconds(2))
@@ -1025,7 +1027,7 @@ struct ComposerView: View {
                 return
             }
             do {
-                let kept = try VoiceMessageStore.keep(recording.file, as: VoiceMessageFile.name())
+                let kept = try VoiceMessageStore.keep(recording.file, as: VoiceMessageFile.name(), gateway: workspace.id)
                 conversation.sendVoiceMessage(transcript: transcript, recording: kept)
                 sentVoiceMessages += 1
             } catch {

@@ -1,4 +1,3 @@
-@preconcurrency import AVFoundation
 import Foundation
 import HermesKit
 import Observation
@@ -84,6 +83,13 @@ final class VoiceRecorder {
     @ObservationIgnored private var lease: AudioLease?
     @ObservationIgnored private var input: SpeechInput?
     @ObservationIgnored private var writer: VoiceFileWriter?
+    /// The writer's close, so a cancel meanwhile lets its queue finish before the file goes.
+    @ObservationIgnored private var writerClosing: (id: UUID, task: Task<TimeInterval, Never>)?
+    /// One recording's identity: a cancel or a new recording changes it, a pause followed by Send
+    /// doesn't, so an in-flight close still counts for the same recording's length.
+    @ObservationIgnored private var recordingSession = UUID()
+    /// Writer closes whose seconds are already in `closedDuration`.
+    @ObservationIgnored private var accountedCloses: Set<UUID> = []
     @ObservationIgnored private var segments: [URL] = []
     /// Seconds in the segments already closed.
     @ObservationIgnored private var closedDuration: TimeInterval = 0
@@ -133,9 +139,11 @@ final class VoiceRecorder {
     func pause() async {
         guard isRecording || phase == .preparing else { return }
         generation += 1
-        await closeSegment()
-        await join()
+        let attempt = generation
+        await closeSegment(attempt: attempt)
+        guard attempt == generation, await join(attempt: attempt) else { return }
         await recoverMissedWords()
+        guard attempt == generation else { return }
         phase = .review
     }
 
@@ -160,10 +168,13 @@ final class VoiceRecorder {
     func finish() async -> Recording? {
         guard phase != .idle else { return nil }
         generation += 1
+        let attempt = generation
         playback.stop()
-        await closeSegment()
-        await join()
+        await closeSegment(attempt: attempt)
+        guard attempt == generation, await join(attempt: attempt) else { return nil }
+        guard attempt == generation else { return nil }
         await recoverMissedWords()
+        guard attempt == generation else { return nil }
         let words = transcript
         let total = duration
         guard let file = segments.first, total >= Self.minimum || !words.isEmpty else {
@@ -182,19 +193,27 @@ final class VoiceRecorder {
         let input = input
         let writer = writer
         let lease = lease
+        let closing = writerClosing?.task
         self.input = nil
         self.writer = nil
         self.lease = nil
+        self.writerClosing = nil
         listeners?.cancel()
         listeners = nil
         transcriber?.cancel()
         transcriber = nil
+        let files = segments
+        segments = []
+        phase = .idle
+        reset()
         Task {
             await input?.cancel()
+            // The writer's queue may still have buffers: close it before its file is removed.
             _ = await writer?.close()
+            _ = await closing?.value
             if let lease { await AudioCoordinator.shared.release(lease) }
+            for url in files { try? FileManager.default.removeItem(at: url) }
         }
-        discard()
     }
 
     /// The recording so far, for Review's player.
@@ -245,6 +264,8 @@ final class VoiceRecorder {
         closedDuration = 0
         earlierWords = ""
         lockWhenReady = false
+        recordingSession = UUID()
+        accountedCloses = []
     }
 
     private func discard() {
@@ -355,7 +376,10 @@ final class VoiceRecorder {
     }
 
     /// Stops this stretch: the last words settle, the file is finished, the microphone goes back.
-    private func closeSegment() async {
+    private func closeSegment(attempt: Int) async {
+        let session = recordingSession
+        // A close from an earlier stop may still be finishing its writer: wait for it too.
+        let pending = writerClosing
         // The transcriber never joined this stretch: its words are only in the file.
         if input == nil, writer != nil { missedWords = true }
         let input = input
@@ -364,39 +388,75 @@ final class VoiceRecorder {
         self.input = nil
         self.writer = nil
         self.lease = nil
+        // Queued before this waits on the transcriber: a cancel meanwhile can wait on the same
+        // close instead of deleting a file the writer's queue is still encoding.
+        var closing: (id: UUID, task: Task<TimeInterval, Never>)?
+        if let writer {
+            let close = (id: UUID(), task: Task { await writer.close() })
+            writerClosing = close
+            closing = close
+        }
         if let input {
             let words = await input.stop()
-            if !words.isEmpty {
+            if attempt == generation, !words.isEmpty {
                 finalized = words
                 volatile = ""
             }
         }
-        listeners?.cancel()
-        listeners = nil
-        transcriber?.cancel()
-        transcriber = nil
-        if let writer {
-            closedDuration += await writer.close()
-            duration = closedDuration
+        // A recording started meanwhile has listeners and a transcriber of its own.
+        if attempt == generation {
+            listeners?.cancel()
+            listeners = nil
+            transcriber?.cancel()
+            transcriber = nil
+        }
+        if let pending {
+            await countClosedSegment(pending, session: session)
+        }
+        if let closing {
+            await countClosedSegment(closing, session: session)
         }
         if let lease { await AudioCoordinator.shared.release(lease) }
+        guard attempt == generation else { return }
         if edited == nil { edited = transcript }
         finalized = ""
         volatile = ""
         earlierWords = ""
     }
 
-    /// One file from the segments recorded so far.
-    private func join() async {
-        guard segments.count > 1 else { return }
+    /// Waits for a segment's writer to finish and adds its length once, for the recording it
+    /// belonged to: a pause followed by Send must not lose the last stretch's time.
+    private func countClosedSegment(_ closing: (id: UUID, task: Task<TimeInterval, Never>), session: UUID) async {
+        let seconds = await closing.task.value
+        // A recording started meanwhile has its own close to wait for.
+        if writerClosing?.id == closing.id { writerClosing = nil }
+        guard session == recordingSession, accountedCloses.insert(closing.id).inserted else { return }
+        closedDuration += seconds
+        duration = closedDuration
+    }
+
+    /// One file from the segments recorded so far. `false` when they couldn't be joined: the
+    /// recording is then dropped whole, never sent as only its first stretch.
+    private func join(attempt: Int) async -> Bool {
+        guard segments.count > 1 else { return true }
         let parts = segments
         let joined = VoiceMessageStore.segmentURL()
         do {
             try await VoiceFileWriter.join(parts, into: joined)
+            guard attempt == generation else {
+                try? FileManager.default.removeItem(at: joined)
+                return false
+            }
             for url in parts { try? FileManager.default.removeItem(at: url) }
             segments = [joined]
+            return true
         } catch {
+            try? FileManager.default.removeItem(at: joined)
             Self.logger.error("couldn't join the recording: \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
+            guard attempt == generation else { return false }
+            discard()
+            failure = String(localized: "Couldn't finish the recording. Try again.")
+            return false
         }
     }
 
@@ -435,193 +495,5 @@ final class VoiceRecorder {
         default:
             break
         }
-    }
-}
-
-/// Encodes the microphone to AAC as it arrives, off the audio thread, and reports levels and time.
-nonisolated final class VoiceFileWriter: @unchecked Sendable {
-    struct Progress: Sendable {
-        var levels: [Float]
-        var seconds: TimeInterval
-    }
-
-    private let url: URL
-    private let queue = DispatchQueue(label: "co.caffeinatedcode.hermes.voice-writer", qos: .userInitiated)
-    private let progress: AsyncStream<Progress>.Continuation
-    /// Only touched on `queue`.
-    private var file: AVAudioFile?
-    private var converter: AVAudioConverter?
-    private var failed = false
-    private var frames: AVAudioFramePosition = 0
-    private var meter = LevelWindow()
-    var consumer: UUID?
-    weak var graph: AudioGraph?
-
-    /// AAC mono at 24 kHz, about 32 kbps (`docs/voice.md` §2).
-    static var settings: [String: Any] {
-        [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 24_000,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderBitRateKey: 32_000,
-        ]
-    }
-
-    init(url: URL, progress: AsyncStream<Progress>.Continuation) {
-        self.url = url
-        self.progress = progress
-    }
-
-    /// From the input tap: copied, then encoded on the writer's queue.
-    func append(_ buffer: AVAudioPCMBuffer) {
-        guard let copy = Self.copy(buffer) else { return }
-        queue.async { self.write(copy) }
-    }
-
-    /// Finishes the file. Returns its length in seconds.
-    func close() async -> TimeInterval {
-        if let consumer { graph?.removeInputConsumer(consumer) }
-        consumer = nil
-        return await withCheckedContinuation { continuation in
-            queue.async {
-                let seconds = self.file.map { Double(self.frames) / $0.processingFormat.sampleRate } ?? 0
-                self.file?.close()
-                self.file = nil
-                self.progress.finish()
-                continuation.resume(returning: seconds)
-            }
-        }
-    }
-
-    private func write(_ buffer: AVAudioPCMBuffer) {
-        guard !failed else { return }
-        do {
-            if file == nil {
-                let file = try AVAudioFile(forWriting: url, settings: Self.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-                self.file = file
-                meter = LevelWindow(window: Int(file.processingFormat.sampleRate / 20))
-            }
-            // The microphone's rate changes mid-message when AirPods connect or a call comes in.
-            if let file, converter?.inputFormat != buffer.format {
-                converter = AVAudioConverter(from: buffer.format, to: file.processingFormat)
-            }
-            guard let file, let converter else { return }
-            let ratio = file.processingFormat.sampleRate / buffer.format.sampleRate
-            let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
-            guard let output = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: capacity) else { return }
-            var given = false
-            var error: NSError?
-            converter.convert(to: output, error: &error) { _, status in
-                if given {
-                    status.pointee = .noDataNow
-                    return nil
-                }
-                given = true
-                status.pointee = .haveData
-                return buffer
-            }
-            if let error { throw error }
-            guard output.frameLength > 0 else { return }
-            try file.write(from: output)
-            frames += AVAudioFramePosition(output.frameLength)
-            let levels = meter.add(output)
-            progress.yield(Progress(levels: levels, seconds: Double(frames) / file.processingFormat.sampleRate))
-        } catch {
-            failed = true
-            VoiceRecorder.logger.error("voice message encoding failed: \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
-        }
-    }
-
-    private static func copy(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
-        copy.frameLength = buffer.frameLength
-        let source = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
-        let target = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-        for (from, to) in zip(source, target) {
-            guard let data = from.mData, let destination = to.mData else { continue }
-            memcpy(destination, data, Int(min(from.mDataByteSize, to.mDataByteSize)))
-        }
-        return copy
-    }
-
-    /// Joins recordings into one `.m4a`, in order.
-    @concurrent static func join(_ parts: [URL], into url: URL) async throws {
-        var output: AVAudioFile?
-        for part in parts {
-            let input = try AVAudioFile(forReading: part)
-            if output == nil {
-                output = try AVAudioFile(forWriting: url, settings: settings, commonFormat: .pcmFormatFloat32, interleaved: false)
-            }
-            guard let output, let buffer = AVAudioPCMBuffer(pcmFormat: input.processingFormat, frameCapacity: 8192) else { continue }
-            while input.framePosition < input.length {
-                try input.read(into: buffer)
-                guard buffer.frameLength > 0 else { break }
-                try output.write(from: buffer)
-            }
-        }
-        output?.close()
-    }
-}
-
-/// Levels per 50 ms of a stream of buffers.
-nonisolated struct LevelWindow {
-    var window = 1200
-    private var sum: Float = 0
-    private var count = 0
-
-    init(window: Int = 1200) {
-        self.window = max(1, window)
-    }
-
-    mutating func add(_ buffer: AVAudioPCMBuffer) -> [Float] {
-        guard let samples = buffer.floatChannelData?[0] else { return [] }
-        var levels: [Float] = []
-        for index in 0..<Int(buffer.frameLength) {
-            sum += samples[index] * samples[index]
-            count += 1
-            if count == window {
-                levels.append(AudioLevel.normalised(rms: (sum / Float(count)).squareRoot()))
-                sum = 0
-                count = 0
-            }
-        }
-        return levels
-    }
-}
-
-/// Where voice messages live on this device: recordings, and messages fetched from the gateway to
-/// play. A message's file is named `voice-<uuid>.m4a` everywhere, so one name finds it.
-nonisolated enum VoiceMessageStore {
-    static var directory: URL {
-        let url = HermesStorage.cachesRoot.appending(path: "VoiceMessages", directoryHint: .isDirectory)
-        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        return url
-    }
-
-    /// A stretch of recording, until it's sent.
-    static func segmentURL() -> URL {
-        URL.temporaryDirectory.appending(path: "recording-\(UUID().uuidString).m4a")
-    }
-
-    /// Where a message's audio is kept on this device.
-    static func localURL(for path: String) -> URL {
-        directory.appending(path: (path as NSString).lastPathComponent)
-    }
-
-    /// The audio for `path`, if this device has it.
-    static func existing(_ path: String) -> URL? {
-        if path.hasPrefix("file://"), let url = URL(string: path) {
-            return FileManager.default.fileExists(atPath: url.path) ? url : nil
-        }
-        let url = localURL(for: path)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
-    }
-
-    /// Keeps a recording under its message name.
-    static func keep(_ recording: URL, as name: String) throws -> URL {
-        let target = localURL(for: name)
-        try? FileManager.default.removeItem(at: target)
-        try FileManager.default.moveItem(at: recording, to: target)
-        return target
     }
 }

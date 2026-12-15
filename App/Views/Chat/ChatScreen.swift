@@ -676,6 +676,7 @@ struct ChatScreen: View {
                 // Voice messages and the Bot's audio play from the chat's gateway; replies are
                 // read in the Bot's voice (`docs/voice.md` §2, §3).
                 .environment(\.clipBackend, conversation.audioBackend?.client)
+                .environment(\.clipGateway, Optional(workspace.id))
                 .environment(\.listenContext, listenContext)
                 .task(id: workspace.roster?.isConnected) {
                     await VoiceSetup.of(workspace).checkIfStale(profile: conversation.botName)

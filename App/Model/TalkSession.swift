@@ -552,10 +552,13 @@ final class TalkSession: Identifiable, TalkDisplay {
         return talkBackend
     }
 
-    /// Keeps the Bot's voice warm for the call; nothing waits for it.
+    /// Keeps the Bot's voice warm for the call; nothing waits for it. `TalkTTsLease` retires this
+    /// call's lease when it ends and `TTSWarmLease` sends every lease's changes in the order asked.
     private func activateTalkLease(_ backend: TalkBackend) {
         TalkTTsLease.shared.activate(owner: id, profile: backend.profile) { active, profile in
-            await backend.client.ttsLease("app:talk", active: active, profile: profile)
+            TTSWarmLease.shared.set("app:talk", active: active, profile: profile) { lease, active, profile in
+                await backend.client.ttsLease(lease, active: active, profile: profile)
+            }
         }
     }
 

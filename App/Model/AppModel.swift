@@ -655,6 +655,9 @@ final class AppModel {
         workspace?.plugins.forget()
         workspace?.pluginHub.forget()
         workspace?.imageStore.removeAll()
+        // Voice messages cached from this gateway fill again from it when a bubble opens; a
+        // removed gateway takes only its own cache with it.
+        VoiceMessageStore.removeAll(gateway: botID)
         TranscriptCache.removeAll(gateway: botID)
         KeptTurns().removeAll(gateway: botID)
         RosterCache.remove(botID)

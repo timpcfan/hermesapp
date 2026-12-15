@@ -46,7 +46,8 @@ quality is on). One input tap feeds the encoder (`VoiceFileWriter`: AAC mono, 24
 `.m4a`, encoded off the audio thread), the waveform (levels every 50 ms) and `SpeechInput`.
 Recording starts at once; the transcriber joins when its model is ready (prepared once, and
 ahead of time when the model is already on the device). Each stretch between pauses is a file;
-pausing joins them.
+pausing joins them. A join that fails drops the recording whole rather than sending only its
+first stretch, and leaves no part-written file behind.
 
 **Sending** (`ConversationModel.sendVoiceMessage`):
 
@@ -76,8 +77,10 @@ pausing joins them.
   it's the transcript alone.
 - While Hermes works it waits in Up Next, like any message with a file (a recording can't steer);
   the tray calls it "Voice message" until it has words, which it gets when it goes.
-- The recording is kept on this device under its message name (Caches/VoiceMessages), so the
-  sender's bubble never downloads it.
+- The recording is kept on this device under its message name (Caches/VoiceMessages/<gateway>),
+  so the sender's bubble never downloads it. Cached audio older than 30 days, or beyond the
+  newest 50 for a gateway, goes as new files are kept. Removing a gateway clears only its own
+  cache; any still shown fetch again from a gateway that has them.
 
 **The bubble** (`voiceMessage`, `VoiceMessageBubble`): a user message carrying a `voice-<uuid>.m4a`
 reference (`UserEntry.voicePath`; it's not a file chip). Play/Pause, the waveform (played bars
@@ -138,8 +141,10 @@ another stops it.
 
 **The voice:** the Bot's own, from the gateway (`WS /api/audio/speak-stream?profile=`, one sentence
 a socket, `POST /api/audio/speak` when the provider can't stream), with `POST /api/audio/tts-lease
-{lease: "app:listen"}` held while it reads. Offline, without a gateway voice, or when a sentence
-fails, the device's best voice for the reply's language reads on (`DeviceVoice`).
+{lease: "app:listen"}` held while it reads. Its on/off requests go one at a time in the order
+asked (`TTSWarmLease`), so a slow stop can't cool the voice after the next reading's start.
+Offline, without a gateway voice, or when a sentence fails, the device's best voice for the
+reply's language reads on (`DeviceVoice`).
 
 **While it plays:**
 
@@ -177,7 +182,7 @@ A call with Hermes or a Bot (`talk.elyx`). Code: `App/Model/TalkCenter.swift` (t
 | Engine | When | How |
 |---|---|---|
 | **Realtime** | Settings → Voice & Audio → Talk engine is Realtime (the default) and the gateway reports it (`GET /api/audio/voice-live/status` → `mode: "gpt-live", available: true`) | WebRTC to OpenAI's GPT-Live (`stasel/WebRTC`). The app makes the SDP offer (with the `oai-events` data channel in it) and `POST /api/audio/voice-live/session {sdp, history}` returns the answer (the gateway holds the key). `history` is the recent chat as GPT-Live items (24 messages, 6000 characters, each cut to 1200). Each `session.delegation.created` becomes `prompt.submit {surface: "voice-live", voice_context}` with what was said last; tool progress goes back as `session.thinking.append` ("Hermes is working: … Not done yet."), the reply as `session.commentary.append` in sentences of up to 1400 characters. Captions come from `session.input_transcript.delta` / `output_transcript.delta`. A newer request stops the turn still running |
-| **Hermes Voice** | Otherwise | On-device transcription and endpointing (§4.2). Each turn is `prompt.submit {text, voice_turn: true, surface: "voice-live", voice_context, interrupted?}`. The reply is read as it streams in the Bot's voice: one `WS /api/audio/speak-stream?profile=<bot>` per sentence (`{text, done}` in; `start {sample_rate}`, int16 PCM and `end` back; `fallback` → `POST /api/audio/speak`), played through the call's engine. `POST /api/audio/tts-lease {lease: "app:talk"}` keeps the voice warm for the call |
+| **Hermes Voice** | Otherwise | On-device transcription and endpointing (§4.2). Each turn is `prompt.submit {text, voice_turn: true, surface: "voice-live", voice_context, interrupted?}`. The reply is read as it streams in the Bot's voice: one `WS /api/audio/speak-stream?profile=<bot>` per sentence (`{text, done}` in; `start {sample_rate}`, int16 PCM and `end` back; `fallback` → `POST /api/audio/speak`), played through the call's engine. `POST /api/audio/tts-lease {lease: "app:talk"}` keeps the voice warm for the call, its on/off asked through the ordered queue above |
 
 - The header says which engine runs ("2:14 · Realtime").
 - The first Realtime call says the audio goes to OpenAI through the gateway's key.

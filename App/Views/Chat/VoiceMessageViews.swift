@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 /// Bot's audio further down the view tree.
 extension EnvironmentValues {
     @Entry var clipBackend: BackendClient?
+    @Entry var clipGateway: UUID?
 }
 
 /// The waveform drawn for sound everywhere (`blocks/audio.elyx`): rounded bars, ink for what has
@@ -110,12 +111,12 @@ final class ClipModel {
     }
 
     /// Fetches the clip (small; voice messages are fetched as they come into view) and reads its bars.
-    func load(backend: BackendClient?) async {
+    func load(backend: BackendClient?, gateway: UUID?) async {
         guard localURL == nil else { return }
         isLoading = true
         defer { isLoading = false }
         do {
-            let url = try await ClipFetcher.url(for: path, backend: backend)
+            let url = try await ClipFetcher.url(for: path, backend: backend, gateway: gateway)
             localURL = url
             if let shape = await ClipShapes.shape(of: url, id: id) {
                 levels = shape.levels
@@ -127,14 +128,14 @@ final class ClipModel {
         }
     }
 
-    func toggle(backend: BackendClient?) async {
-        if localURL == nil { await load(backend: backend) }
+    func toggle(backend: BackendClient?, gateway: UUID?) async {
+        if localURL == nil { await load(backend: backend, gateway: gateway) }
         guard let localURL else { return }
         await player.toggle(id, url: localURL)
         if let problem = player.failure, problem.id == id { failure = problem.message }
     }
 
-    func seek(to fraction: Double, backend: BackendClient?) async {
+    func seek(to fraction: Double, backend: BackendClient?, gateway: UUID?) async {
         guard let duration else { return }
         let time = fraction * duration
         if player.clipID == id {
@@ -142,16 +143,16 @@ final class ClipModel {
         } else if let localURL {
             await player.play(id, url: localURL, from: time)
         } else {
-            await load(backend: backend)
+            await load(backend: backend, gateway: gateway)
             if let localURL { await player.play(id, url: localURL, from: time) }
         }
     }
 
     /// Five seconds either way (VoiceOver's adjust).
-    func skip(by seconds: TimeInterval, backend: BackendClient?) async {
+    func skip(by seconds: TimeInterval, backend: BackendClient?, gateway: UUID?) async {
         guard let duration, duration > 0 else { return }
         let now = player.clipID == id ? player.position : 0
-        await seek(to: min(1, max(0, (now + seconds) / duration)), backend: backend)
+        await seek(to: min(1, max(0, (now + seconds) / duration)), backend: backend, gateway: gateway)
     }
 }
 
@@ -164,13 +165,14 @@ final class ClipModel {
 private struct Scrubbing: ViewModifier {
     let clip: ClipModel
     let backend: BackendClient?
+    let gateway: UUID?
     @State private var width: CGFloat = 1
 
     func body(content: Content) -> some View {
         content
             .contentShape(Rectangle())
             .onTapGesture(coordinateSpace: .local) { point in
-                Task { await clip.seek(to: fraction(point.x), backend: backend) }
+                Task { await clip.seek(to: fraction(point.x), backend: backend, gateway: gateway) }
             }
             #if os(iOS)
             .gesture(SidewaysSwipePan(tracksLocation: true, isEnabled: clip.player.clipID == clip.id,
@@ -190,7 +192,7 @@ private struct Scrubbing: ViewModifier {
 
     private func seek(to target: Double) {
         clip.scrubbing = nil
-        Task { await clip.seek(to: target, backend: backend) }
+        Task { await clip.seek(to: target, backend: backend, gateway: gateway) }
     }
 
     private func fraction(_ x: CGFloat) -> Double {
@@ -206,6 +208,7 @@ struct VoiceMessageBubble: View {
     var fill = Theme.surface
 
     @Environment(\.clipBackend) private var backend
+    @Environment(\.clipGateway) private var gateway
     @State private var clip: ClipModel
     @State private var isExpanded = false
     @State private var fullHeight: CGFloat = 0
@@ -223,7 +226,7 @@ struct VoiceMessageBubble: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 Button {
-                    Task { await clip.toggle(backend: backend) }
+                    Task { await clip.toggle(backend: backend, gateway: gateway) }
                 } label: {
                     ZStack {
                         Circle().fill(Theme.ink)
@@ -242,7 +245,7 @@ struct VoiceMessageBubble: View {
                 WaveformBars(levels: clip.levels, progress: clip.progress)
                     .frame(height: 24)
                     .frame(maxWidth: .infinity)
-                    .modifier(Scrubbing(clip: clip, backend: backend))
+                    .modifier(Scrubbing(clip: clip, backend: backend, gateway: gateway))
                 VStack(alignment: .leading, spacing: 4) {
                     Text(clip.timeLabel)
                         .font(.caption.weight(.semibold).monospacedDigit())
@@ -274,7 +277,7 @@ struct VoiceMessageBubble: View {
         }
         .padding(EdgeInsets(top: 10, leading: 10, bottom: 12, trailing: 12))
         .background(fill, in: RoundedRectangle(cornerRadius: Theme.Radius.bubble, style: .continuous))
-        .task(id: path) { await clip.load(backend: backend) }
+        .task(id: path) { await clip.load(backend: backend, gateway: gateway) }
         .contextMenu {
             Button("Copy Transcript", systemImage: "doc.on.doc") { Pasteboard.copy(entry.text) }
                 .disabled(entry.text.isEmpty)
@@ -287,9 +290,9 @@ struct VoiceMessageBubble: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(verbatim: VoiceTranscription.spokenLabel(duration: clip.duration.map(Waveform.time), text: entry.text, state: transcription)))
         .accessibilityValue(clip.isPlaying ? Text("Playing, \(clip.timeLabel)") : Text(verbatim: ""))
-        .accessibilityAction { Task { await clip.toggle(backend: backend) } }
+        .accessibilityAction { Task { await clip.toggle(backend: backend, gateway: gateway) } }
         .accessibilityAdjustableAction { direction in
-            Task { await clip.skip(by: direction == .increment ? 5 : -5, backend: backend) }
+            Task { await clip.skip(by: direction == .increment ? 5 : -5, backend: backend, gateway: gateway) }
         }
         .accessibilityAction(named: "Speed \(ListenSpeed.label(ListenSpeedSetting.shared.rate))") {
             ListenSpeedSetting.shared.step()
@@ -333,6 +336,7 @@ struct ListenStrip: View {
     let audio: AgentAudio
 
     @Environment(\.clipBackend) private var backend
+    @Environment(\.clipGateway) private var gateway
     @State private var clip: ClipModel
 
     init(audio: AgentAudio) {
@@ -351,7 +355,7 @@ struct ListenStrip: View {
             }
             HStack(spacing: 10) {
                 Button {
-                    Task { await clip.toggle(backend: backend) }
+                    Task { await clip.toggle(backend: backend, gateway: gateway) }
                 } label: {
                     ZStack {
                         Circle().fill(clip.isPlaying ? Theme.ink : Theme.controlFill)
@@ -370,7 +374,7 @@ struct ListenStrip: View {
                 WaveformBars(levels: clip.levels, progress: clip.progress, barWidth: 2.5)
                     .frame(height: 20)
                     .frame(maxWidth: .infinity)
-                    .modifier(Scrubbing(clip: clip, backend: backend))
+                    .modifier(Scrubbing(clip: clip, backend: backend, gateway: gateway))
                 Text(clip.timeLabel)
                     .font(.caption.weight(.semibold).monospacedDigit())
                     .foregroundStyle(Theme.secondaryText)
@@ -388,14 +392,14 @@ struct ListenStrip: View {
         }
         // Fetched when played: a tool's file can be long.
         .task(id: audio.path) {
-            if audio.isVoice { await clip.load(backend: backend) }
+            if audio.isVoice { await clip.load(backend: backend, gateway: gateway) }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(audio.isVoice ? Text("Voice message, \(clip.duration.map(Waveform.time) ?? "")") : Text("Audio, \(audio.fileName)"))
         .accessibilityValue(clip.isPlaying ? Text("Playing, \(clip.timeLabel)") : Text(verbatim: ""))
-        .accessibilityAction { Task { await clip.toggle(backend: backend) } }
+        .accessibilityAction { Task { await clip.toggle(backend: backend, gateway: gateway) } }
         .accessibilityAdjustableAction { direction in
-            Task { await clip.skip(by: direction == .increment ? 5 : -5, backend: backend) }
+            Task { await clip.skip(by: direction == .increment ? 5 : -5, backend: backend, gateway: gateway) }
         }
     }
 }

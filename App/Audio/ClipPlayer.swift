@@ -212,18 +212,17 @@ final class ClipPlayer {
 enum ClipFetcher {
     private static var running: [String: Task<URL, any Error>] = [:]
 
-    static func url(for path: String, backend: BackendClient?) async throws -> URL {
-        if let local = VoiceMessageStore.existing(path) { return local }
-        guard let backend, path.hasPrefix("/") else { throw ClipError.unavailable }
-        if let task = running[path] { return try await task.value }
+    static func url(for path: String, backend: BackendClient?, gateway: UUID?) async throws -> URL {
+        if let local = VoiceMessageStore.existing(path, gateway: gateway) { return local }
+        guard let backend, let gateway, path.hasPrefix("/") else { throw ClipError.unavailable }
+        let key = "\(gateway.uuidString)/\(path)"
+        if let task = running[key] { return try await task.value }
         let task = Task<URL, any Error> {
             let data = try await backend.downloadFile(path: path)
-            let url = VoiceMessageStore.localURL(for: path)
-            try data.write(to: url, options: .atomic)
-            return url
+            return try VoiceMessageStore.store(data, for: path, gateway: gateway)
         }
-        running[path] = task
-        defer { running[path] = nil }
+        running[key] = task
+        defer { running[key] = nil }
         return try await task.value
     }
 

@@ -240,13 +240,13 @@ final class ListenPlayer {
         sentence = nil
         isPaused = false
         isStarting = false
+        if let backend = reading?.context.backend {
+            setWarmLease(false, backend: backend, profile: reading?.context.profile)
+        }
         Task {
             await player?.stop()
             player?.tearDown()
             if let lease { await AudioCoordinator.shared.release(lease) }
-            if let backend = reading?.context.backend {
-                await backend.ttsLease("app:listen", active: false, profile: reading?.context.profile)
-            }
         }
     }
 
@@ -286,7 +286,7 @@ final class ListenPlayer {
                     self.lease = lease
                     follow(lease)
                     if let backend = reading.context.backend {
-                        Task { await backend.ttsLease("app:listen", active: true, profile: reading.context.profile) }
+                        setWarmLease(true, backend: backend, profile: reading.context.profile)
                     }
                 } catch {
                     Self.logger.error("listen didn't start: \(String(describing: error), privacy: .private)")
@@ -366,6 +366,14 @@ final class ListenPlayer {
                 guard let self, !Task.isCancelled, !self.isPaused, self.player?.isSpeaking == true else { continue }
                 self.elapsed += 0.25 * self.rate
             }
+        }
+    }
+
+    /// The gateway keeps its voice warm while a reply is read; the queue keeps a stop from
+    /// landing after the next reading's start (`TTSWarmLease`).
+    private func setWarmLease(_ active: Bool, backend: BackendClient, profile: String?) {
+        TTSWarmLease.shared.set("app:listen", active: active, profile: profile) { lease, active, profile in
+            await backend.ttsLease(lease, active: active, profile: profile)
         }
     }
 
