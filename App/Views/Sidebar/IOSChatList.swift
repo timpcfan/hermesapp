@@ -8,6 +8,9 @@ import SwiftUI
 /// Working, Snoozed, Settled) with soft inset dividers and capsule-count region headers.
 struct IOSChatList: View {
     @Bindable var workspace: BotWorkspace
+    /// The search page: the same `workspace.search` the sidebar searches with, over the list.
+    /// Owned by `IOSMainView` so Search Chats (⌥⌘F) can open it from any tab or pushed screen.
+    @Binding var showsSearch: Bool
 
     @AppStorage(PreferenceKey.showsBotMainChat) private var showsBotMainChat = true
     @AppStorage(PreferenceKey.showsStats) private var showsStats = false
@@ -16,8 +19,6 @@ struct IOSChatList: View {
     /// Until the window is on screen the list shows one screenful, so it draws without laying out
     /// every kept chat first (`docs/inbox.md` §1).
     @State private var isFirstFrame = true
-    /// The search page: the same `workspace.search` the sidebar searches with, over the list.
-    @State private var showsSearch = false
     @State private var renaming: HermesSession?
     @State private var renameText = ""
     @State private var deleting: HermesSession?
@@ -74,9 +75,6 @@ struct IOSChatList: View {
             isFirstFrame = false
         }
         .modifier(ArchivedToast(workspace: workspace, bottomPadding: 8) { actionError = $0 })
-        .fullScreenCover(isPresented: $showsSearch) {
-            IOSSearchPage(workspace: workspace)
-        }
         .alert("Rename Chat", isPresented: renameBinding) {
             TextField("Title", text: $renameText)
             Button("Cancel", role: .cancel) {}

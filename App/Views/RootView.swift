@@ -1048,6 +1048,15 @@ struct MainView: View {
             #endif
         }
         #if os(iOS)
+        // Search Chats (⌥⌘F) with the sidebar hidden: bring it out, then ask its field for focus
+        // once it's on screen, as the Mac's narrow sidebar does (`docs/search.md` §2).
+        .onChange(of: router?.sidebarSearchFocus) { _, _ in
+            guard horizontalSizeClass != .compact, columnVisibility == .detailOnly else { return }
+            withAnimation(Theme.snappy) { columnVisibility = .all }
+            NextFrame.run { router?.focusSidebarSearch() }
+        }
+        #endif
+        #if os(iOS)
         // Back on the list (iPhone), the chat under it isn't open: its replies count as unread.
         // A project's home under a split view that says the list is shows the project
         // (`CompactNavigation.homeUnderList`).

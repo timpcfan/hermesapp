@@ -89,6 +89,9 @@ final class ChatSearch {
     /// per result before folding them, so this makes it look as deep as it can: at 40 a common word
     /// only reached back two weeks (`docs/search.md` §1).
     static let resultLimit = 100
+    /// What each Bot's own search asks for (`docs/search.md` §1): the gateway shares its window
+    /// across five messages per result, so a Bot's newest matches don't fill it.
+    static let botResultLimit = 10
 
     /// The snippet as the row draws it: marked by the gateway, or, when it sent a plain excerpt (its
     /// CJK substring route), the words typed in (`docs/search.md` §1).
@@ -205,12 +208,19 @@ final class ChatSearch {
         let listed = filter == .tasks ? workspace.allSessions.filter(\.isScheduledRun) : workspace.sessions
         return SessionSearch.titleMatches(text, in: listed, profile: profile, home: workspace.bot.profileName)
             .filter { _ in filter != .bots }
-            .map { Hit(result: SessionSearchResult(sessionID: $0.id, lineageRoot: $0.lineageRootID, title: $0.title, preview: $0.listPreview,
-                                                   snippet: $0.listPreview ?? "", source: $0.source, model: $0.model,
-                                                   sessionStarted: $0.startedAt, lastActive: $0.lastActive)) }
+            .map { session in
+                Hit(result: SessionSearchResult(
+                    sessionID: session.id, lineageRoot: session.lineageRootID, title: session.title, preview: session.listPreview,
+                    snippet: session.listPreview ?? "", source: session.source, model: session.model,
+                    sessionStarted: session.startedAt, lastActive: session.lastActive, archived: session.archived,
+                    profile: ProfileRows.profileName(of: session, home: workspace.bot.profileName)
+                ))
+            }
     }
 
-    /// The gateway's search scoped to `selectedProfile` (`F-P1-5`). Only Tasks finds scheduled
+    /// The gateway's search: the current profile for Chats and Tasks; All adds one search per
+    /// visible Bot in parallel, and Bots searches each Bot (`docs/search.md` §2). Every request
+    /// names one profile, never a cross-profile query (`F-P1-5`). Only Tasks finds scheduled
     /// runs; every other filter leaves them out.
     ///
     /// The gateway over-fetches five messages per result and stops at the newest ones, so its window
@@ -218,7 +228,8 @@ final class ChatSearch {
     /// says it many times eats the window and older chats never appear (`docs/search.md` §2). Ask
     /// for the gateway's maximum, then show what it returns.
     private func fullText(_ text: String, filter: Filter, selectedProfile: String, roster: BotRoster, workspace: BotWorkspace) async throws -> [Hit] {
-        let profile: String? = workspace.isHomeProfile(named: selectedProfile) ? workspace.bot.profileName : selectedProfile
+        let home = workspace.bot.profileName
+        let profile: String? = workspace.isHomeProfile(named: selectedProfile) ? home : selectedProfile
         let limit = Self.resultLimit
         var found: [Hit] = []
         switch filter {
@@ -229,17 +240,35 @@ final class ChatSearch {
             found = ScheduledRuns.shown(SessionSearch.said(try await roster.searchSessions(text, limit: limit, profile: profile, sources: [SessionSearch.taskSource], excludeSources: [])))
                 .map { Hit(result: $0) }
         case .bots:
-            if let bot = roster.bot(named: selectedProfile), !bot.isDefault {
-                let results = try await roster.searchSessions(text, limit: limit, profile: bot.name, sources: [],
-                                                              excludeSources: [SessionSearch.taskSource])
-                found = SessionSearch.said(results).map { Hit(result: $0, botName: bot.name) }
-            }
+            found = RowTime.ordered(try await botHits(text, home: home, roster: roster), pinned: { _ in false }) { self.time(of: $0) }
         case .all:
-            found = SessionSearch.said(try await roster.searchSessions(text, limit: limit, profile: profile, sources: [], excludeSources: [SessionSearch.taskSource]))
+            found = SessionSearch.said(try await roster.searchSessions(text, limit: limit, profile: home, sources: [], excludeSources: [SessionSearch.taskSource]))
                 .map { Hit(result: $0) }
+            found += try await botHits(text, home: home, roster: roster)
             found = RowTime.ordered(found, pinned: { _ in false }) { self.time(of: $0) }
         }
         return found
+    }
+
+    /// One search per visible Bot (the gateway's own profile left out), in parallel: each request
+    /// binds its Bot's name and asks for `botResultLimit` results (`docs/search.md` §1–2).
+    private func botHits(_ text: String, home: String?, roster: BotRoster) async throws -> [Hit] {
+        let bots = SessionSearch.botProfiles(in: roster.visibleBots, home: home)
+        return try await withThrowingTaskGroup(of: [Hit].self) { group in
+            for bot in bots {
+                let name = bot.name
+                group.addTask {
+                    let results = (try? await roster.searchSessions(
+                        text, limit: Self.botResultLimit, profile: name, sources: [],
+                        excludeSources: [SessionSearch.taskSource]
+                    )) ?? []
+                    return SessionSearch.said(results).map { Hit(result: $0, botName: name) }
+                }
+            }
+            var hits: [Hit] = []
+            for try await part in group { hits += part }
+            return hits
+        }
     }
 
     /// The count line, read out when results change, at most once a second.
@@ -266,14 +295,8 @@ final class ChatSearch {
                   [chat.id, chat.resolvedID].contains(result.sessionID) || result.lineageRoot == chat.id else { return nil }
             return roster.rowTime(for: bot)
         }
-        let selectedProfile = workspace.selectedProfile
-        let foreignProfile = workspace.isHomeProfile(named: selectedProfile) ? nil : selectedProfile
-        let rawKeys = [result.lineageRoot, result.sessionID].compactMap { $0 }
-        let keys = rawKeys.map { ProfileRowKey.key(profile: foreignProfile, lineageID: $0) } + rawKeys
-        if let session = keys.lazy.compactMap(workspace.session(forKey:)).first
-            ?? workspace.sessions.first(where: {
-                $0.id == result.sessionID && ProfileRows.profileName(of: $0, home: workspace.bot.profileName) == selectedProfile
-            }) {
+        let keys = result.rowKeys(home: workspace.bot.profileName)
+        if let session = keys.lazy.compactMap(workspace.session(forKey:)).first {
             return workspace.rowTime(session)
         }
         return nil
@@ -302,12 +325,9 @@ final class ChatSearch {
             return .task(name: hit.result.title ?? String(localized: "Task"))
         }
         // Hermes says archived, unless the list here already has it back (un-settled since).
-        let selectedProfile = workspace.selectedProfile
-        let foreignProfile = workspace.isHomeProfile(named: selectedProfile) ? nil : selectedProfile
-        let rawKey = hit.result.lineageRoot ?? hit.result.sessionID
-        let key = ProfileRowKey.key(profile: foreignProfile, lineageID: rawKey)
-        if workspace.isSettled(key) || workspace.isSettled(rawKey)
-            || (hit.result.archived && (workspace.session(forKey: key)?.archived != false && workspace.session(forKey: rawKey)?.archived != false)) {
+        let key = hit.result.rowKey(home: workspace.bot.profileName)
+        if workspace.isSettled(key)
+            || (hit.result.archived && workspace.session(forKey: key)?.archived != false) {
             return .settled
         }
         return nil

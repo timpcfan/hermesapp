@@ -72,6 +72,68 @@ struct SessionSearchTests {
         #expect(tool.isToolOutput && !said.isToolOutput && !title.isToolOutput)
     }
 
+    @Test func allAndBotsSearchEveryVisibleBotOnce() {
+        func bot(_ name: String, isDefault: Bool) -> BotProfile {
+            BotProfile(json: .object(["name": .string(name), "is_default": .bool(isDefault)]))
+        }
+        let roster = [bot("default", isDefault: true), bot("work", isDefault: false),
+                      bot("ops", isDefault: false), bot("work", isDefault: false)]
+        let profiles = SessionSearch.botProfiles(in: roster, home: "default")
+        #expect(profiles.map(\.name) == ["work", "ops"])
+        // The gateway's own profile is home whichever address it serves, default marked or named.
+        let homeNamed = [bot("hermes", isDefault: false), bot("default", isDefault: true), bot("research", isDefault: false)]
+        #expect(SessionSearch.botProfiles(in: homeNamed, home: "hermes").map(\.name) == ["research"])
+        // A home with only its own profile has no Bots filter to offer.
+        #expect(SessionSearch.botProfiles(in: [bot("default", isDefault: true)], home: "default").isEmpty)
+    }
+
+    @Test func resultsKeepTheirOwnProfileKeys() {
+        let home = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", profile: "default")
+        #expect(home.foreignProfile(home: nil) == nil)
+        #expect(home.rowKey(home: nil) == "s_root")
+        #expect(home.rowKeys(home: nil) == ["s_root", "s_live"])
+        let homeNamed = SessionSearchResult(sessionID: "s2", profile: "hermes")
+        #expect(homeNamed.foreignProfile(home: "hermes") == nil)
+        #expect(homeNamed.rowKey(home: "hermes") == "s2")
+
+        let foreign = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", title: "Billing",
+                                          source: "api_server", sessionStarted: Date(timeIntervalSince1970: 100),
+                                          archived: true, profile: "work")
+        #expect(foreign.foreignProfile(home: "default") == "work")
+        #expect(foreign.rowKey(home: "default") == "p:work:s_root")
+        #expect(foreign.rowKeys(home: "default") == ["p:work:s_root", "p:work:s_live"])
+        // Another profile's chat with the same id is a different row.
+        #expect(!foreign.rowKeys(home: "default").contains("s_root"))
+        #expect(!foreign.rowKeys(home: "default").contains("s_live"))
+
+        let row = foreign.session(home: "default")
+        #expect(row.id == "s_live" && row.lineageRootID == "s_root")
+        #expect(row.stableID == "p:work:s_root")
+        #expect(row.keyProfile == "work" && row.profile == "work")
+        #expect(row.archived && row.title == "Billing" && row.source == "api_server")
+        #expect(row.startedAt == Date(timeIntervalSince1970: 100) && row.lastActive == row.startedAt)
+
+        let own = home.session(home: "default")
+        #expect(own.stableID == "s_root" && own.keyProfile == nil)
+    }
+
+    @Test func foreignResultsMatchOnlyTheirOwnSelection() {
+        let foreign = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", profile: "work")
+        let keys = foreign.rowKeys(home: "default")
+        // Opening it selects the profile-tagged key; a home row with the same id never matches.
+        #expect(keys.contains(ProfileRowKey.key(profile: "work", lineageID: "s_root")))
+        #expect(!keys.contains(ProfileRowKey.key(profile: nil, lineageID: "s_root")))
+        let home = SessionSearchResult(sessionID: "s_live", lineageRoot: "s_root", profile: "default")
+        #expect(home.rowKeys(home: "default") == ["s_root", "s_live"])
+    }
+
+    @Test func aPlainSnippetNeedsTheQueryItWasFoundWith() {
+        let plain = SessionSearchResult(sessionID: "s", snippet: "背景：2026-10-26 晚与刘博评审 v0.3")
+        // A plain excerpt carries no markers: the palette's typed query is what the landing needs.
+        #expect(SearchFocus(result: plain, query: "刘博").words == ["刘博"])
+        #expect(SearchFocus(result: plain, query: "").words.isEmpty)
+    }
+
     @Test func aPlainCJKSnippetMarksTheWordsTypedIn() {
         // Hermes' substring route (a one- or two-character word) sends the excerpt without markers.
         let plain = SessionSearchResult(sessionID: "s", snippet: "背景：2026-10-26 晚与刘博（技术负责人，17 级）评审 v0.3，刘博原话是「如果……")

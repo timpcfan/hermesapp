@@ -105,6 +105,49 @@ public struct SessionSearchResult: Identifiable, Hashable, Sendable {
 
     /// The words the search matched, for finding the message in the chat.
     public var matchedWords: [String] { SearchFocus.matchedWords(in: snippetRuns) }
+
+    /// The result's profile with the gateway's own normalized to nil: the profile its row key
+    /// carries (`ProfileRowKey`). A home result stays untagged, whichever name the gateway uses.
+    public func foreignProfile(home: String?) -> String? {
+        guard let profile, !profile.isEmpty, !ProfileRows.isHome(profile, home: home) else { return nil }
+        return profile
+    }
+
+    /// The key of the row this result opens: its lineage root when it has one, else its live
+    /// session, under the profile it was found in.
+    public func rowKey(home: String?) -> String {
+        ProfileRowKey.key(profile: foreignProfile(home: home), lineageID: lineageRoot ?? sessionID)
+    }
+
+    /// The row keys that can name this result in the chat list or the selection: its lineage
+    /// root and its live session, both under the result's own profile. Never the bare ids, which
+    /// another profile's chat with the same id could share.
+    public func rowKeys(home: String?) -> [String] {
+        let profile = foreignProfile(home: home)
+        var keys: [String] = []
+        for id in [lineageRoot, sessionID].compactMap({ $0 }) {
+            let key = ProfileRowKey.key(profile: profile, lineageID: id)
+            if !keys.contains(key) { keys.append(key) }
+        }
+        return keys
+    }
+
+    /// The row for a result the list doesn't have yet, keyed under the result's own profile so
+    /// opening it lands on that profile's chat and keeps its settled state.
+    public func session(home: String?) -> HermesSession {
+        var session = HermesSession(
+            id: sessionID,
+            source: source,
+            title: title,
+            startedAt: sessionStarted,
+            lastActive: lastActive ?? sessionStarted
+        )
+        session.lineageRootID = lineageRoot
+        session.archived = archived
+        session.profile = profile
+        session.keyProfile = foreignProfile(home: home)
+        return session
+    }
 }
 
 /// Part of a snippet: matched words (between `>>>` and `<<<`) or the text around them.
@@ -195,6 +238,19 @@ public enum SessionSearch {
     /// draws tool rows, so a result about a file a tool wrote reads as noise (`docs/search.md` §2).
     public static func said(_ results: [SessionSearchResult]) -> [SessionSearchResult] {
         results.filter { !$0.isToolOutput }
+    }
+
+    /// The Bots an All or Bots search looks in (`docs/search.md` §2): the roster's visible Bots
+    /// except the gateway's own profile, once each in roster order. A home with no other Bot has
+    /// nothing for the Bots filter to search.
+    public static func botProfiles(in bots: [BotProfile], home: String?) -> [BotProfile] {
+        var seen = Set<String>()
+        return bots.filter { bot in
+            !bot.name.isEmpty
+                && !bot.isDefault
+                && !ProfileRows.isHome(bot.name, isDefault: bot.isDefault, home: home)
+                && seen.insert(bot.name).inserted
+        }
     }
 
     /// Chats whose title matches every word of `query` (prefix match, case and diacritics

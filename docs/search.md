@@ -8,9 +8,11 @@ Where it lives:
 
 - **iPhone:** the chat list's search field (`.searchable`, in the bottom toolbar; `drawerSearch` in
   the design): filter chips, a count line, then one row per chat with a highlighted snippet and
-  where it lives. The results replace the history while the field has text.
+  where it lives. The results replace the history while the field has text. Search Chats (⌥⌘F)
+  brings up this page from anywhere in the window.
 - **iPad and Mac:** the sidebar's search field shows the same results in the sidebar column.
-  Search Chats (⌥⌘F) focuses it. In Bots mode the same field filters the Bots instead.
+  Search Chats (⌥⌘F) focuses it, bringing a hidden sidebar out first on iPad. In Bots mode the
+  same field filters the Bots instead.
 - **Mac:** ⌘K (File → Open Quickly…) opens a glass palette over the window (`macSearch`) with
   Chats and Actions (this fork has no Projects, `docs/projects.md`). On iPhone and iPad, ⌘K opens Quick Open, which jumps to chats, Bots
   and places by name.
@@ -71,7 +73,7 @@ is one row; branches stay separate rows. Each result (`SessionSearchResult`):
   results replace them when they come: a busy Mac takes its time over a search. On the Mac, the
   sidebar's field and the ⌘K palette's each search the text as typed, never correcting its
   spelling or replacing words in it first.
-- **Filter chips** (All / Chats / Bots / Tasks). Bots shows only with Bot Mode linked.
+- **Filter chips** (All / Chats / Bots / Tasks). Bots shows only with a Bot to search.
 
   | Chip | Search |
   |---|---|

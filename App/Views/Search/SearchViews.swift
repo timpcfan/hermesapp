@@ -57,8 +57,8 @@ struct SearchResultsSection: View {
 
     private func isSelected(_ hit: ChatSearch.Hit) -> Bool {
         if let botName = hit.botName { return workspace.selection == .bot(botName) }
-        let ids = [hit.result.sessionID, hit.result.lineageRoot].compactMap { $0 }
-        return ids.contains { workspace.selection == .session($0) }
+        let keys = hit.result.rowKeys(home: workspace.bot.profileName)
+        return keys.contains { workspace.selection == .session($0) }
     }
 }
 
@@ -68,9 +68,11 @@ struct SearchChips: View {
     let workspace: BotWorkspace
 
     private var filters: [ChatSearch.Filter] {
-        ChatSearch.Filter.allCases.filter { filter in
+        let home = workspace.bot.profileName
+        let bots = workspace.roster.map { SessionSearch.botProfiles(in: $0.visibleBots, home: home) } ?? []
+        return ChatSearch.Filter.allCases.filter { filter in
             switch filter {
-            case .bots: workspace.roster != nil
+            case .bots: !bots.isEmpty
             default: true
             }
         }

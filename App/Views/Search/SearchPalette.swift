@@ -212,10 +212,11 @@ struct SearchPalette: View {
 
     private func open(_ item: Item, newWindow: Bool) {
         let query = search.query
+        let shownQuery = search.shownQuery
         close()
         switch item {
         case .chat(let hit):
-            workspace.open(hit)
+            workspace.open(hit, query: shownQuery)
         case .recent(let session):
             workspace.sidebarMode = .chats
             workspace.pick(.session(session.stableID))

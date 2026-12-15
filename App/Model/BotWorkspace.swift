@@ -1792,11 +1792,13 @@ final class BotWorkspace: Identifiable {
 
     /// Opens a search result at the message that matched (`docs/search.md`). A Bot's result opens
     /// that Bot's chat. It picks like a sidebar row, so the result already selected shows its
-    /// screen again.
-    func open(_ hit: ChatSearch.Hit) {
+    /// screen again. `query` is the search the result's snippet was highlighted with (the ⌘K
+    /// palette's own search); nil uses the sidebar's.
+    func open(_ hit: ChatSearch.Hit, query: String? = nil) {
         let result = hit.result
-        LoadTrace.mark(result.lineageRoot ?? result.sessionID, "search result opened")
-        let focus = SearchFocus(result: result, query: search.shownQuery)
+        let home = bot.profileName
+        LoadTrace.mark(result.rowKey(home: home), "search result opened")
+        let focus = SearchFocus(result: result, query: query ?? search.shownQuery)
         if let botName = hit.botName, let roster, roster.bot(named: botName) != nil {
             sidebarMode = .bots
             pick(.bot(botName))
@@ -1804,16 +1806,9 @@ final class BotWorkspace: Identifiable {
             return
         }
         sidebarMode = .chats
-        let known = allSessions.first { $0.id == result.sessionID || (result.lineageRoot != nil && $0.stableID == result.lineageRoot) }
-        var session = known ?? HermesSession(id: result.sessionID)
-        if known == nil {
-            session.title = result.title
-            session.lineageRootID = result.lineageRoot
-            session.source = result.source
-            session.startedAt = result.sessionStarted
-            session.lastActive = result.lastActive ?? result.sessionStarted
-            session.archived = result.archived
-        }
+        let keys = result.rowKeys(home: home)
+        let known = allSessions.first { keys.contains($0.stableID) }
+        let session = known ?? result.session(home: home)
         if session.archived {
             // A settled chat stays settled: it shows in Settled while it's open, never in Main
             // (`docs/inbox.md` §2a S5). A snoozed one shows in Snoozed the same way.

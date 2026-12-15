@@ -17,6 +17,7 @@ struct IOSMainView: View {
     /// The window was left on the list (not in a pushed screen), kept with the window.
     var onListChanged: (Bool) -> Void = { _ in }
 
+    @Environment(WindowRouter.self) private var router: WindowRouter?
     @State private var tab = IOSMainTab.chats
     /// What the bar itself shows. The compose circle is a tab in form only (iOS 27's prominent
     /// tab), so a tap on it is undone here before SwiftUI keeps it: left selected, its empty
@@ -24,16 +25,25 @@ struct IOSMainView: View {
     @State private var barSelection = IOSMainTab.chats
     /// The Chats tab's pushed screen (sessions, Bot main chats, groups, tasks, skills).
     @State private var chatPath: [DetailRoute] = []
+    /// The search page over the whole window, so Search Chats (⌥⌘F) can bring it up from
+    /// Settings or a pushed chat as well as the list.
+    @State private var showsSearch = false
 
     private var showsDetail: Bool { !chatPath.isEmpty }
 
     var body: some View {
         tabs
             .tabBarMinimizeBehavior(.onScrollDown)
+            .fullScreenCover(isPresented: $showsSearch) {
+                IOSSearchPage(workspace: workspace)
+            }
             .onChange(of: workspace.navigation.pushes) {
                 pushSelection()
             }
             .onChange(of: workspace.navigation.pops) { popToRoot() }
+            .onChange(of: router?.sidebarSearchFocus) { _, _ in
+                openSearchFromCommand()
+            }
             .onAppear {
                 guard !showsDetail else { return }
                 if workspace.sidebarMode != .chats { workspace.sidebarMode = .chats }
@@ -55,6 +65,17 @@ struct IOSMainView: View {
                 }
                 Keyboard.dismiss()
             }
+    }
+
+    /// Search Chats (⌥⌘F): back to the Chats tab and the list, then the search page over it.
+    private func openSearchFromCommand() {
+        if tab != .chats {
+            tab = .chats
+            barSelection = .chats
+        }
+        if workspace.sidebarMode != .chats { workspace.sidebarMode = .chats }
+        if !chatPath.isEmpty { chatPath.removeAll() }
+        showsSearch = true
     }
 
     /// From iOS 27 the compose button is the bar's own prominent tab: the system draws it as a
@@ -82,7 +103,7 @@ struct IOSMainView: View {
 
     private var chatsTab: some TabContent<IOSMainTab> {
         Tab("Chats", systemImage: "bubble.left", value: IOSMainTab.chats) {
-            stack(path: $chatPath) { IOSChatList(workspace: workspace) }
+            stack(path: $chatPath) { IOSChatList(workspace: workspace, showsSearch: $showsSearch) }
         }
     }
 
