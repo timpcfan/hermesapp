@@ -12,6 +12,28 @@ final class ProcessesUITests: XCTestCase {
         try await mock.reset()
     }
 
+    @MainActor
+    func testBusyProcessResultsAreOneExpandableNotice() async throws {
+        let app = XCUIApplication()
+        app.launchArguments = ["-HERMES_BOOTSTRAP_URL", mock.gateway.absoluteString, "-HERMES_BOOTSTRAP_KEY", mock.key,
+                               "-HERMES_BOOTSTRAP_BACKEND", mock.backend.absoluteString, "-HERMES_TIPS", "hide",
+                               "-HERMES_WHATS_NEW", "NO", "-HERMES_OPEN", "bot:ops", "-AppleLanguages", "(en)"]
+        app.launch()
+        XCTAssertTrue(app.textViews["Message"].waitForExistence(timeout: 45))
+        XCTAssertTrue(app.buttons["Talk"].wait(for: \.isEnabled, toEqual: true, timeout: 40))
+        try await mock.sendBusyBatch()
+        let summary = app.buttons.matching(identifier: "finishedNotice").matching(
+            NSPredicate(format: "label CONTAINS '2 background tasks finished' AND label CONTAINS '1 failed'"))
+        guard summary.firstMatch.waitForExistence(timeout: 18) else {
+            XCTFail("No finished batch")
+            return
+        }
+        XCTAssertEqual(summary.count, 1)
+        summary.firstMatch.tap()
+        XCTAssertEqual(summary.firstMatch.value as? String, "Shown")
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'process results arrived while' OR label == 'Sent from the queue'")).firstMatch.exists)
+    }
+
     /// A message sent after a turn that started background processes lands below their steps,
     /// never between a process and the composer (the cards after the last turn are gone).
     @MainActor
@@ -83,6 +105,30 @@ private struct ProcessesMock {
         guard let start = page.range(of: "__HERMES_SESSION_TOKEN__=\"")?.upperBound,
               let end = page[start...].firstIndex(of: "\"") else { throw URLError(.userAuthenticationRequired) }
         return String(page[start..<end])
+    }
+
+    func sendBusyBatch() async throws {
+        let batch = """
+        [IMPORTANT: 2 background process results arrived while this session was busy. Treat them as one batch and give one consolidated response; preserve failures and actionable results.]
+
+        [IMPORTANT: Background process proc_a completed normally (exit code 0).
+        Command: make
+        Output:
+        ok]
+
+        [IMPORTANT: Background process proc_b exited (exit code 1).
+        Command: make test
+        Output:
+        assertion failed]
+        """
+        var request = URLRequest(url: backend.appending(path: "api/mock/turn-elsewhere"))
+        request.httpMethod = "POST"
+        request.setValue(try await token(), forHTTPHeaderField: "X-Hermes-Session-Token")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: ["profile": "ops", "text": batch,
+            "reply": "One check failed.", "seconds": 3, "display_kind": "internal_notification"])
+        let (_, response) = try await URLSession.shared.data(for: request)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
     }
 
     /// No processes from an earlier run.

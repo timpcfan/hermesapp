@@ -26,18 +26,28 @@ public enum FollowUpStatus: String, Sendable, Equatable {
 /// admission in `pending` (`gateway/session_controls.py` `resume`): the running turn and a steer in
 /// transfer read `started`, a held message `queued`. Older gateways name the head (`queued: {user}`).
 public enum GatewayQueue {
+    // Only the person's prompts belong in Up Next. A server wake gets its own row when the
+    // turn starts. Copying it here would create a second, local “Sent from the queue” bubble.
+    static func isPrompt(_ row: JSONValue, text: String) -> Bool {
+        let kind = row["display_kind"]?.stringValue
+        if let kind, ["hidden", "process_complete", "async_delegation_complete", "internal_notification", "plugin_card"].contains(kind) { return false }
+        return TranscriptBuilder.finishedWorkKind(text) == nil && HermesScaffold.processDiagnostic(text) == nil
+            && !HermesScaffold.isProcessHeartbeat(text)
+    }
+
     public static func queuedPrompt(in snapshot: JSONValue) -> String? {
         if case .array(let pending)? = snapshot["pending"] {
             // A photo-only admission can have no text and still be held. A `hidden` one is
             // model-facing text (a widget intent, a goal control) that is never the person's message.
             guard let head = pending.first(where: {
-                $0["status"]?.stringValue == "queued" && $0["display_kind"]?.stringValue != "hidden"
+                $0["status"]?.stringValue == "queued" && isPrompt($0, text: $0["text"]?.stringValue ?? "")
             }) else { return nil }
             return head["text"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
-        let text = (snapshot["queued"]?["user"] ?? snapshot["queued_prompt"]?["user"])?.stringValue?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return text?.isEmpty == false ? text : nil
+        let row = snapshot["queued"]?["user"] != nil ? snapshot["queued"] : snapshot["queued_prompt"]
+        guard let row, let text = row["user"]?.stringValue?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty, isPrompt(row, text: text) else { return nil }
+        return text
     }
 
     /// `display.busy_input_mode` from `config.get {key: "busy"}`.

@@ -121,6 +121,54 @@ struct InflightNoticeTests {
         #expect(footered.work.count == 1)
     }
 
+    @Test func busyProcessResultsStayOutOfTheQueue() throws {
+        let header = "[IMPORTANT: 2 background process results arrived while this session was busy. Treat them as one batch and give one consolidated response; preserve failures and actionable results.]"
+        let batch = header + "\n\n" + Self.completion("proc_1", command: "make") + "\n\n"
+            + "[IMPORTANT: Background process proc_2 exited (exit code 1).\nCommand: make test\nOutput:\nerror]"
+        #expect(FinishedProcess.previewLine(String(header.prefix(65))) == "2 background tasks finished")
+        let legacy: JSONValue = .object(["queued": .object(["user": .string(batch)])])
+        #expect(GatewayQueue.queuedPrompt(in: legacy) == nil)
+        for kind: String? in [nil, "process_complete", "internal_notification"] {
+            var row: [String: JSONValue] = ["status": .string("queued"), "text": .string(batch)]
+            if let kind { row["display_kind"] = .string(kind) }
+            let mine: JSONValue = .object(["status": .string("queued"), "text": .string("next")])
+            let snapshot: JSONValue = .object(["pending": .array([.object(row), mine])])
+            #expect(GatewayQueue.queuedPrompt(in: snapshot) == "next")
+            let turn = InflightTurn(user: batch, displayKind: kind)
+            let items = TranscriptBuilder.build([stored(batch, kind: kind)])
+            #expect(turn.isStored(in: items))
+            #expect(items.count == 1)
+            let result = try #require(notice(turn))
+            #expect(result.work.count == 2)
+            #expect(result.text.contains("1 failed"))
+        }
+        for input in [header, "Explain this:\n" + batch, batch + "\n\nWhy did this fail?"] {
+            #expect(InflightTurn(user: input).userEntry(id: "mine")?.text == input)
+            #expect(GatewayQueue.queuedPrompt(in: .object(["queued": .object(["user": .string(input)])])) == input)
+        }
+    }
+
+    @Test func typedQueueNoticesNeedNoBody() {
+        for kind in ["process_complete", "async_delegation_complete", "internal_notification", "plugin_card"] {
+            let row: JSONValue = .object(["display_kind": .string(kind), "status": .string("queued"),
+                                          "text": .string("truncated"), "user": .string("truncated")])
+            #expect(GatewayQueue.queuedPrompt(in: .object(["pending": .array([row])])) == nil)
+            #expect(GatewayQueue.queuedPrompt(in: .object(["queued_prompt": row])) == nil)
+        }
+    }
+
+    @Test func processDiagnosticsAreNotUserMessages() {
+        let warning = "[IMPORTANT: Watch patterns disabled for process proc_a — 3 consecutive rate-limit windows triggered (min spacing 15s). Falling back to completion-only notifications.]"
+        let overflow = "[IMPORTANT: Watch-pattern overflow: >50 notifications in 60s across all processes. Suppressing further watch_match events for 30s.]"
+        let resumed = "[IMPORTANT: Watch-pattern notifications resumed. 2 match event(s) were suppressed during the flood.]"
+        for line in [warning, overflow, resumed] {
+            #expect(notice(InflightTurn(user: line))?.text == String(line.dropFirst("[IMPORTANT: ".count).dropLast()))
+            #expect(GatewayQueue.queuedPrompt(in: .object(["queued": .object(["user": .string(line)])])) == nil)
+        }
+        let beat = "[Background process proc_a heartbeat #3 — still running after 2m.\nCommand: make\nOutput since last heartbeat:\nok]"
+        #expect(InflightTurn(user: beat).reading(id: "live") == .nothing)
+    }
+
     @Test func aBatchIsOneLine() throws {
         let batch = "[IMPORTANT: 2 background processes completed. Treat these results as one batch and give one consolidated response; preserve failures and actionable results.]\n\n"
             + Self.completion("proc_1") + "\n\n" + Self.completion("proc_2", command: "npm run build", exit: 1)

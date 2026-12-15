@@ -790,7 +790,12 @@ public enum TranscriptBuilder {
         let kind = message.displayKind
         let text = message.content.text
         if kind == "hidden" { return .nothing }
-        if kind == nil, HermesScaffold.isHidden(text) { return .nothing }
+        if kind == nil, HermesScaffold.isHidden(text) || HermesScaffold.isProcessHeartbeat(text) { return .nothing }
+        if let diagnostic = HermesScaffold.processDiagnostic(text) {
+            var warning = Notice(id: id, kind: "internal_notification", text: diagnostic)
+            warning.timestamp = message.timestamp
+            return .notice(warning)
+        }
         let noticeKind = finishedWorkKind(text) ?? kind ?? untaggedNoticeKind(text)
         if let noticeKind, noticeKinds.contains(noticeKind), !isDelivered(kind: noticeKind, text: text) {
             return .notice(notice(id: id, kind: noticeKind, message: message))
@@ -837,7 +842,7 @@ public enum TranscriptBuilder {
     /// The kind of a finished process's or helpers' notice by its words, however it's tagged.
     static func finishedWorkKind(_ text: String) -> String? {
         let head = text.drop { $0.isWhitespace }
-        if head.hasPrefix(FinishedProcess.prefix) || head.range(of: #"^\[IMPORTANT: \d+ background processes completed( for this session)?\."#, options: .regularExpression) != nil {
+        if head.hasPrefix(FinishedProcess.prefix) || FinishedProcess.isBusyBatch(String(head)) || head.range(of: #"^\[IMPORTANT: \d+ background processes completed( for this session)?\."#, options: .regularExpression) != nil {
             return "process_complete"
         }
         if head.hasPrefix("[ASYNC DELEGATION ") { return "async_delegation_complete" }

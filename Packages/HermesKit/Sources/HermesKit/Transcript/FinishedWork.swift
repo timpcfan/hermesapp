@@ -179,10 +179,21 @@ public struct FinishedProcess: Hashable, Sendable {
         return (id, code, reason)
     }
 
+    // session_automation._fold_completion wraps the individual notices once the session is busy.
+    // Previews can be truncated. For an untyped chat row require the envelope and its body.
+    static let busyHeader = #"^\[IMPORTANT: [0-9]+ background process results arrived while this session was busy\. Treat them as one batch and give one consolidated response; preserve failures and actionable results\.\]"#
+
+    static func isBusyBatch(_ text: String) -> Bool {
+        guard text.hasPrefix("[IMPORTANT: "), let header = text.range(of: busyHeader, options: .regularExpression),
+              text[header.upperBound...].hasPrefix("\n\n" + prefix) else { return false }
+        let body = HermesScaffold.withoutFooter(text)
+        return body.hasSuffix("]") && body.contains("\nCommand: ")
+    }
+
     /// What a chat's preview says for a completion, from its first words (a preview is cut short):
     /// "A background process failed", "3 background tasks finished".
     public static func previewLine(_ text: String) -> String? {
-        if text.range(of: #"^\[IMPORTANT: \d+ background processes completed"#, options: .regularExpression) != nil,
+        if text.range(of: #"^\[IMPORTANT: \d+ background (?:processes completed|process results arrived)"#, options: .regularExpression) != nil,
            let count = Int(text.dropFirst("[IMPORTANT: ".count).prefix(while: \.isNumber)) {
             return String(localized: "\(count) background tasks finished")
         }

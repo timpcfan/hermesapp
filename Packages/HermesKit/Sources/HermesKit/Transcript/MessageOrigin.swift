@@ -183,6 +183,21 @@ enum HermesScaffold {
         + "Do not treat it as user input, and do not reply to any earlier chat message because of it.]"
     static let heartbeatPrefix = "[Background process "
 
+    static func processDiagnostic(_ text: String) -> String? {
+        guard text.hasPrefix("[IMPORTANT: Watch") else { return nil }
+        let line = withoutFooter(text)
+        guard line.hasSuffix(".]"), !line.contains("\n"),
+              line.hasPrefix("[IMPORTANT: Watch patterns disabled for process proc_") && line.contains("Falling back to ") ||
+              line.hasPrefix("[IMPORTANT: Watch-pattern overflow: >") && line.contains("Suppressing further watch_match events") ||
+              line.hasPrefix("[IMPORTANT: Watch-pattern notifications resumed. ") && line.contains("match event(s) were suppressed") else { return nil }
+        return String(line.dropFirst("[IMPORTANT: ".count).dropLast())
+    }
+
+    static func isProcessHeartbeat(_ text: String) -> Bool {
+        text.hasPrefix(heartbeatPrefix + "proc_") && text.contains(" heartbeat #") && text.contains(" — still running after ")
+            && text.contains("\nCommand: ") && text.contains("\nOutput since last heartbeat:") && withoutFooter(text).hasSuffix("]")
+    }
+
     /// One of Hermes's own process wakes: a background process's heartbeat, or anything carrying
     /// the footer above (`docs/inbox.md` §1 Counting).
     static func isRunEvent(_ text: String) -> Bool {
