@@ -3724,7 +3724,7 @@ final class BotWorkspace: Identifiable {
     func forgetLocalData() {
         widgets.forgetDevice()
         WidgetCache.removeAll(gateway: id)
-        let held = Array(conversations.values) + backgroundChats + [draft]
+        let held = Array(conversations.values) + backgroundChats + [draft].compactMap { $0 }
         for conversation in held { conversation.forgetLocalData() }
         var botNames = Set((roster?.profiles ?? []).map(\.name))
         if let roster { botNames.formUnion(roster.botConversations.keys) }
