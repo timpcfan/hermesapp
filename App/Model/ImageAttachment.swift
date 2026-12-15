@@ -50,9 +50,9 @@ struct ImageAttachment: Identifiable, Hashable {
 
     /// Decodes a stored JPEG off the main thread, then wraps its pixels on this actor.
     static func stored(jpegData: Data, id: UUID) async -> ImageAttachment? {
-        guard let image = await Task.detached(priority: .userInitiated) {
+        guard let image = await (Task.detached(priority: .userInitiated) {
             Self.decodedImage(from: jpegData)
-        }.value else { return nil }
+        }).value else { return nil }
         return ImageAttachment(id: id, jpegData: jpegData, decoded: image)
     }
 
