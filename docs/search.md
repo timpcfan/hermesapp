@@ -31,9 +31,9 @@ source: `hermes_cli/web_routers/sessions.py`.
 | Param | Use |
 |---|---|
 | `q` | The typed text, trimmed. Never sent empty. Each word is prefix-matched ("reconn" finds "reconnect"); quoted phrases match exactly |
-| `limit` | Hermes defaults to 20 and allows at most 100. The app asks for 100: Hermes over-fetches five messages per result before folding them, so 40 looked only as far back as the newest 200 matches — a chat that says a common word dozens of times fills that window alone and older chats never appear (`ChatSearch.resultLimit`) |
-| `profile` | Whose chats: the selected profile — the gateway's own (its profile name when the address serves one, else none for the active one) or a Bot's name. Each search asks for one profile, never across profiles |
-| `sources` / `exclude_sources` | Comma-separated sources (`cron`, `telegram`, `cli`…). Tasks uses `sources=cron`; All, Chats and Bots use `exclude_sources=cron`. Hermes stores scheduled task runs with source `cron` (`SessionSearch.taskSource`), and they show only under Tasks ([inbox.md](inbox.md) §5) |
+| `limit` | Hermes defaults to 20 and allows at most 100. The app asks for 100 (All, Chats, Tasks) and 10 per Bot: Hermes over-fetches five messages per result before folding them, so 40 looked only as far back as the newest 200 matches — a chat that says a common word dozens of times fills that window alone and older chats never appear (`ChatSearch.resultLimit`) |
+| `profile` | Whose chats: the gateway's own profile (from a `/p/<profile>` address) or none for the active one; a Bot's name for that Bot's chats |
+| `sources` / `exclude_sources` | Comma-separated sources (`cron`, `telegram`, `cli`…). Tasks uses `sources=cron`; All, Chats and each Bot's search use `exclude_sources=cron`. Hermes stores scheduled task runs with source `cron` (`SessionSearch.taskSource`), and they show only under Tasks ([inbox.md](inbox.md) §5) |
 
 Hermes finds ID matches first (a pasted chat id finds that chat), then message content, then
 titles to fill the remaining places. Results are folded by compression lineage, so a compressed chat
@@ -73,13 +73,13 @@ is one row; branches stay separate rows. Each result (`SessionSearchResult`):
   results replace them when they come: a busy Mac takes its time over a search. On the Mac, the
   sidebar's field and the ⌘K palette's each search the text as typed, never correcting its
   spelling or replacing words in it first.
-- **Filter chips** (All / Chats / Bots / Tasks). Bots shows only when the selected profile is a visible, non-default Bot.
+- **Filter chips** (All / Chats / Bots / Tasks). Bots shows only with a Bot to search.
 
   | Chip | Search |
   |---|---|
-  | All | The selected profile, newest first by the time each row shows, without task runs |
-  | Chats | The selected profile, without task runs |
-  | Bots | Only when the selected profile is a visible, non-default Bot: that Bot's chats, without task runs; each row shows the Bot's face |
+  | All | The gateway's profile, plus one search per Bot (in parallel), newest first by the time each row shows, without task runs. A source that fails is left out while another answers; All fails only when every source fails |
+  | Chats | The gateway's profile, without task runs |
+  | Bots | One search per Bot, without task runs; each row shows the Bot's face |
   | Tasks | Task runs only (`sources=cron`), without the empty ones: Hermes titles each run after its task, so a task's name finds runs with nothing in them (`ScheduledRuns.shown`). Titles that match while it searches come from the runs the list keeps, never from the chats |
 
 - **Count line:** "4 chats mention “reconnect”". A failed search shows the error there instead.
@@ -109,8 +109,8 @@ is one row; branches stay separate rows. Each result (`SessionSearchResult`):
   different word, or a shorter one."
 - **Without full text,** chats match by title only (the first message for untitled chats, without
   its photos' lines), every word as a prefix, ignoring case and accents
-  (`SessionSearch.titleMatches`), over the chats the list has loaded, scoped to the selected
-  profile (for Bots, that Bot):
+  (`SessionSearch.titleMatches`), over the chats the list has loaded: All matches the gateway's
+  profile and every Bot, Bots only the Bots, and Chats and Tasks the selected profile:
   - offline: "Showing saved chats only. Connect to search everything.";
   - online without Bot Mode: "Searching titles only. Bot Mode searches what was said.";
   - the count line then reads "3 chat titles have “…”".
