@@ -46,6 +46,13 @@ struct ReferenceContext: Equatable {
 
     var roster: BotRoster? { workspace?.roster }
 
+    /// The gateway a reply's media is read from, as its cache key sees it: the workspace and the
+    /// backend address it is connected to.
+    var mediaGateway: ReplyMediaGateway? {
+        guard let workspace, let roster = workspace.roster else { return nil }
+        return ReplyMediaGateway(id: workspace.id, endpoint: roster.link.url)
+    }
+
     /// Bot Mode is linked: gateway files can be read (docs/widgets.md §9).
     var isBotModeOn: Bool { workspace?.roster != nil }
 

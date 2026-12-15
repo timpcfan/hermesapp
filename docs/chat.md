@@ -838,8 +838,11 @@ the chat's Bot profile, like the Inspector: a picture whole through `GET /api/fs
 "too big to show here"), downsampled to 480 pt; a video's first frame and length through Range
 reads of `GET /api/files/stream` (`MediaStreamLoader`), never the whole file; a card's size from a
 `HEAD` of `/api/fs/download`, nothing else. Decoded pictures and posters are kept in memory for the
-chats on screen (`ReplyMediaCache`), never on disk. The app grants itself no access: what the
-gateway refuses stays refused.
+chats on screen (`ReplyMediaCache`), never on disk. A cache entry or card size belongs to its gateway
+(workspace and backend address), effective profile, file and kind, and display scale: the gateway
+answers first whether the file can be read, and switching context with the same path never shows or
+reuses another one's picture. Answers that arrive after a tile or card moved on are dropped. The app
+grants itself no access: what the gateway refuses stays refused.
 
 **States.** A picture or video that can't be shown becomes the file's card saying why, in the
 viewer's words ([widgets.md](widgets.md) §9.2), never a blank well: "Not on the gateway anymore"

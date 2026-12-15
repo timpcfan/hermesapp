@@ -239,39 +239,6 @@ struct ReplyAttachmentsView: View {
     }
 }
 
-/// Decoded pictures and video posters of files replies sent, kept in memory only (never on
-/// disk), so a reply scrolled back into view doesn't read its files again. The system takes
-/// them back under memory pressure.
-nonisolated enum ReplyMediaCache {
-    final class Entry {
-        let image: CGImage?
-        let duration: Double?
-        init(image: CGImage?, duration: Double?) {
-            self.image = image
-            self.duration = duration
-        }
-    }
-
-    nonisolated(unsafe) private static let entries: NSCache<NSString, Entry> = {
-        let cache = NSCache<NSString, Entry>()
-        cache.countLimit = 60
-        return cache
-    }()
-
-    static func entry(_ key: String) -> Entry? { entries.object(forKey: key as NSString) }
-    static func keep(_ entry: Entry, for key: String) { entries.setObject(entry, forKey: key as NSString) }
-
-    /// Cards' sizes, so a card scrolled back into view doesn't ask the gateway again.
-    nonisolated(unsafe) private static let sizes: NSCache<NSString, NSNumber> = {
-        let cache = NSCache<NSString, NSNumber>()
-        cache.countLimit = 200
-        return cache
-    }()
-
-    static func size(_ path: String) -> Int64? { sizes.object(forKey: path as NSString)?.int64Value }
-    static func keepSize(_ size: Int64, for path: String) { sizes.setObject(NSNumber(value: size), forKey: path as NSString) }
-}
-
 /// One picture or video a reply sent. A picture is read whole (up to `MediaViewing.maxBytes`,
 /// over that it's a card) and drawn at the size it's shown; a video shows its first frame and
 /// length, read a stretch at a time like the viewer streams it. A tap opens the viewer on it.
@@ -296,11 +263,35 @@ private struct ReplyMediaTile: View {
     @Environment(\.mediaViewerNamespace) private var namespace
     @Environment(\.displayScale) private var displayScale
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase = Phase.loading
+    @State private var presentation = ReplyMediaPresentation<Request, Phase>()
+    @State private var gate = ReplyMediaLoadGate()
     @State private var attempt = 0
     @State private var copying = GatewayFileCopy.State()
 
-    private var cacheKey: String { "\(file.path)\u{0}\(Int(displayScale))" }
+    private struct Request: Hashable {
+        var picture: ReferenceContext.GatewayPicture
+        var gateway: ReplyMediaGateway?
+        var kind: ReplyAttachment.Kind
+        var scale: Double
+        var attempt: Int
+
+        var cacheKey: ReplyMediaCacheKey? {
+            guard case .file(let path, let profile) = picture, let gateway else { return nil }
+            return ReplyMediaCacheKey(gateway: gateway, profile: profile, path: path, kind: kind, scale: scale)
+        }
+    }
+
+    private var request: Request {
+        Request(
+            picture: references.gatewayPicture(.path(file.path)),
+            gateway: references.mediaGateway,
+            kind: file.kind,
+            scale: Double(displayScale),
+            attempt: attempt
+        )
+    }
+
+    private var phase: Phase { presentation.value(for: request) ?? .loading }
 
     var body: some View {
         Group {
@@ -322,16 +313,11 @@ private struct ReplyMediaTile: View {
             }
         }
         .gatewayFileCopies($copying, alerts: true, retry: keep)
-        .task(id: Load(picture: references.gatewayPicture(.path(file.path)), attempt: attempt)) { await load() }
+        .task(id: request) { await load(request) }
         #if DEBUG
         // Again once the reply has finished, so the viewer pages through all of its files.
         .task(id: viewerFiles.count) { if await ReplyFileLaunchFlag.opens(file) { open() } }
         #endif
-    }
-
-    private struct Load: Hashable {
-        var picture: ReferenceContext.GatewayPicture
-        var attempt: Int
     }
 
     @ViewBuilder
@@ -405,28 +391,36 @@ private struct ReplyMediaTile: View {
         Task { await GatewayFileCopy.keep(path, profile: profile, client: client, as: use, in: $copying) }
     }
 
-    private func load() async {
-        if let kept = ReplyMediaCache.entry(cacheKey) {
-            phase = .shown(kept.image, duration: kept.duration)
-            return
-        }
-        switch references.gatewayPicture(.path(file.path)) {
+    private func load(_ request: Request) async {
+        guard !Task.isCancelled, references.mediaGateway == request.gateway else { return }
+        let ticket = gate.begin()
+        presentation.begin(request)
+        switch request.picture {
         case .needsBotMode:
-            phase = .failed(.needsBotMode)
-            return
+            guard !Task.isCancelled, gate.accepts(ticket) else { return }
+            presentation.show(.failed(.needsBotMode), for: request)
         case .unreadable:
-            phase = .failed(file.kind == .video ? .couldntPlay : .couldntLoad)
-            return
+            guard !Task.isCancelled, gate.accepts(ticket) else { return }
+            presentation.show(.failed(file.kind == .video ? .couldntPlay : .couldntLoad), for: request)
         case .file(let path, let profile):
-            guard let client = references.roster?.boardClient else {
-                phase = .failed(.needsBotMode)
+            guard let key = request.cacheKey, let client = references.roster?.boardClient else {
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                presentation.show(.failed(.needsBotMode), for: request)
                 return
             }
-            if case .failed = phase { phase = .loading }
+            if let kept = ReplyMediaCache.entry(key) {
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                presentation.show(.shown(kept.image, duration: kept.duration), for: request)
+                return
+            }
+            if case .failed = presentation.value(for: request) {
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                presentation.show(.loading, for: request)
+            }
             do {
-                let pixels = Int((480 * displayScale).rounded(.up))
+                let pixels = Int((480 * request.scale).rounded(.up))
                 let entry: ReplyMediaCache.Entry
-                if file.kind == .video {
+                if request.kind == .video {
                     entry = try await ReplyVideoPoster.read(path: path, profile: profile, client: client, maxPixels: pixels)
                 } else {
                     let (data, _) = try await client.downloadPicture(path, profile: profile)
@@ -435,15 +429,16 @@ private struct ReplyMediaTile: View {
                     entry = ReplyMediaCache.Entry(image: image, duration: nil)
                 }
                 try Task.checkCancellation()
-                ReplyMediaCache.keep(entry, for: cacheKey)
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                ReplyMediaCache.keep(entry, for: key)
                 withTransaction(Transaction(animation: reduceMotion ? nil : .smooth(duration: 0.3))) {
-                    phase = .shown(entry.image, duration: entry.duration)
+                    presentation.show(.shown(entry.image, duration: entry.duration), for: request)
                 }
             } catch is CancellationError {
             } catch {
-                guard !Task.isCancelled else { return }
-                ReplyVideoPoster.log(error, video: file.kind == .video)
-                phase = .failed(MediaProblem.of(error, video: file.kind == .video))
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                ReplyVideoPoster.log(error, video: request.kind == .video)
+                presentation.show(.failed(MediaProblem.of(error, video: request.kind == .video)), for: request)
             }
         }
     }
@@ -517,21 +512,52 @@ struct ReplyFileCard: View {
     var retry: (() -> Void)?
 
     @Environment(\.references) private var references
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.dynamicTypeSize) private var typeSize
-    @State private var size: Int64?
-    /// What a `HEAD` of the file said, when it refused it.
-    @State private var checked: MediaProblem?
+    @State private var presentation = ReplyMediaPresentation<Request, Details>()
+    @State private var gate = ReplyMediaLoadGate()
     @State private var copying = GatewayFileCopy.State()
     @State private var linkingBotMode = false
 
+    private struct Request: Hashable {
+        var picture: ReferenceContext.GatewayPicture
+        var gateway: ReplyMediaGateway?
+        var kind: ReplyAttachment.Kind
+        var scale: Double
+        var checksSize: Bool
+
+        var cacheKey: ReplyMediaCacheKey? {
+            guard case .file(let path, let profile) = picture, let gateway else { return nil }
+            return ReplyMediaCacheKey(gateway: gateway, profile: profile, path: path, kind: kind, scale: scale)
+        }
+    }
+
+    private struct Details: Equatable {
+        var size: Int64?
+        /// What a `HEAD` of the file said, when it refused it.
+        var checked: MediaProblem?
+    }
+
     private enum Action { case open, save, retry, linkBotMode, none }
+
+    private var request: Request {
+        Request(
+            picture: references.gatewayPicture(.path(file.path)),
+            gateway: references.mediaGateway,
+            kind: file.kind,
+            scale: Double(displayScale),
+            checksSize: problem == nil
+        )
+    }
+
+    private var details: Details? { presentation.value(for: request) }
 
     /// What the card says went wrong, if anything. A picture too big to draw isn't wrong: it
     /// saves a copy, like any file the Inspector can't show.
     private var shownProblem: MediaProblem? {
         if !references.isBotModeOn { return .needsBotMode }
         if let problem, !Self.isTooBig(problem) { return problem }
-        return copying.problem ?? checked
+        return copying.problem ?? details?.checked
     }
 
     private var action: Action {
@@ -571,7 +597,7 @@ struct ReplyFileCard: View {
         .accessibilityAddTraits(action == .none ? [] : .isButton)
         .accessibilityAction { perform() }
         .modifier(GatewayFileCopyActions(enabled: offersCopy, keep: keep))
-        .task(id: "\(file.path)\u{0}\(references.isBotModeOn)") { await checkSize() }
+        .task(id: request) { await checkSize(request) }
         #if DEBUG
         .task { if await ReplyFileLaunchFlag.opens(file) { perform() } }
         #endif
@@ -699,7 +725,7 @@ struct ReplyFileCard: View {
         var parts = [file.typeName]
         if case .tooBig(let bytes)? = problem {
             parts += [bytes.formatted(.byteCount(style: .file)), String(localized: "too big to show here")]
-        } else if let size {
+        } else if let size = details?.size {
             parts.append(size.formatted(.byteCount(style: .file)))
         }
         return parts.joined(separator: " · ")
@@ -767,22 +793,36 @@ struct ReplyFileCard: View {
     }
 
     /// The file's size and whether the gateway shares it, from a `HEAD`: nothing of it is read.
-    private func checkSize() async {
-        guard problem == nil, case .file(let path, let profile) = references.gatewayPicture(.path(file.path)),
-              let client = references.roster?.boardClient else { return }
-        if let kept = ReplyMediaCache.size(path) {
-            size = kept
+    private func checkSize(_ request: Request) async {
+        guard !Task.isCancelled, references.mediaGateway == request.gateway else { return }
+        let ticket = gate.begin()
+        presentation.begin(request)
+        guard request.checksSize else { return }
+        switch request.picture {
+        case .needsBotMode, .unreadable:
             return
-        }
-        do {
-            size = try await client.fileSize(path, profile: profile)
-            if let size { ReplyMediaCache.keepSize(size, for: path) }
-            checked = nil
-        } catch is CancellationError {
-        } catch {
-            // Only a refusal says something about the file: anything else leaves the card as it is.
-            let found = MediaProblem.of(error, video: false)
-            if found == .gone || found == .notAllowed { checked = found }
+        case .file(let path, let profile):
+            guard let key = request.cacheKey, let client = references.roster?.boardClient else { return }
+            if let kept = ReplyMediaCache.size(key) {
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                presentation.show(Details(size: kept, checked: nil), for: request)
+                return
+            }
+            do {
+                let found = try await client.fileSize(path, profile: profile)
+                try Task.checkCancellation()
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                if let found { ReplyMediaCache.keepSize(found, for: key) }
+                presentation.show(Details(size: found, checked: nil), for: request)
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, gate.accepts(ticket) else { return }
+                // Only a refusal says something about the file: anything else leaves the card as it is.
+                let found = MediaProblem.of(error, video: false)
+                if found == .gone || found == .notAllowed {
+                    presentation.show(Details(size: nil, checked: found), for: request)
+                }
+            }
         }
     }
 
