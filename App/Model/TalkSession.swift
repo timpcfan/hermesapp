@@ -107,6 +107,7 @@ final class TalkSession: Identifiable, TalkDisplay {
     @ObservationIgnored private var announcement: Task<Void, Never>?
     @ObservationIgnored private var speechEndedAt: TimeInterval?
     @ObservationIgnored private var ended = false
+    @ObservationIgnored private let startGate = TalkStartGate<TalkBackend>()
     /// Realtime's delegation being worked on, and how much of its reply has gone back.
     @ObservationIgnored private var delegation: (id: String, turnID: String?, sent: Int, lastTool: String?)?
 
@@ -350,18 +351,36 @@ final class TalkSession: Identifiable, TalkDisplay {
         if let live = conversation.liveTurn, live.state != .streaming, live.state != .waitingForApproval { knownTurns.insert(live.id) }
         knownAtStart = knownTurns
         if conversation.isWorking { expectedReplies = 1 }
-        voice.onTurn = { [weak self] words, endedAt in self?.deliver(words, endedAt: endedAt) }
-        voice.onBargeIn = { [weak self] in self?.bargedIn() }
-        voice.onFirstAudio = { [weak self] at in self?.firstAudio(at: at) }
-        voice.onInterruption = { [weak self] began in self?.interruption(began) }
-        voice.onMuteChanged = { [weak self] muted in self?.realtime?.setMuted(muted) }
-        voice.onEngineRestarted = { [weak self] in self?.realtime?.engineRestarted() }
+        voice.onTurn = { [weak self] words, endedAt in
+            guard let self, !self.ended else { return }
+            self.deliver(words, endedAt: endedAt)
+        }
+        voice.onBargeIn = { [weak self] in
+            guard let self, !self.ended else { return }
+            self.bargedIn()
+        }
+        voice.onFirstAudio = { [weak self] at in
+            guard let self, !self.ended else { return }
+            self.firstAudio(at: at)
+        }
+        voice.onInterruption = { [weak self] began in
+            guard let self, !self.ended else { return }
+            self.interruption(began)
+        }
+        voice.onMuteChanged = { [weak self] muted in
+            guard let self, !self.ended else { return }
+            self.realtime?.setMuted(muted)
+        }
+        voice.onEngineRestarted = { [weak self] in
+            guard let self, !self.ended else { return }
+            self.realtime?.engineRestarted()
+        }
         voice.onVoiceFellBack = { [weak self] why in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             VoiceSetup.of(self.workspace).noteSpeechFailure(why, profile: self.conversation.botName)
         }
         voice.onTranscriptionFellBack = { [weak self] why in
-            guard let self else { return }
+            guard let self, !self.ended else { return }
             self.transcribesOnDevice = true
             VoiceSetup.of(self.workspace).noteTranscriptionFailure(why, profile: self.conversation.botName)
         }
@@ -413,19 +432,21 @@ final class TalkSession: Identifiable, TalkDisplay {
     func end() -> CallRecord? {
         guard !ended else { return nil }
         ended = true
+        startGate.end()
+        TalkTTsLease.shared.deactivate(owner: id)
+        voice.cancelPendingStart()
         watchers.forEach { $0.cancel() }
         watchers = []
         stepNote?.cancel()
         announcement?.cancel()
         reply = nil
         realtime?.close()
-        let backend = conversation.audioBackend
+        realtime = nil
         Task {
             await voice.stopSpeaking()
             voice.cue(.end)
             try? await Task.sleep(for: .milliseconds(250))
             await voice.stop()
-            if let backend { await backend.client.ttsLease("app:talk", active: false, profile: backend.profile) }
         }
         guard let startedAt else { return nil }
         return CallRecord(
@@ -449,13 +470,16 @@ final class TalkSession: Identifiable, TalkDisplay {
 
     /// Offline or failed → Try Again; no microphone after the person fixed Settings.
     func retry() {
+        guard !ended else { return }
         Task {
             if let roster = workspace.roster, conversation.isBotChat || !workspace.connection.isOnline {
                 await roster.reconnectNow()
             }
             if !workspace.connection.isOnline { await workspace.connect() }
+            guard !ended else { return }
             phase = .connecting
             if voice.state != .running { await startEngine() }
+            guard !ended else { return }
             updatePhase()
         }
     }
@@ -479,40 +503,76 @@ final class TalkSession: Identifiable, TalkDisplay {
 
     // MARK: Engine
 
+    private var talkBackend: TalkBackend? {
+        conversation.audioBackend.map { TalkBackend(client: $0.client, profile: $0.profile) }
+    }
+
     private func startEngine() async {
-        // Bot Mode still connecting (a cold launch): the Bot's voice and Realtime come from it,
-        // so give it a moment.
-        if conversation.audioBackend == nil, let roster = workspace.roster, !roster.isConnected {
-            for _ in 0..<20 where !roster.isConnected && !ended {
+        await startGate.start(TalkStartGate<TalkBackend>.Steps(
+            waitForBackend: { [weak self] attempt in
+                guard let self else { return nil }
+                return await self.waitForBackend(attempt)
+            },
+            activateLease: { [weak self] backend in
+                guard let self else { return }
+                self.activateTalkLease(backend)
+            },
+            realtimeOffered: { [weak self] backend in
+                guard let self else { return false }
+                return await Self.realtimeOffered(backend)
+            },
+            takeAudio: { [weak self] in
+                guard let self else { return false }
+                return await self.voice.takeAudio(speaker: self.prefersSpeaker)
+            },
+            startRealtime: { [weak self] backend, attempt in
+                guard let self else { return false }
+                return await self.startRealtime(backend: backend, attempt: attempt)
+            },
+            startHermesVoice: { [weak self] attempt in
+                guard let self else { return }
+                await self.startHermesVoice(attempt: attempt)
+            },
+            audioUnavailable: { [weak self] in
+                guard let self else { return }
+                self.updatePhase()
+            }
+        ))
+    }
+
+    /// Bot Mode still connecting (a cold launch): the Bot's voice and Realtime come from it,
+    /// so give it a moment. Returns the backend once it's there.
+    private func waitForBackend(_ attempt: TalkStartGate<TalkBackend>.Attempt) async -> TalkBackend? {
+        if talkBackend == nil, let roster = workspace.roster, !roster.isConnected {
+            for _ in 0..<20 where !roster.isConnected && startGate.isCurrent(attempt) {
                 try? await Task.sleep(for: .milliseconds(250))
             }
         }
-        let backend = conversation.audioBackend
-        // Keeps the Bot's voice warm for the call; nothing waits for it.
-        if let backend { Task { await backend.client.ttsLease("app:talk", active: true, profile: backend.profile) } }
-        // Whether Realtime runs is asked while the microphone and the audio session get ready.
-        async let realtimeOffered = Self.realtimeOffered(backend)
-        guard await voice.takeAudio(speaker: prefersSpeaker) else {
-            _ = await realtimeOffered
-            updatePhase()
-            return
+        guard startGate.isCurrent(attempt) else { return nil }
+        return talkBackend
+    }
+
+    /// Keeps the Bot's voice warm for the call; nothing waits for it.
+    private func activateTalkLease(_ backend: TalkBackend) {
+        TalkTTsLease.shared.activate(owner: id, profile: backend.profile) { active, profile in
+            await backend.client.ttsLease("app:talk", active: active, profile: profile)
         }
-        if let backend, await realtimeOffered, await startRealtime(backend: backend) { return }
-        await startHermesVoice()
     }
 
     /// Realtime is chosen and the gateway offers it (`GET /api/audio/voice-live/status`).
-    private static func realtimeOffered(_ backend: (client: BackendClient, profile: String?)?) async -> Bool {
+    private static func realtimeOffered(_ backend: TalkBackend?) async -> Bool {
         guard let backend, TalkPreferences.engine == .realtime else { return false }
         return (try? await backend.client.voiceLiveStatus(profile: backend.profile))?.isRealtime == true
     }
 
-    private func startHermesVoice() async {
+    private func startHermesVoice(attempt: TalkStartGate<TalkBackend>.Attempt) async {
+        guard startGate.isCurrent(attempt) else { return }
         engine = .hermesVoice
-        let backend = conversation.audioBackend
+        let backend = talkBackend
         let device = DeviceVoice(language: DeviceVoice.language(of: conversation.latestAssistantTurn?.answer ?? ""))
         let gateway = backend.map { GatewayVoice(backend: $0.client, profile: $0.profile) }
-        let transcription = await gatewayTranscription(backend)
+        let transcription = await gatewayTranscription(backend, attempt: attempt)
+        guard startGate.isCurrent(attempt) else { return }
         if voice.state == .running {
             // Taking over from Realtime: the audio is already ours.
             await voice.listen(voice: gateway ?? device, fallback: gateway == nil ? nil : device, contextualStrings: contextualStrings,
@@ -521,15 +581,17 @@ final class TalkSession: Identifiable, TalkDisplay {
             await voice.start(voice: gateway ?? device, fallback: gateway == nil ? nil : device,
                               contextualStrings: contextualStrings, speaker: prefersSpeaker, transcription: transcription)
         }
+        guard startGate.isCurrent(attempt) else { return }
         if voice.state == .running { voice.cue(.start) }
         updatePhase()
     }
 
     /// Transcribe on: The gateway, when the gateway says it can transcribe as you speak
     /// (voice-config `stt.streaming`). Otherwise the device hears the words and the call says why.
-    private func gatewayTranscription(_ backend: (client: BackendClient, profile: String?)?) async -> HermesVoiceEngine.GatewayTranscription? {
+    private func gatewayTranscription(_ backend: TalkBackend?, attempt: TalkStartGate<TalkBackend>.Attempt) async -> HermesVoiceEngine.GatewayTranscription? {
         guard TalkPreferences.transcribeOn == .gateway else { return nil }
         guard let backend, (try? await backend.client.voiceConfig(profile: backend.profile))?.stt.streaming == true else {
+            guard startGate.isCurrent(attempt) else { return nil }
             transcribesOnDevice = true
             await VoiceSetup.of(workspace).check(profile: conversation.botName)
             return nil
@@ -539,20 +601,33 @@ final class TalkSession: Identifiable, TalkDisplay {
 
     /// Realtime: the call's audio through WebRTC to GPT-Live. `false` when it can't start, so the
     /// call goes on as Hermes Voice.
-    private func startRealtime(backend: (client: BackendClient, profile: String?)) async -> Bool {
+    private func startRealtime(backend: TalkBackend, attempt: TalkStartGate<TalkBackend>.Attempt) async -> Bool {
+        guard startGate.isCurrent(attempt) else { return false }
         guard let graph = voice.runRealtime() else { return voice.state == .denied }
         let realtime = RealtimeTalk()
-        realtime.onDelegation = { [weak self] id, prompt, context in self?.delegated(id, prompt: prompt, context: context) }
-        realtime.onEnded = { [weak self] reason in self?.realtimeEnded(reason) }
+        let realtimeID = ObjectIdentifier(realtime)
+        realtime.onDelegation = { [weak self] id, prompt, context in
+            guard let self, let current = self.realtime, ObjectIdentifier(current) == realtimeID,
+                  self.startGate.isCurrent(attempt) else { return }
+            self.delegated(id, prompt: prompt, context: context)
+        }
+        realtime.onEnded = { [weak self] reason in self?.realtimeEnded(realtimeID, reason: reason) }
         self.realtime = realtime
         engine = .realtime
         do {
             try await realtime.start(graph: graph, backend: backend.client, profile: backend.profile, history: realtimeHistory)
+            guard startGate.isCurrent(attempt) else {
+                if let current = self.realtime, ObjectIdentifier(current) == realtimeID { self.realtime = nil }
+                realtime.close()
+                return false
+            }
         } catch {
-            TalkCenter.logger.error("realtime didn't start: \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
-            self.realtime = nil
+            let current = startGate.isCurrent(attempt)
+            if let stillSet = self.realtime, ObjectIdentifier(stillSet) == realtimeID { self.realtime = nil }
             // Its peer connection and audio go; the call has already moved on, so this ends nothing.
             realtime.close()
+            guard current else { return false }
+            TalkCenter.logger.error("realtime didn't start: \((error as NSError).domain, privacy: .public) \((error as NSError).code)")
             notice = String(localized: "Realtime couldn't connect. Using Hermes Voice.")
             return false
         }
@@ -567,12 +642,13 @@ final class TalkSession: Identifiable, TalkDisplay {
     }
 
     /// Realtime dropped mid-call: the call carries on as Hermes Voice.
-    private func realtimeEnded(_ reason: String) {
-        guard !ended, realtime != nil else { return }
+    private func realtimeEnded(_ source: ObjectIdentifier, reason: String) {
+        guard !ended, let current = realtime, ObjectIdentifier(current) == source else { return }
         realtime = nil
         delegation = nil
         notice = String(localized: "Switched to Hermes Voice")
-        Task { await startHermesVoice() }
+        guard let attempt = startGate.begin() else { return }
+        Task { [weak self] in await self?.startHermesVoice(attempt: attempt) }
     }
 
     /// The recent chat as GPT-Live items: the newest 24 messages, 6000 characters in all, each cut
@@ -601,6 +677,7 @@ final class TalkSession: Identifiable, TalkDisplay {
     /// GPT-Live asked Hermes to act: what the person said becomes a turn (a newer request
     /// supersedes one still running), and its progress and reply go back to the voice.
     private func delegated(_ id: String, prompt: String, context: String) {
+        guard !ended else { return }
         if TalkEars.isStopPhrase(prompt), prompt.split(separator: " ").count <= 2 {
             TalkCenter.shared.end()
             return

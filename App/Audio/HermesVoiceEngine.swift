@@ -157,6 +157,12 @@ final class HermesVoiceEngine {
         return await acquire(speaker: speaker)
     }
 
+    /// The call ended: anything still waiting for the microphone or the audio session gives up
+    /// rather than starting after the call's `stop`.
+    func cancelPendingStart() {
+        generation += 1
+    }
+
     #if DEBUG
     /// The call is listening: the simulated microphone's clips count from now.
     func simulatedListeningStarted() {
@@ -183,6 +189,7 @@ final class HermesVoiceEngine {
             if attempt == generation { state = .denied }
             return false
         }
+        guard attempt == generation else { return false }
         do {
             let lease = try await AudioCoordinator.shared.acquire(.talk, owner: "talk", options: AudioRoleOptions(prefersSpeaker: speaker))
             guard attempt == generation else {
@@ -326,6 +333,7 @@ final class HermesVoiceEngine {
         inputLevel = 0
         isHearingSpeech = false
         isLoudRoom = false
+        downloadProgress = nil
         state = .idle
     }
 

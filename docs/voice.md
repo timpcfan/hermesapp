@@ -182,7 +182,10 @@ A call with Hermes or a Bot (`talk.elyx`). Code: `App/Model/TalkCenter.swift` (t
 - The header says which engine runs ("2:14 · Realtime").
 - The first Realtime call says the audio goes to OpenAI through the gateway's key.
 - If Realtime can't start, or drops mid-call, the call carries on as Hermes Voice ("Switched to
-  Hermes Voice") on the same audio.
+  Hermes Voice") on the same audio. Ending a call while it's still connecting cancels every wait:
+  a late microphone-permission answer, backend, Realtime answer or Realtime failure starts nothing
+  (no fallback, no audio taken again), and the call's warm-up lease isn't reactivated. An ending
+  call leaves a newer call's lease and audio alone.
 - Without Bot Mode there's no gateway voice or Realtime: the device's voice reads, and turns go
   as normal messages.
 - `voice_context` is the spoken exchange so far, "User: …" / "Voice assistant: …", newest 6000
