@@ -108,3 +108,153 @@ struct BotStopTests {
         #expect(outcome == .refused(reason: nil, turnGoesOn: true))
     }
 }
+
+/// A steer or redirect names only the turn it was typed into (`docs/follow-ups.md` §2,
+/// `docs/chat.md` §4c): if that turn ended or was replaced, it never asks Hermes about the turn now
+/// on screen, and the text recovers as the next message.
+@MainActor
+@Suite("A correction never names another turn")
+struct CorrectionGenerationTests {
+    @MainActor
+    private final class Scene {
+        var runtime: String? = "runtime-1"
+        var turnID: String? = "turn-a"
+        var isFinished = false
+        var generation: Int?
+        var running: Int? = 9
+        var runningCalls = 0
+        var duringRunning: (() -> Void)?
+
+        func snapshot() -> CorrectionGeneration.Snapshot {
+            .init(runtime: runtime, turnID: turnID, isFinished: isFinished, generation: generation)
+        }
+
+        func resolve(turnID: String? = "turn-a", runtime: String = "runtime-1",
+                     timeout: Duration = .zero, poll: Duration = .zero,
+                     sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async throws -> Int {
+            try await CorrectionGeneration.resolve(
+                turnID: turnID, runtime: runtime, timeout: timeout, poll: poll,
+                state: { self.snapshot() },
+                running: {
+                    self.runningCalls += 1
+                    self.duringRunning?()
+                    return self.running
+                },
+                sleep: sleep
+            )
+        }
+    }
+
+    @Test("The turn's own generation goes without asking Hermes")
+    func ownGeneration() async throws {
+        let scene = Scene()
+        scene.generation = 7
+        #expect(try await scene.resolve() == 7)
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("A turn no longer on screen is never asked about")
+    func replacedTurn() async {
+        let scene = Scene()
+        scene.turnID = "turn-b"
+        await #expect(throws: CancellationError.self) { try await scene.resolve(turnID: "turn-a") }
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("An ended turn is never asked about")
+    func endedTurn() async {
+        let scene = Scene()
+        scene.isFinished = true
+        await #expect(throws: CancellationError.self) { try await scene.resolve() }
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("Without a turn there is nothing to name")
+    func noTurn() async {
+        let scene = Scene()
+        await #expect(throws: CancellationError.self) { try await scene.resolve(turnID: nil) }
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("The same running turn with no local generation asks Hermes once")
+    func sameTurnFallback() async throws {
+        let scene = Scene()
+        scene.running = 8
+        #expect(try await scene.resolve() == 8)
+        #expect(scene.runningCalls == 1)
+    }
+
+    @Test("A turn that ends while Hermes is asked names no generation")
+    func endsDuringQuery() async {
+        let scene = Scene()
+        scene.duringRunning = { scene.isFinished = true }
+        await #expect(throws: CancellationError.self) { try await scene.resolve() }
+        #expect(scene.runningCalls == 1)
+    }
+
+    @Test("A turn replaced while Hermes is asked names no generation")
+    func replacedDuringQuery() async {
+        let scene = Scene()
+        scene.duringRunning = { scene.turnID = "turn-b" }
+        await #expect(throws: CancellationError.self) { try await scene.resolve() }
+        #expect(scene.runningCalls == 1)
+    }
+
+    @Test("A reconnect while Hermes is asked names no generation")
+    func reconnectsDuringQuery() async {
+        let scene = Scene()
+        scene.duringRunning = { scene.runtime = "runtime-2" }
+        await #expect(throws: CancellationError.self) { try await scene.resolve(runtime: "runtime-1") }
+        #expect(scene.runningCalls == 1)
+    }
+
+    @Test("A turn that changes while the correction waits is never asked about")
+    func turnChangesWhileWaiting() async {
+        let scene = Scene()
+        await #expect(throws: CancellationError.self) {
+            try await scene.resolve(timeout: .seconds(5), poll: .milliseconds(1), sleep: { _ in
+                scene.turnID = "turn-b"
+            })
+        }
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("A generation that arrives while the correction waits is used")
+    func generationWhileWaiting() async throws {
+        let scene = Scene()
+        let generation = try await scene.resolve(timeout: .seconds(5), poll: .milliseconds(1), sleep: { _ in
+            scene.generation = 7
+        })
+        #expect(generation == 7)
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("A runtime that changes while the correction waits is never asked about")
+    func runtimeChangesWhileWaiting() async {
+        let scene = Scene()
+        await #expect(throws: CancellationError.self) {
+            try await scene.resolve(timeout: .seconds(5), poll: .milliseconds(1), sleep: { _ in
+                scene.runtime = "runtime-2"
+            })
+        }
+        #expect(scene.runningCalls == 0)
+    }
+
+    @Test("Same turn, but Hermes says nothing runs there: no generation")
+    func notRunning() async {
+        let scene = Scene()
+        scene.running = nil
+        await #expect(throws: GatewaySocket.Failure.missingExecutionGeneration) {
+            try await scene.resolve()
+        }
+        #expect(scene.runningCalls == 1)
+    }
+
+    @Test("A correction that could not name its turn is recovered as the next message")
+    func unnamedGoesNext() {
+        #expect(SteerOutcome.failed(CancellationError()) == .nextMessage)
+        #expect(SteerOutcome.failed(GatewaySocket.Failure.missingExecutionGeneration) == .nextMessage)
+        #expect(SteerOutcome.steer(result: nil, error: CancellationError()) == .nextMessage)
+        #expect(SteerOutcome.redirect(result: nil, error: CancellationError()) == .nextMessage)
+    }
+}

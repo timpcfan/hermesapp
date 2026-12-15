@@ -1431,9 +1431,9 @@ message is always in one of these states:
   approval in front) goes as the mode chip says and its bubble reads "Sent as a message · Hermes
   reads it after you answer" (`followUpBubbleAfterAnswer`). Words that answer go by the
   question's id instead and settle into the question's own item ([quick-actions.md](quick-actions.md) §1).
-- **Steered in**: a steer goes only into the running turn. When that turn can't take it (it ended,
-  its agent was still being built, it waits on an approval, the chat never came back while it
-  waited) it goes first in Up Next as the next message instead, its row noting why
+- **Steered in**: a steer goes only into the running turn. When that turn can't take it (it ended or
+  was replaced, its agent was still being built, it waits on an approval, the chat never came back
+  while it waited) it goes first in Up Next as the next message instead, its row noting why
   (`UpNextNote.sendsNextInstead`); a steer or redirect whose answer was lost waits, and the stored
   turn says whether it was read (`SteerOutcome`).
 - **Delivered**: its own turn started, or Hermes sent it as one.

@@ -3568,6 +3568,7 @@ final class ConversationModel: Identifiable {
     private func steer(_ text: String, whileQuestionWaits: Bool = false, passages: [QuotedReply.Passage] = []) {
         let record = addSteer(text, whileQuestionWaits: whileQuestionWaits, passages: passages)
         if turnUsesGateway, gatewayRoster != nil {
+            let turnID = live?.turn.id
             Task { [weak self] in
                 // Mid re-attach (the socket dropped): the note goes once the chat is attached again.
                 let deadline = Date.now.addingTimeInterval(40)
@@ -3580,7 +3581,6 @@ final class ConversationModel: Identifiable {
                     settleSteer(record, .nextMessage, reason: sendsNextReason(for: nil))
                     return
                 }
-                let turnID = live?.turn.id
                 var result: JSONValue?
                 var failure: (any Error)?
                 do {
@@ -7811,35 +7811,35 @@ extension ConversationModel {
     /// The execution a steer or a redirect names for `turnID` (`ExecutionFence`), asked only of the
     /// session authority. Like Stop's, it waits up to 5 s for Hermes to name a turn that just
     /// started. If the turn's own events still named none (attached mid-turn, or a fence written
-    /// under another turn's id), it falls back to asking Hermes directly (`runningGeneration()` via
-    /// `session.resume`); a turn that ended meanwhile, or one Hermes says isn't running, can't take
-    /// it, and it goes as the next message (`SteerOutcome.failed`).
+    /// under another turn's id), it falls back to asking Hermes directly (`runningGeneration(for:)`
+    /// via `session.resume`), but only while that same turn is still on screen; a turn that ended
+    /// or was replaced meanwhile, or one Hermes says isn't running, can't take it, and it goes as
+    /// the next message (`SteerOutcome.failed`).
     private func correctionGeneration(for turnID: String?, runtime: String) async throws -> Int {
-        if let turnID {
-            let deadline = ContinuousClock.now + .seconds(5)
-            repeat {
-                guard runtimeSessionID == runtime else { throw CancellationError() }
-                if live?.turn.id == turnID {
-                    if live?.isFinished == true { throw CancellationError() }
-                    if let generation = executionFence.generation(for: turnID) { return generation }
-                } else {
-                    break
+        try await CorrectionGeneration.resolve(
+            turnID: turnID, runtime: runtime,
+            state: { [weak self] in
+                guard let self else {
+                    return CorrectionGeneration.Snapshot(runtime: nil, turnID: nil, isFinished: true, generation: nil)
                 }
-                try await Task.sleep(for: .milliseconds(100))
-            } while ContinuousClock.now < deadline
-        }
-        guard runtimeSessionID == runtime else { throw CancellationError() }
-        // Nothing of this turn's events named one: ask Hermes what runs in this session now.
-        if let generation = await runningGeneration(), runtimeSessionID == runtime {
-            return generation
-        }
-        throw GatewaySocket.Failure.missingExecutionGeneration
+                return CorrectionGeneration.Snapshot(
+                    runtime: self.runtimeSessionID,
+                    turnID: self.live?.turn.id,
+                    isFinished: self.live?.isFinished ?? true,
+                    generation: turnID.flatMap { self.executionFence.generation(for: $0) }
+                )
+            },
+            running: { [weak self] in
+                guard let self else { return nil }
+                return await self.runningGeneration(for: runtime)
+            }
+        )
     }
 
-    /// The generation `session.resume` says runs in this chat now, or nil when Hermes says
-    /// nothing runs there or the socket can't answer.
-    private func runningGeneration() async -> Int? {
-        guard let roster = gatewayRoster, let runtime = runtimeSessionID else { return nil }
+    /// The generation `session.resume` says runs `runtime` now, or nil when Hermes says nothing
+    /// runs there, the chat moved on to another runtime, or the socket can't answer.
+    private func runningGeneration(for runtime: String) async -> Int? {
+        guard runtimeSessionID == runtime, let roster = gatewayRoster else { return nil }
         let profile = gatewayProfile
         guard let snapshot = try? await roster.request(timeout: .seconds(10), {
                   SessionWire.readLiveTurn(sessionID: runtime, profile: profile, sessionAuthority: $0)

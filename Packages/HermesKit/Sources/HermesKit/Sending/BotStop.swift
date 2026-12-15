@@ -32,6 +32,71 @@ public struct ExecutionFence: Sendable, Equatable {
     }
 }
 
+/// The execution generation a steer or a redirect names for the turn it was typed into
+/// (`docs/follow-ups.md` §2, `docs/chat.md` §4c). Hermes's session authority takes a correction
+/// only for the execution it claims (`gateway/session_busy_controls.py::correct`), so the chat
+/// waits for the turn's own events to name it, then asks Hermes which generation runs when they
+/// did not. The query names this turn only while it is still the one on screen, in the same
+/// runtime; after each await the chat checks again, so a turn that ended or was replaced meanwhile
+/// names nothing and the correction goes as the next message (`SteerOutcome.failed`).
+@MainActor
+public enum CorrectionGeneration {
+    /// What the chat knows about its live turn at one check.
+    public struct Snapshot: Sendable, Equatable {
+        public var runtime: String?
+        public var turnID: String?
+        public var isFinished: Bool
+        /// The generation this turn's own events (or resume) named, or nil while none has.
+        public var generation: Int?
+
+        public init(runtime: String?, turnID: String?, isFinished: Bool, generation: Int?) {
+            self.runtime = runtime
+            self.turnID = turnID
+            self.isFinished = isFinished
+            self.generation = generation
+        }
+
+        /// Whether `turnID` is still this live turn, running, in `runtime`.
+        public func isCurrent(_ turnID: String, runtime: String) -> Bool {
+            self.runtime == runtime && self.turnID == turnID && !isFinished
+        }
+    }
+
+    public static func resolve(turnID: String?, runtime: String,
+                               state: @MainActor () -> Snapshot,
+                               running: @MainActor () async -> Int?) async throws -> Int {
+        try await resolve(turnID: turnID, runtime: runtime, timeout: .seconds(5), poll: .milliseconds(100),
+                          state: state, running: running)
+    }
+
+    static func resolve(turnID: String?, runtime: String, timeout: Duration, poll: Duration,
+                        state: @MainActor () -> Snapshot,
+                        running: @MainActor () async -> Int?,
+                        sleep: @MainActor (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async throws -> Int {
+        guard let turnID else { throw CancellationError() }
+        let deadline = ContinuousClock.now + timeout
+        while true {
+            let current = state()
+            guard current.isCurrent(turnID, runtime: runtime) else { throw CancellationError() }
+            if let generation = current.generation { return generation }
+            guard ContinuousClock.now < deadline else { break }
+            try await sleep(poll)
+        }
+        let before = state()
+        guard before.isCurrent(turnID, runtime: runtime) else { throw CancellationError() }
+        if let generation = before.generation { return generation }
+        // The turn's own events named none within the wait: ask Hermes which execution runs now,
+        // but only while this same turn is still on screen. Check again after the answer so a turn
+        // that ended or was replaced meanwhile cannot take another turn's generation.
+        let generation = await running()
+        let after = state()
+        guard after.isCurrent(turnID, runtime: runtime) else { throw CancellationError() }
+        if let local = after.generation { return local }
+        guard let generation else { throw GatewaySocket.Failure.missingExecutionGeneration }
+        return generation
+    }
+}
+
 /// How a Bot Chat's Stop came back (`docs/follow-ups.md` §4), so the chat knows whether the turn
 /// on screen is stopping, what became of Hermes's queue, and what to tell the person.
 public enum BotStopOutcome: Sendable, Equatable {
