@@ -399,7 +399,11 @@ struct PassageCommentEditor: View {
                 Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
                 Spacer()
                 Button("Save") { onSave(comment) }
+                    #if os(macOS)
                     .keyboardShortcut(.defaultAction)
+                    #else
+                    .keyboardShortcut(.return, modifiers: .command)
+                    #endif
                     .help("Save (⌘↩)")
             }
         }

@@ -29,7 +29,10 @@ struct UserBubble: View {
     /// Every quote, in order, with whose it was when this device remembers.
     private func spokenQuotes(_ quoted: QuotedReply) -> String {
         // Optimistic remote turns can also have local IDs; their source is not proven.
-        let quotes = quoted.spokenQuotes { _ in nil }
+        let message = entry.parts?.body ?? entry.text
+        let quotes = quoted.spokenQuotes(authorAt: { quote, position in
+            QuoteMemory.source(of: quote, chat: quoteActions.chat, message: message, position: position, rowID: entry.id)?.author
+        })
         return quotes.enumerated().map { index, quote in
             quoted.comments[index].isEmpty ? quote : "\(quote), \(quoted.comments[index])"
         }.joined(separator: "; ")
@@ -284,13 +287,15 @@ private struct MessageAccessibility: ViewModifier {
     let hint: Text
 
     func body(content: Content) -> some View {
-        if isVoice || hasQuotes {
-            content.accessibilityElement(children: .contain)
-        } else {
+        let plan = UserMessageAccessibility.plan(isVoice: isVoice, hasQuotes: hasQuotes)
+        let children: AccessibilityChildBehavior = plan.grouping == .contain ? .contain : .combine
+        if plan.appliesOwnLabelAndHint {
             content
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: children)
                 .accessibilityLabel(label)
                 .accessibilityHint(hint)
+        } else {
+            content.accessibilityElement(children: children)
         }
     }
 }

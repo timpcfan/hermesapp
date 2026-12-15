@@ -1083,16 +1083,19 @@ struct ComposerView: View {
         case .tab:
             return completeSlashSelection() == .handled
         case .escape:
-            if !slashSections.isEmpty, let query = field.query {
-                dismissedQueryStart = query.range.location
-                field.showsCapsule = false
+            switch ComposerEscape.action(hasQuery: !slashSections.isEmpty && field.query != nil, hasCommand: conversation.draftCommand != nil) {
+            case .dismissQuery:
+                if let query = field.query {
+                    dismissedQueryStart = query.range.location
+                    field.showsCapsule = false
+                }
                 return true
-            }
-            if conversation.draftCommand != nil, conversation.draft.isEmpty {
+            case .leaveCommand:
                 conversation.draftCommand = nil
                 return true
+            case .none:
+                return false
             }
-            return false
         }
     }
 
@@ -1686,8 +1689,15 @@ private struct QuoteEditorFocus: ViewModifier {
             .onChange(of: conversation.selectedWords.replies) {
                 if conversation.quoteEdit == nil { focused.wrappedValue = true }
             }
-            .onChange(of: conversation.quoteEdit?.id) { _, id in
-                if id != nil { focused.wrappedValue = false }
+            .onChange(of: conversation.quoteEdit?.id) { old, id in
+                switch QuoteCommentFocus.change(from: old, to: id) {
+                case .releaseComposer:
+                    focused.wrappedValue = false
+                case .restoreComposer:
+                    focused.wrappedValue = true
+                case .unchanged:
+                    break
+                }
             }
     }
 }

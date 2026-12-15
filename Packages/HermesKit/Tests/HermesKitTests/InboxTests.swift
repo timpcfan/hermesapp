@@ -1186,6 +1186,25 @@ struct InboxTests {
         #expect(spoken == ["“Back off and retry.”", "Ada, “Both work.”"])
     }
 
+    @Test func voiceOverNamesRepeatedQuotesByTheirPosition() throws {
+        let reply = try #require(QuotedReply.parse(QuotedReply(quotes: ["Same words.", "Same words."], message: "Do it.").text))
+        let spoken = reply.spokenQuotes(authorAt: { quote, position in
+            quote == "Same words." ? (position == 0 ? "Ada" : "Hermes") : nil
+        })
+        #expect(spoken == ["Ada, “Same words.”", "Hermes, “Same words.”"])
+        #expect(reply.spokenQuotes(authorAt: { _, _ in nil }) == ["“Same words.”", "“Same words.”"])
+        #expect(reply.spokenQuotes(author: { $0 == "Same words." ? "Ada" : nil }) == ["Ada, “Same words.”", "Ada, “Same words.”"])
+    }
+
+    @Test func quotedMessageAccessibilityKeepsItsOwnLabelWithQuoteLinks() {
+        #expect(UserMessageAccessibility.plan(isVoice: false, hasQuotes: false)
+            == .init(grouping: .combine, appliesOwnLabelAndHint: true))
+        #expect(UserMessageAccessibility.plan(isVoice: false, hasQuotes: true)
+            == .init(grouping: .contain, appliesOwnLabelAndHint: true))
+        #expect(UserMessageAccessibility.plan(isVoice: true, hasQuotes: false)
+            == .init(grouping: .contain, appliesOwnLabelAndHint: false))
+    }
+
     @Test func quotingAPassageNeverScrollsTheChat() {
         #expect(!QuotedReply.Flash.quoted.scrolls(rowOnScreen: true))
         #expect(!QuotedReply.Flash.quoted.scrolls(rowOnScreen: false))

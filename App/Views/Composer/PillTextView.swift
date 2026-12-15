@@ -519,9 +519,13 @@ final class PillNSTextView: NSTextView {
 
     /// ⌘Return while a turn runs redirects it (docs/follow-ups.md §1).
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self, event.charactersIgnoringModifiers == "\r",
-           event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
-           onKey?(.redirect) == true {
+        let redirects = ComposerKeyEquivalent.redirects(
+            isFirstResponder: window?.firstResponder === self,
+            hasMarkedText: hasMarkedText(),
+            isReturn: event.charactersIgnoringModifiers == "\r",
+            isCommandOnly: event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command
+        )
+        if redirects, onKey?(.redirect) == true {
             return true
         }
         return super.performKeyEquivalent(with: event)

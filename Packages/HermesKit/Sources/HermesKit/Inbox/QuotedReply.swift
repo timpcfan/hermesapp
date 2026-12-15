@@ -90,9 +90,15 @@ public struct QuotedReply: Hashable, Sendable {
     /// What VoiceOver reads for each quote of a sent reply, in order: the passage on one line,
     /// after whose it was when this device knows (`Hermes, “the passage”`).
     public func spokenQuotes(author: (String) -> String?) -> [String] {
-        quotes.map { quote in
+        spokenQuotes(authorAt: { quote, _ in author(quote) })
+    }
+
+    /// Like `spokenQuotes(author:)`, with the quote's position so identical passages can keep their
+    /// own authors.
+    public func spokenQuotes(authorAt: (String, Int) -> String?) -> [String] {
+        quotes.enumerated().map { index, quote in
             let words = "“\(LastLine.flatten(quote))”"
-            return author(quote).map { "\($0), \(words)" } ?? words
+            return authorAt(quote, index).map { "\($0), \(words)" } ?? words
         }
     }
 
