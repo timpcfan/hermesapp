@@ -4,6 +4,27 @@ import SwiftUI
 import HermesMacSupport
 #endif
 
+#if os(macOS)
+private struct PilotBuild: Decodable {
+    let version: String
+    let commit: String
+    let built_at: String
+
+    static let current: PilotBuild? = {
+        guard let url = Bundle.main.url(forResource: "build-provenance", withExtension: "json"),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }()
+
+    var label: String {
+        let stamp = built_at.prefix(16).replacingOccurrences(of: "T", with: " ")
+        return "\(version) · \(stamp) · \(commit.prefix(8))"
+    }
+
+    var details: String { "Hermes Pilot macOS \(version) · \(built_at) · \(commit)" }
+}
+#endif
+
 @main
 struct HermesApp: App {
     static let mainWindow = "main"
@@ -128,8 +149,14 @@ struct HermesApp: App {
             #endif
             HermesCommands(model: model)
             #if os(macOS)
-            if updater.isAvailable {
-                CommandGroup(after: .appInfo) {
+            CommandGroup(after: .appInfo) {
+                if let build = PilotBuild.current {
+                    Button("Copy Version · \(build.label)") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(build.details, forType: .string)
+                    }
+                }
+                if updater.isAvailable {
                     Button("Check for Updates…") { updater.checkForUpdates() }
                         .disabled(!updater.canCheckForUpdates)
                 }
