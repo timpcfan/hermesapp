@@ -339,7 +339,7 @@ struct TalkEntry: ViewModifier {
             // once per launch (`LaunchFlags`): a new window doesn't call again.
             .task {
                 guard let name = LaunchFlags.take("HERMES_TALK_TO") else { return }
-                TalkCenter.logger.info("debug: calling \(name, privacy: .public) as a Shortcut would")
+                TalkCenter.logger.info("debug: calling \(name, privacy: .private) as a Shortcut would")
                 TalkCenter.shared.request(botName: name == "hermes" ? nil : name)
             }
             #endif

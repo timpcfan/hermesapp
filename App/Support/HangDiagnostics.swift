@@ -6,8 +6,8 @@ import os
 /// MetricKit's hang and CPU exception reports, kept in the app's own log so the next freeze report
 /// has a stack (docs/development.md, Hangs). Every build subscribes; nothing is sent anywhere.
 /// Each report goes through `HangReport`, which keeps binaries, UUIDs, offsets and lengths only,
-/// to the system log (category `hangs`) and to `Diagnostics/hangs.log` in Application Support,
-/// newest last, about 256 KB at most.
+/// to the system log (category `hangs`) and to `Diagnostics/hangs.log` in this build's own
+/// Application Support folder, newest last, about 256 KB at most.
 nonisolated final class HangDiagnostics: NSObject, MXMetricManagerSubscriber, Sendable {
     static let shared = HangDiagnostics()
     static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "co.caffeinatedcode.hermes", category: "hangs")
@@ -26,10 +26,10 @@ nonisolated final class HangDiagnostics: NSObject, MXMetricManagerSubscriber, Se
         #endif
     }
 
-    /// Where the reports are kept: Application Support (the app's container on a sandboxed Mac).
+    /// Where the reports are kept: this build's own Application Support folder on the Mac (the
+    /// app's container on iOS), so Release and Debug never write to one log.
     static var file: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appending(path: "Diagnostics/hangs.log")
+        HermesStorage.layout.diagnosticsFile("hangs.log")
     }
 
     // MetricKit calls this off the main thread, once per delivery; nothing here touches the UI.

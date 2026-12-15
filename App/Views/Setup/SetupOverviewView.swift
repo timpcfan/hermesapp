@@ -201,7 +201,6 @@ struct SetupOverviewView: View {
         case GatewaySetup.ID.checkpoints: "arrow.uturn.backward"
         case GatewaySetup.ID.tasks: "clock"
         case GatewaySetup.ID.projects: "folder"
-        case GatewaySetup.ID.board: "rectangle.split.3x1"
         case GatewaySetup.ID.groupChats: "bubble.left.and.bubble.right"
         case GatewaySetup.ID.botReplies: "arrowshape.turn.up.left.2"
         case GatewaySetup.ID.botScreen: "desktopcomputer"
@@ -355,7 +354,6 @@ struct SetupFixes {
             switch status.id {
             case GatewaySetup.ID.models: return chooseProvider
             case GatewaySetup.ID.checkpoints: return { Task { await setup.turnOnCheckpoints() } }
-            case GatewaySetup.ID.board: return { Task { await setup.turnOnBoard() } }
             case GatewaySetup.ID.learned: return { Task { await setup.turnOnTidying() } }
             case GatewaySetup.ID.groupChats: return { Task { await setup.turnOffTurnIsolation() } }
             case GatewaySetup.ID.hermes, GatewaySetup.ID.botReplies:

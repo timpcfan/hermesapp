@@ -689,7 +689,7 @@ final class SimulatedMicrophone: @unchecked Sendable {
 
     private static func read(_ url: URL) -> [Float] {
         guard FileManager.default.isReadableFile(atPath: url.path) else {
-            Logger(subsystem: "co.caffeinatedcode.hermes", category: "audio").error("simulated microphone can't read \(url.lastPathComponent, privacy: .public)")
+            Logger(subsystem: "co.caffeinatedcode.hermes", category: "audio").error("simulated microphone can't read \(url.lastPathComponent, privacy: .private)")
             return []
         }
         guard let file = try? AVAudioFile(forReading: url),

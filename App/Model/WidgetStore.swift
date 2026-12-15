@@ -126,7 +126,7 @@ final class WidgetStore {
             await conversation?.fetchWidgetRows(limit: 200)
             if results[id] == nil, missing.insert(id).inserted {
                 // The id alone: a directive's alt is the agent's words and stays out of logs.
-                WidgetStore.logger.notice("widgets: no stored widget for directive \(id, privacy: .public)")
+                WidgetStore.logger.notice("widgets: no stored widget for directive \(id, privacy: .private)")
             }
         }
     }
@@ -239,7 +239,7 @@ final class WidgetStore {
             try await client.registerKey(deviceID: PushShared.current.deviceID, publicKey: publicKey, name: ConversationModel.widgetDevice)
             registeredGeneration = generation
         } catch {
-            WidgetStore.logger.notice("widgets: registering the signing key failed (\(BotRoster.describe(error), privacy: .public))")
+            WidgetStore.logger.notice("widgets: registering the signing key failed (\(BotRoster.describe(error), privacy: .private))")
         }
     }
 
@@ -311,7 +311,7 @@ final class WidgetStore {
                     try await client.markSessions(batch)
                     self?.bulkMarked.formUnion(batch)
                 } catch {
-                    WidgetStore.logger.notice("widgets: marking known chats failed (\(BotRoster.describe(error), privacy: .public))")
+                    WidgetStore.logger.notice("widgets: marking known chats failed (\(BotRoster.describe(error), privacy: .private))")
                     return
                 }
             }
@@ -368,7 +368,7 @@ final class WidgetStore {
             let outcome = ClientAnnouncements.outcome(of: error)
             announcements.record(outcome, profile: profile)
             if outcome == .failed, !(error is CancellationError) {
-                WidgetStore.logger.notice("widgets: telling the plugin which app sends the turn failed (\(BotRoster.describe(error), privacy: .public))")
+                WidgetStore.logger.notice("widgets: telling the plugin which app sends the turn failed (\(BotRoster.describe(error), privacy: .private))")
             }
         }
     }

@@ -9,7 +9,7 @@
 set -u
 UDID=${1:?usage: check-switcher-snapshots.sh <simulator udid> [output folder]}
 OUT=${2:-${TMPDIR:-/tmp}/switcher-snapshots}
-BUNDLE=co.caffeinatedcode.hermes.dev
+BUNDLE=site.timpcfan.hermesapp.dev
 mkdir -p "$OUT"
 DATA=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data) || { echo "Hermes Dev isn't installed on $UDID"; exit 2; }
 SNAPS="$DATA/Library/SplashBoard/Snapshots"

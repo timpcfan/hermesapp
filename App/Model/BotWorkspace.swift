@@ -32,7 +32,7 @@ final class BotWorkspace: Identifiable {
     private(set) var connection: Connection = .idle {
         didSet {
             guard connection != oldValue else { return }
-            ConnectionLog.logger.notice("gateway \(self.bot.name, privacy: .public): \(String(describing: self.connection), privacy: .public)")
+            ConnectionLog.logger.notice("gateway \(self.bot.name, privacy: .private): \(String(describing: self.connection), privacy: .private)")
             // What another version's deliveries showed doesn't hold for this one.
             if case .online(let version?) = connection, let record = deliveryProtection, record.version != version {
                 noteDeliveries([])
@@ -45,7 +45,7 @@ final class BotWorkspace: Identifiable {
     private(set) var isBusy = false {
         didSet {
             guard isBusy != oldValue else { return }
-            ConnectionLog.logger.notice("gateway \(self.bot.name, privacy: .public): \(self.isBusy ? "busy" : "no longer busy", privacy: .public)")
+            ConnectionLog.logger.notice("gateway \(self.bot.name, privacy: .private): \(self.isBusy ? "busy" : "no longer busy", privacy: .public)")
         }
     }
     /// What the access gateway in front said when it turned the app away (a sign-in that expired,
@@ -378,6 +378,70 @@ final class BotWorkspace: Identifiable {
             startNewChat()
             target = draft
         }
+        attach(skill, to: target)
+    }
+
+    /// Use on a skill from View Agent's locked profile: a profile still in the rail is selected
+    /// first; a hidden profile keeps the rail where it is and uses its own remembered chat or
+    /// draft, so the skill never lands in another profile's conversation.
+    func use(_ skill: Skill, in profile: String?) {
+        guard let requested = Self.normalizedProfileName(profile) else {
+            use(skill)
+            return
+        }
+        let targetProfile = ProfileRows.profileName(requested, home: bot.profileName)
+        let destination = ViewAgentSkillUse.destination(
+            profile: requested,
+            home: bot.profileName,
+            visibleProfiles: visibleProfiles,
+            remembered: profileSessions.entry(for: targetProfile),
+            sessionExists: { [weak self] key in
+                guard let self else { return false }
+                return session(forKey: key) != nil || settled.session(forKey: key) != nil || conversations[key] != nil
+            }
+        )
+        switch destination {
+        case .rail(let name):
+            selectProfile(name)
+            use(skill)
+        case .session(let key):
+            sidebarMode = .chats
+            selection = .session(key)
+            attach(skill, to: conversation(forKey: key))
+            navigation.show()
+        case .draft(let name):
+            sidebarMode = .chats
+            let conversation = hiddenDraft(in: name)
+            reselect(nil)
+            attach(skill, to: conversation)
+            navigation.show()
+        }
+    }
+
+    /// The profile's new-chat draft when it is hidden from the rail: the one it already owns, or
+    /// a fresh draft. A draft still waiting to be filed stays under its own profile before the
+    /// hidden profile's draft takes the screen.
+    private func hiddenDraft(in profile: String) -> ConversationModel {
+        if draft.pendingUser == nil {
+            openDraft(in: profile)
+            return draft
+        }
+        let visibleProfile = ProfileRows.profileName(draft.newChatProfile, home: bot.profileName)
+        if visibleProfile == profile { return draft }
+        draftsByProfile[visibleProfile] = draft
+        let conversation: ConversationModel
+        if let existing = draftsByProfile[profile], existing.sessionID == nil {
+            conversation = existing
+        } else {
+            conversation = ConversationModel(workspace: self)
+            setStartsIn(profile, on: conversation)
+            keepDraft(conversation, for: profile)
+        }
+        draft = conversation
+        return conversation
+    }
+
+    private func attach(_ skill: Skill, to target: ConversationModel) {
         if target.usesGateway {
             if !target.skills.contains(skill.name), target.skills.count < MessageParts.maxSkills {
                 target.skills.append(skill.name)

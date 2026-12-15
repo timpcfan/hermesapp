@@ -343,7 +343,7 @@ final class RealtimeTalk: NSObject {
             let code = event["error"]?["code"]?.stringValue ?? ""
             // Late appends after our own close are expected.
             guard code != "context_injection_incomplete" else { return }
-            Self.logger.error("realtime error \(code, privacy: .public)")
+            Self.logger.error("realtime error \(code, privacy: .private)")
         case "session.closed":
             finish(event["reason"]?.stringValue ?? "closed")
         default:

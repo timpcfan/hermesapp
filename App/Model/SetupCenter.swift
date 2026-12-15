@@ -54,7 +54,6 @@ final class SetupCenter {
         var curator: CuratorStatus?
         var groupDriver: Bool?
         var groupsMissing = false
-        var board: GatewaySetupFacts.Board?
         var taskProblems: [CronJob] = []
         var hostPriority: GatewaySetupFacts.HostPriority?
         var hostIsThisMac = false
@@ -99,7 +98,6 @@ final class SetupCenter {
             facts.groupsMissing = groups.hermesMissing
         }
         facts.botCount = workspace.roster?.profiles.count ?? 0
-        facts.board = reads.board
         facts.taskProblems = reads.taskProblems
         facts.vaultSources = reads.vaultSources
         facts.vaultMissing = reads.vaultMissing
@@ -324,16 +322,15 @@ final class SetupCenter {
     private(set) var pending: Set<Read> = []
 
     enum Read: Hashable {
-        case status, config, update, board, memory, curator, setup, groups, widgets, models, jobs, plugins, host, vault, screen
+        case status, config, update, memory, curator, setup, groups, widgets, models, jobs, plugins, host, vault, screen
     }
 
     /// Statuses that wait on each read while it's out.
     private static let waiting: [Read: Set<String>] = [
-        .status: [GatewaySetup.ID.hermes, GatewaySetup.ID.tasks, GatewaySetup.ID.search, GatewaySetup.ID.board],
+        .status: [GatewaySetup.ID.hermes, GatewaySetup.ID.tasks, GatewaySetup.ID.search],
         .config: [GatewaySetup.ID.checkpoints, GatewaySetup.ID.groupChats, GatewaySetup.ID.browser],
         .update: [GatewaySetup.ID.hermes],
         .host: [GatewaySetup.ID.priority],
-        .board: [GatewaySetup.ID.board],
         .memory: [GatewaySetup.ID.memory],
         .vault: [GatewaySetup.ID.passwords],
         .screen: [GatewaySetup.ID.botScreen],
@@ -418,7 +415,6 @@ final class SetupCenter {
                     if let config = self.reads.config { self.workspace?.inAppBrowser.read(BrowserSettings(config: config)) }
                 },
                 Task { self.reads.update = await self.read(.update) { try? await client.hermesUpdateCheck() } },
-                Task { self.reads.board = await self.read(.board) { try? await client.boardAvailability() } },
                 Task { self.reads.memory = await self.read(.memory) { try? await client.memoryStatus(profile: profile) } },
                 Task { self.reads.curator = await self.read(.curator) { try? await client.curatorStatus(profile: profile) } },
                 Task {
@@ -640,11 +636,6 @@ final class SetupCenter {
     /// Undo for Files: `checkpoints.enabled` (`docs/checkpoints.md`).
     func turnOnCheckpoints() async {
         await fix { try await $0.setCheckpointsEnabled(true, profile: self.profile) }
-    }
-
-    /// The Board: `kanban` out of `plugins.disabled`.
-    func turnOnBoard() async {
-        await fix { try await $0.enableBoard() }
     }
 
     /// Tidying: `curator.enabled`, or out of pause.

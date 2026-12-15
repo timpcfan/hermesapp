@@ -78,7 +78,7 @@ final class AgentOverviewModel {
         self.appsAndTools = AppsAndToolsModel(workspace: workspace, profile: targetProfile)
         self.passwords = PasswordsModel(workspace: workspace, profile: targetProfile)
         self.browser = BrowserSettingsModel(workspace: workspace, profile: targetProfile)
-        self.tasks = TasksModel()
+        self.tasks = TasksModel(profile: targetProfile)
     }
 
     // MARK: Identity & Status
@@ -139,11 +139,15 @@ final class AgentOverviewModel {
     }
 
     private func loadRoutines() async {
-        if let routines {
-            await routines.load()
-        } else if let backend = roster?.backendClient {
-            await tasks.load(source: .backend(backend, profile: targetProfile))
-        }
+        await ViewAgentAutomation.load(
+            hasRoster: roster != nil,
+            loadRoutines: {
+                if let routines { await routines.load() }
+            },
+            loadTasks: {
+                await tasks.load(source: workspace.tasksSource(for: targetProfile))
+            }
+        )
     }
 
     /// Reads the profile's `SOUL.md` read-only via the dedicated profiles endpoint
@@ -351,22 +355,37 @@ final class AgentOverviewModel {
     }
 
     var routinesValue: String {
+        let summary: ViewAgentAutomation.Summary
         if let routines {
-            if case .loading = routines.phase, routines.routines.isEmpty {
-                return isOnline ? "…" : String(localized: "Offline")
-            }
             let list = routines.routines
-            let active = list.count { !$0.isPaused }
-            let failing = list.count { $0.hasFailed }
-            if list.isEmpty { return String(localized: "None") }
+            summary = ViewAgentAutomation.summary(
+                active: list.count { !$0.isPaused },
+                failing: list.count { $0.hasFailed },
+                total: list.count,
+                isLoading: routines.phase == .loading,
+                isOnline: isOnline
+            )
+        } else {
+            let jobs = tasks.jobs
+            summary = ViewAgentAutomation.summary(
+                active: jobs.count { !$0.isPaused },
+                failing: 0,
+                total: jobs.count,
+                isLoading: false,
+                isOnline: isOnline
+            )
+        }
+        switch summary {
+        case .loading(let online):
+            return online ? "…" : String(localized: "Offline")
+        case .none:
+            return String(localized: "None")
+        case .active(let active, let failing):
             let base = active == 1 ? String(localized: "1 active") : String(localized: "\(active) active")
             if failing > 0 {
                 return String(localized: "\(base) · \(failing) failing")
             }
             return base
         }
-        let jobs = tasks.jobs
-        let active = jobs.count { !$0.isPaused }
-        return active == 0 ? String(localized: "None") : String(localized: "\(active) active")
     }
 }

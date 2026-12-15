@@ -448,15 +448,9 @@ title matches with the reason ([search.md](search.md) §5). Docs: `user-guide/se
 
 ### 4.8 Board
 
-`GET /api/plugins/kanban/workflow`: 404 "Plugin not found" means `kanban` is in
-`plugins.disabled` (Not set up, Turn On: the app removes it from the list with `PUT /api/config`,
-and the routes come back without a restart; or `hermes plugins enable kanban`); any other 404 is
-a Hermes without the Board (`hermes update`). With the Board on and `/api/status.gateway_running`
-false, cards wait in Ready (Partly set up, `hermes gateway start`). Docs:
-`user-guide/features/kanban`.
-
-The Board screen tells them apart itself, with Turn On for a Board turned off, the update step
-for a Hermes without it, and Bot Mode's setup without Bot Mode ([board.md](board.md) §8).
+This fork has no Board screens, and Settings → Setup no longer checks or lists the Board
+([projects.md](projects.md)). `GatewaySetup.board` remains in HermesKit for the kept Board types
+and tests, but `SetupCenter` does not call the Board routes. Docs: `user-guide/features/kanban`.
 
 ### 4.9 Projects
 

@@ -165,7 +165,7 @@ final class BackgroundActivity {
     /// The time went back by itself: the work wraps up once the main thread gets to it.
     private func gaveBack(_ given: Hold, reason: Hold.Reason) {
         guard hold === given else { return }
-        ConnectionLog.logger.notice("background time for \(self.name, privacy: .public): \(reason == .deadline ? "given back early" : "ran out", privacy: .public)")
+        ConnectionLog.logger.notice("background time for \(self.name, privacy: .private): \(reason == .deadline ? "given back early" : "ran out", privacy: .public)")
         let wrapUp = onExpiry
         end()
         wrapUp?()

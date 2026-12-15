@@ -1463,9 +1463,11 @@ the system's version and every thread's stack as binary, UUID, offset and sample
 addresses, no region, no device, and anything that could carry words is cut to letters, digits and
 a few marks. The blamed thread comes first. A report goes to the system log under the app's bundle
 id, category `hangs` (its heading and top frames: `log show --predicate 'subsystem BEGINSWITH
-"co.caffeinatedcode.hermes" AND category == "hangs"' --last 2d` finds Release and Debug alike),
-and whole to `Diagnostics/hangs.log` in Application Support (the app's container on a sandboxed
-Mac), newest last, about 256 KB at most. Nothing is sent anywhere. To read a stack, match each
+"site.timpcfan.hermesapp" AND category == "hangs"' --last 2d` finds Release and Debug alike),
+and whole to `Diagnostics/hangs.log` in this build's own Application Support folder
+(`Application Support/<bundle id>/Diagnostics/hangs.log` on the unsandboxed Mac, so Release and
+Debug never share a file; the app's container on iOS), newest last, about 256 KB at most. Nothing
+is sent anywhere. To read a stack, match each
 frame's UUID to the build's dSYM (`dwarfdump --uuid`) and look up its offset (`atos -o <dSYM> -l
 0x100000000 <0x100000000 + offset>`); frames in system binaries name the framework, which is
 often enough. `-HERMES_HANG_REPORT_SAMPLE YES` (Debug) writes one made-up report through the

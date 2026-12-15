@@ -1157,6 +1157,12 @@ public struct StorageLayout: Sendable {
     public var supportRoot: URL { ownFolder(in: applicationSupport) }
     public var cachesRoot: URL { ownFolder(in: caches) }
 
+    /// A diagnostics log under this build's own support folder: separate builds never append to
+    /// one another's log on the Mac, and every app has its own container on iOS.
+    public func diagnosticsFile(_ name: String) -> URL {
+        supportRoot.appending(path: "Diagnostics", directoryHint: .isDirectory).appending(path: name)
+    }
+
     /// Only the release app carries items over: what Hermes Dev left in the shared folder stays
     /// there for the person to clear.
     public var carriesLegacyItemsOver: Bool {

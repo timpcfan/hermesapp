@@ -47,7 +47,7 @@ final class BotRoster {
     private(set) var state: State = .idle {
         didSet {
             guard state != oldValue else { return }
-            ConnectionLog.logger.notice("bots: \(String(describing: self.state), privacy: .public)")
+            ConnectionLog.logger.notice("bots: \(String(describing: self.state), privacy: .private)")
             if state.isOnline { resumeConnectedWaiters() }
             workspace?.rosterStateChanged(state)
         }
@@ -1483,7 +1483,7 @@ final class BotRoster {
 
     private func socketClosed(_ error: (any Error)?, socket closed: GatewaySocket) {
         guard socket === closed else { return }
-        ConnectionLog.logger.notice("bots: socket closed after \(Int(Date.now.timeIntervalSince(self.connectedAt ?? .now)))s\(self.isInBackground ? " in the background" : "", privacy: .public): \(error.map { Self.describe($0) } ?? "no error", privacy: .public)")
+        ConnectionLog.logger.notice("bots: socket closed after \(Int(Date.now.timeIntervalSince(self.connectedAt ?? .now)))s\(self.isInBackground ? " in the background" : "", privacy: .public): \(error.map { Self.describe($0) } ?? "no error", privacy: .private)")
         #if os(iOS)
         if isInBackground, state.isOnline, !isTornDown, !Self.needsThePerson(error ?? GatewaySocket.Failure.notConnected, link: link) {
             // Lost while the app was away: the same as pausing it, and coming back reconnects.
@@ -2203,7 +2203,7 @@ final class BotRoster {
             } catch is CancellationError {
             } catch {
                 let failure = error as NSError
-                ConnectionLog.logger.notice("bots: couldn't mark \(name, privacy: .public) read (\(failure.domain, privacy: .public) \(failure.code, privacy: .public)); it waits")
+                ConnectionLog.logger.notice("bots: couldn't mark \(name, privacy: .private) read (\(failure.domain, privacy: .public) \(failure.code, privacy: .public)); it waits")
                 self.workspace?.unread.readFailed(key, through: Date(timeIntervalSince1970: active))
             }
         }
@@ -2289,7 +2289,7 @@ final class BotRoster {
             if markedUnread.contains(name) { markedUnread.remove(name) }
             guard let active = index[name]?.chatActivity?.timeIntervalSince1970, seconds + 0.5 >= active,
                   unread.contains(name) else { return }
-            ConnectionLog.logger.notice("bots: \(name, privacy: .public) was read on another device")
+            ConnectionLog.logger.notice("bots: \(name, privacy: .private) was read on another device")
             unread.remove(name)
             if (watermarks[name] ?? 0) < active {
                 watermarks[name] = active

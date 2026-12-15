@@ -186,8 +186,7 @@ struct AgentSkillsView: View {
     }
 
     private func useSkill(_ skill: Skill) {
-        model.workspace.selectProfile(model.targetProfile)
-        model.workspace.use(skill)
+        model.workspace.use(skill, in: model.targetProfile)
         onUseInChat()
     }
 }

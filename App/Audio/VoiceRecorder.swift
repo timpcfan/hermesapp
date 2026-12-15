@@ -336,7 +336,7 @@ final class VoiceRecorder {
             Self.prepared = (key, value)
             return value
         } catch {
-            Self.logger.error("voice message without on-device words: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("voice message without on-device words: \(error.localizedDescription, privacy: .private)")
             return nil
         }
     }
@@ -420,7 +420,7 @@ final class VoiceRecorder {
             finalized = final
             self.volatile = volatile
         case .failed(let message):
-            Self.logger.error("voice message transcriber stopped: \(message, privacy: .public)")
+            Self.logger.error("voice message transcriber stopped: \(message, privacy: .private)")
         case .level, .frames, .unavailable:
             break
         }

@@ -25,10 +25,10 @@ nonisolated final class CollapseProbe: @unchecked Sendable {
     private static let limit = 524_288
     private let writing = DispatchQueue(label: "co.caffeinatedcode.hermes.collapse-probe")
 
-    /// Where the decisions are kept: Application Support (the app's container on a device).
+    /// Where the decisions are kept: this build's own Application Support folder on the Mac (the
+    /// app's container on iOS).
     static var file: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appending(path: "Diagnostics/collapse-probe.log")
+        HermesStorage.layout.diagnosticsFile("collapse-probe.log")
     }
 
     /// One decision: every field `decide` reads, and what it answered. `callSite` says which of the

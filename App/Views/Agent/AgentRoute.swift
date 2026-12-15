@@ -1,4 +1,5 @@
 import Foundation
+import HermesKit
 
 /// Destinations pushed from View Agent's Layer 1 Overview into Layer 2 (`AGENT-DESIGN.md` §1.3).
 enum AgentRoute: Hashable {
@@ -31,6 +32,9 @@ struct AgentSheetTarget: Identifiable, Hashable {
     /// background, preventing edits from landing on a different agent (`AGENT-DESIGN.md` §5.2).
     @MainActor
     static func resolveLockedProfile(explicit: String?, workspace: BotWorkspace) -> String {
-        workspace.lockedAgentProfile(for: explicit) ?? workspace.selectedProfile
+        ViewAgentProfile.locked(
+            explicit: explicit,
+            selected: workspace.lockedAgentProfile() ?? workspace.selectedProfile
+        )
     }
 }

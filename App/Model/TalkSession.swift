@@ -1050,7 +1050,7 @@ final class TalkSession: Identifiable, TalkDisplay {
             guard let self, !Task.isCancelled, !self.ended, self.phase == phase else { return }
             let spoken = phase == .speaking ? String(localized: "\(self.speakerName) is speaking") : self.status
             AccessibilityNotification.Announcement(spoken).post()
-            TalkCenter.logger.debug("announced \(String(describing: phase), privacy: .public)")
+            TalkCenter.logger.debug("announced \(String(describing: phase), privacy: .private)")
         }
     }
 

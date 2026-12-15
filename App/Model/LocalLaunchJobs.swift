@@ -108,7 +108,7 @@ enum LocalLaunchJobs {
             do {
                 try setInteractive(at: job.plistPath)
             } catch {
-                logger.error("couldn't set \(job.label, privacy: .public) Interactive: \(String(describing: type(of: error)), privacy: .public)")
+                logger.error("couldn't set \(job.label, privacy: .private) Interactive: \(String(describing: type(of: error)), privacy: .public)")
                 failed.append(job.label)
                 continue
             }
@@ -162,7 +162,7 @@ enum LocalLaunchJobs {
             if run("/bin/launchctl", ["print", "\(domain)/\(job.label)"]).output.contains("spawn type = interactive") { return true }
             if attempt < 11 { Thread.sleep(forTimeInterval: 5) }
         }
-        logger.error("launchd didn't load \(job.label, privacy: .public) again")
+        logger.error("launchd didn't load \(job.label, privacy: .private) again")
         return false
     }
 

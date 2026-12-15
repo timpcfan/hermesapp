@@ -821,7 +821,7 @@ final class LiveActivity {
                 #if DEBUG
                 rosterDiagnostics.unsupportedCount += 1
                 rosterDiagnostics.lastError = "rpc:\(error.code)"
-                Self.liveWorkLog.debug("subagent.roster unsupported (-32601); \(self.rosterDiagnostics.summary, privacy: .public)")
+                Self.liveWorkLog.debug("subagent.roster unsupported (-32601); \(self.rosterDiagnostics.summary, privacy: .private)")
                 #endif
                 if !liveWorkRoster.buckets.isEmpty {
                     liveWorkRoster.clearAll()

@@ -290,7 +290,7 @@ final class HeyHermes {
     /// call is over (`wake.resume`).
     func detected(_ detection: WakeDetection) {
         guard state == .listening || state == .listeningOnGateway else { return }
-        Self.logger.info("wake word heard: \(detection.phrase, privacy: .public)")
+        Self.logger.info("wake word heard: \(detection.phrase, privacy: .private)")
         TalkCenter.shared.request(botName: detection.profile)
         afterDetection?.cancel()
         afterDetection = Task { [weak self] in

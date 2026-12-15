@@ -289,7 +289,7 @@ final class ListenPlayer {
                         Task { await backend.ttsLease("app:listen", active: true, profile: reading.context.profile) }
                     }
                 } catch {
-                    Self.logger.error("listen didn't start: \(String(describing: error), privacy: .public)")
+                    Self.logger.error("listen didn't start: \(String(describing: error), privacy: .private)")
                     stop()
                     return
                 }

@@ -2629,7 +2629,7 @@ final class ConversationModel: Identifiable {
     /// Hermes refused the message with a reason (4090, `SendRefusal`): it waits for the chat, waits
     /// held for the person, or comes back to them with Hermes's words.
     private func refused(_ refusal: SendRefusal, text: String, images: [ImageAttachment], files: [FileAttachment]) {
-        ConnectionLog.logger.notice("chat: Hermes refused a message (\(String(describing: refusal.reason), privacy: .public))")
+        ConnectionLog.logger.notice("chat: Hermes refused a message (\(String(describing: refusal.reason), privacy: .private))")
         switch refusal.action {
         case .waitsForChat:
             var hold: ChatHold?
@@ -2686,7 +2686,7 @@ final class ConversationModel: Identifiable {
             applyToLive(SequencedTurnEvent(seq: nil, event: .held(hold)))
             return
         }
-        ConnectionLog.logger.notice("chat: Hermes refused a turn it had taken, the chat is held by \(hold.surface ?? "?", privacy: .public) (\(self.isRemoteTurn ? "its own turn" : "a send from here", privacy: .public))")
+        ConnectionLog.logger.notice("chat: Hermes refused a turn it had taken, the chat is held by \(hold.surface ?? "?", privacy: .private) (\(self.isRemoteTurn ? "its own turn" : "a send from here", privacy: .public))")
         settleFallback?.cancel()
         settleFallback = nil
         turnBaseline = nil
@@ -6161,7 +6161,7 @@ extension ConversationModel {
                 // server, ran it twice (three "ok"s on 2026-10-15), so what became of it is asked first.
                 if let submitted, Self.mayHaveArrived(error) {
                     let arrival = await arrival(of: submitted)
-                    ConnectionLog.logger.notice("chat: a send's answer was lost (\(BotRoster.describe(error), privacy: .public)); it \(String(describing: arrival), privacy: .public)")
+                    ConnectionLog.logger.notice("chat: a send's answer was lost (\(BotRoster.describe(error), privacy: .private)); it \(String(describing: arrival), privacy: .public)")
                     endDelivery()
                     switch arrival {
                     case .running:
@@ -6250,7 +6250,7 @@ extension ConversationModel {
     /// its own later; or it put it into the running turn. The turn on screen, if there is one, is
     /// Hermes's, never this message's: it carries on as a turn this device didn't start.
     private func hermesTook(_ outcome: SubmitAnswer, item: QueuedFollowUp) {
-        ConnectionLog.logger.notice("chat: Hermes didn't start a turn for a message (\(String(describing: outcome), privacy: .public))")
+        ConnectionLog.logger.notice("chat: Hermes didn't start a turn for a message (\(String(describing: outcome), privacy: .private))")
         animateRows {
             pendingUser = nil
             // In the tray until its turn starts; Hermes sends it after the one running.
