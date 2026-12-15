@@ -375,41 +375,128 @@ struct PassageCommentEditor: View {
         _comment = State(initialValue: edit.passage.comment)
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Comment on this passage").font(.headline).accessibilityAddTraits(.isHeader)
-            ScrollView {
-                Text(edit.passage.quote)
-                    .font(.body)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .textSelection(.enabled)
-            }
-            .frame(maxHeight: 180)
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var marker: Color {
+        colorScheme == .dark
+            ? Color(red: 0.73, green: 0.67, blue: 1)
+            : Color(red: 0.45, green: 0.38, blue: 0.74)
+    }
+
+    private var saveTitle: LocalizedStringKey {
+        comment.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Quote only" : "Save"
+    }
+
+    private var excerpt: some View {
+        Text(edit.passage.quote)
+            .font(Theme.Typography.compactMessage)
+            .foregroundStyle(Theme.secondaryText)
+            .lineSpacing(2)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .textSelection(.enabled)
+    }
+
+    private var field: some View {
+        ZStack(alignment: .topLeading) {
             #if os(macOS)
             CommentField(text: $comment, onSave: { onSave(comment) })
-                .frame(minHeight: 100, maxHeight: 220)
+                .frame(height: 88)
             #else
             TextEditor(text: $comment)
-                .font(.body)
+                .font(Theme.Typography.message)
+                .scrollContentBackground(.hidden)
                 .focused($focused)
-                .frame(minHeight: 100, maxHeight: 220)
+                .frame(minHeight: 60, idealHeight: 96, maxHeight: 220)
                 .accessibilityLabel("Comment")
             #endif
-            HStack {
-                Button("Cancel", action: onCancel).keyboardShortcut(.cancelAction)
-                Spacer()
-                Button("Save") { onSave(comment) }
+            if comment.isEmpty {
+                Text("Write a comment…")
+                    .font(Theme.Typography.message)
+                    .foregroundStyle(Theme.placeholderText)
                     #if os(macOS)
-                    .keyboardShortcut(.defaultAction)
+                    .padding(.top, 6)
+                    .padding(.leading, 9)
                     #else
-                    .keyboardShortcut(.return, modifiers: .command)
+                    .padding(.top, 8)
+                    .padding(.leading, 5)
                     #endif
-                    .help("Save (⌘↩)")
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
             }
         }
-        .padding(20)
-        .frame(minWidth: 280, idealWidth: 420)
+        #if os(macOS)
+        .padding(.horizontal, -9)
+        #else
+        .padding(.horizontal, -5)
+        #endif
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                Image(systemName: "quote.opening")
+                    .foregroundStyle(marker)
+                    .accessibilityHidden(true)
+                Text(edit.passage.author).fontWeight(.semibold).lineLimit(1)
+                Text(edit.isNew ? "· New quote" : "· Edit comment")
+                    .foregroundStyle(Theme.secondaryText)
+                    .layoutPriority(1)
+            }
+            .font(Theme.Typography.compactMessage)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+
+            ViewThatFits(in: .vertical) {
+                excerpt
+                ScrollView { excerpt }
+                    .frame(height: 96)
+            }
+            .frame(maxHeight: 96, alignment: .top)
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) { Capsule().fill(marker).frame(width: 2) }
+
+            field
+            Divider()
+            HStack {
+                Button(action: onCancel) {
+                    Text("Cancel")
+                        #if os(iOS)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                        #endif
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(Theme.secondaryText)
+                .keyboardShortcut(.cancelAction)
+                Spacer(minLength: 8)
+                Button { onSave(comment) } label: {
+                    HStack(spacing: 8) {
+                        Text(saveTitle).fontWeight(.semibold)
+                        #if os(macOS)
+                        Text(verbatim: "⌘↩").opacity(0.75).accessibilityHidden(true)
+                        #endif
+                    }
+                    .padding(.horizontal, 4)
+                }
+                .inkFilledButton()
+                .controlSize(.large)
+                #if os(macOS)
+                .keyboardShortcut(.defaultAction)
+                #else
+                .keyboardShortcut(.return, modifiers: .command)
+                #endif
+                .help("Save (⌘↩)")
+            }
+        }
+        .padding(.horizontal, 18)
+        .padding(.top, 20)
+        .padding(.bottom, 14)
+        .frame(minWidth: 280, idealWidth: 400)
         #if os(iOS)
+        .presentationDetents(typeSize.isAccessibilitySize ? [.large] : [.height(320), .large])
+        .presentationDragIndicator(.visible)
         .task {
             // The popover's window takes the keys a moment after it shows; asking for the
             // editor's before that is undone when it does.
@@ -437,7 +524,8 @@ struct CommentField: NSViewRepresentable {
         scroll.borderType = .noBorder
         let view = CommentTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 120))
         view.delegate = context.coordinator
-        view.font = .preferredFont(forTextStyle: .body)
+        view.font = .systemFont(ofSize: 15)
+        view.drawsBackground = false
         view.textColor = .labelColor
         view.isRichText = false
         view.allowsUndo = true

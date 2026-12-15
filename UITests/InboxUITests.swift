@@ -262,8 +262,8 @@ final class SelectedWordsUITests: XCTestCase {
         XCTAssertFalse(messageMenu.exists, "the long press opened the message menu")
         attach(name)
         reply.tap()
-        XCTAssertTrue(app.staticTexts["Comment on this passage"].waitForExistence(timeout: 5), "no passage editor")
-        app.buttons["Save"].tap()
+        XCTAssertTrue(app.textViews["Comment"].waitForExistence(timeout: 5), "no passage editor")
+        app.buttons["Quote only"].tap()
     }
 
     @MainActor
