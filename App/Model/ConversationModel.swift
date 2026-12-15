@@ -2446,7 +2446,8 @@ final class ConversationModel: Identifiable {
         for (entryID, slots) in wanted where userImages[entryID] == nil {
             let images = slots.compactMap { slot -> ImageAttachment? in
                 switch slot {
-                case .ready(let image): image
+                case .ready(let image):
+                    return image
                 case .file(let id, let url):
                     guard let data = contents[url], let pixels = decoded[url] else { return nil }
                     return ImageAttachment(id: id, jpegData: data, decoded: pixels)
