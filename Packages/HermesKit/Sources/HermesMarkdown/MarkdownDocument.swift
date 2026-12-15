@@ -165,21 +165,25 @@ public struct MarkdownDocument: Hashable, Sendable {
         first.isLetter || "#`~\"“‘(".contains(first)
     }
 
-    /// Whether `text` ends inside an open fenced code block, following CommonMark's fence rules
-    /// (marker, run length and info string), including a closing fence on the last line without a
-    /// newline.
-    static func endsInsideOpenCodeFence(_ text: String) -> Bool {
+    /// Where text after the last closed fenced code block starts, in UTF-8 bytes, following
+    /// CommonMark's fence rules (marker, run length and info string), including a closing fence on
+    /// the last line without a newline. `nil` when `text` ends inside an open fenced code block.
+    static func startAfterClosedFence(_ text: String) -> Int? {
         var text = text
         text.makeContiguousUTF8()
-        return text.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+        return text.utf8.withContiguousStorageIfAvailable { bytes -> Int? in
             var open: FenceMark?
             var start = 0
+            var afterClosed = 0
             while start <= bytes.count {
                 var end = start
                 while end < bytes.count, bytes[end] != UInt8(ascii: "\n") { end += 1 }
                 if let parsed = fenceLine(bytes[start..<end]) {
                     if let current = open {
-                        if parsed.closes(current) { open = nil }
+                        if parsed.closes(current) {
+                            open = nil
+                            afterClosed = end == bytes.count ? bytes.count : end + 1
+                        }
                     } else if parsed.isOpening {
                         open = FenceMark(marker: parsed.marker, length: parsed.length, indent: parsed.indent)
                     }
@@ -187,8 +191,8 @@ public struct MarkdownDocument: Hashable, Sendable {
                 if end == bytes.count { break }
                 start = end + 1
             }
-            return open != nil
-        } ?? false
+            return open == nil ? afterClosed : nil
+        } ?? nil
     }
 
     /// A reply still arriving, parsed as it grows. While it streams only what follows its last

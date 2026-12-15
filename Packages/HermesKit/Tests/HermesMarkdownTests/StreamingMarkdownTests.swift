@@ -22,6 +22,35 @@ struct StreamingMarkdownTests {
         #expect(StreamingMarkdown.displayed(text) == "~~~\n```\n~~~\n\n**Bold**")
     }
 
+    /// A closed fence with nothing after it has no visible paragraph to balance: markers inside
+    /// its code must not close a fence or have closers appended past the closing line.
+    @Test func closedFenceWithNoParagraphAfterItIsLeftAlone() {
+        let openBoldInCode = "```swift\nlet a = 1\n\nlet s = \"```\" **\n```"
+        #expect(StreamingMarkdown.displayed(openBoldInCode) == openBoldInCode)
+        let backtickInCode = "```swift\nlet s = \"````\"\n```"
+        #expect(StreamingMarkdown.displayed(backtickInCode) == backtickInCode)
+    }
+
+    /// Text right after a closed fence, separated by a single newline, still has its open markers
+    /// closed without reading code inside the fence back into it.
+    @Test func closedFenceFollowedBySingleNewline() {
+        #expect(
+            StreamingMarkdown.displayed("```swift\nlet a = 1\n```\n**Bold")
+                == "```swift\nlet a = 1\n```\n**Bold**")
+        #expect(
+            StreamingMarkdown.displayed("~~~\n````\n~~~\n**Bold")
+                == "~~~\n````\n~~~\n**Bold**")
+        #expect(
+            StreamingMarkdown.displayed("```swift\nlet s = \"```\" **\n```\nUse `foo")
+                == "```swift\nlet s = \"```\" **\n```\nUse `foo`")
+    }
+
+    /// A fence opened after a closed one still holds code: nothing after its opener is touched.
+    @Test func openFenceAfterClosedFenceIsLeftAlone() {
+        let reopened = "```\ncode\n```\n~~~\n**Bold"
+        #expect(StreamingMarkdown.displayed(reopened) == reopened)
+    }
+
     @Test func openInlineCodeAndBoldAreClosed() {
         #expect(StreamingMarkdown.displayed("Use `foo") == "Use `foo`")
         #expect(StreamingMarkdown.displayed("**Bold") == "**Bold**")
