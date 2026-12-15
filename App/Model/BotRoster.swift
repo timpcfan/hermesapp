@@ -461,6 +461,7 @@ final class BotRoster {
         }
         self.link = link
         disconnect()
+        state = .idle
         client = Self.makeClient(botID: botID, link: link, credential: savedCredential(), store: store)
         profiles = []
         visibleBots = []
@@ -622,7 +623,8 @@ final class BotRoster {
                 }
             }
             await refresh()
-            guard isCurrent() else { return }
+            // The socket may have closed or been replaced while the roster was read.
+            guard isCurrent(), self.socket === socket else { return }
             // Away (a request brought the socket back for a notification): no polling until the
             // app is back (`resume`, `didBecomeActive`).
             if !isInBackground {
@@ -977,6 +979,7 @@ final class BotRoster {
             await client.allowRequests()
         }
         disconnect()
+        state = .idle
         if refreshCredential {
             client = Self.makeClient(botID: botID, link: link, credential: savedCredential(), store: store)
         }

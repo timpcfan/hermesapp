@@ -220,7 +220,10 @@ final class BotWorkspace: Identifiable {
     /// (`model.options` with its profile, `docs/inbox.md` §9): profiles keep their own providers
     /// and defaults, so the gateway's own list would offer models that profile can't run.
     private(set) var profileModelOptions: [String: ModelOptions] = [:]
+    /// Why another profile's model list didn't load, while there's none to show.
+    private(set) var profileModelOptionsError: [String: String] = [:]
     @ObservationIgnored private var profileModelLoads: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var profileModelLoadTokens: [String: UUID] = [:]
     /// The "/" menu's skills and commands, per profile.
     @ObservationIgnored private var slashCatalogs: [String: SlashCatalog] = [:]
 
@@ -502,6 +505,7 @@ final class BotWorkspace: Identifiable {
     /// Profiles with an in-flight Skills read, so concurrent loads for different profiles do not
     /// block each other.
     private var loadingSkillsProfiles: Set<String> = []
+    @ObservationIgnored private var skillLoadTokens: [String: UUID] = [:]
     /// Counts turns that wrote a skill or rail profile switches, so an open Skills page reads the
     /// active profile's list when needed.
     private(set) var skillsGeneration = 0
@@ -545,16 +549,24 @@ final class BotWorkspace: Identifiable {
         switch route(.skills) {
         case .backend:
             guard let backend = roster?.backendClient else { return }
+            let token = UUID()
+            skillLoadTokens[targetProfile] = token
             loadingSkillsProfiles.insert(targetProfile)
-            defer { loadingSkillsProfiles.remove(targetProfile) }
+            defer {
+                if skillLoadTokens[targetProfile] == token {
+                    skillLoadTokens[targetProfile] = nil
+                    loadingSkillsProfiles.remove(targetProfile)
+                }
+            }
             do {
                 let skills = try await backend.skills(profile: targetProfile)
+                guard !Task.isCancelled, skillLoadTokens[targetProfile] == token else { return }
                 recordBackendSuccess(for: .skills)
                 var catalog = skillCatalogsByProfile[targetProfile] ?? SkillCatalog()
                 catalog.received(skills, from: address)
                 skillCatalogsByProfile[targetProfile] = catalog
             } catch {
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, skillLoadTokens[targetProfile] == token else { return }
                 var catalog = skillCatalogsByProfile[targetProfile] ?? SkillCatalog()
                 switch recordBackendFailure(error, for: .skills) {
                 case .legacy where hasLegacyAPIKey:
@@ -580,8 +592,15 @@ final class BotWorkspace: Identifiable {
             }
         case .legacy:
             guard let client else { return }
+            let token = UUID()
+            skillLoadTokens[targetProfile] = token
             loadingSkillsProfiles.insert(targetProfile)
-            defer { loadingSkillsProfiles.remove(targetProfile) }
+            defer {
+                if skillLoadTokens[targetProfile] == token {
+                    skillLoadTokens[targetProfile] = nil
+                    loadingSkillsProfiles.remove(targetProfile)
+                }
+            }
             await loadSkillsFromLegacy(client, address: address, profile: targetProfile)
         case .missing:
             var catalog = skillCatalogsByProfile[targetProfile] ?? SkillCatalog()
@@ -624,13 +643,16 @@ final class BotWorkspace: Identifiable {
     }
 
     private func loadSkillsFromLegacy(_ client: HermesClient, address: URL, profile: String) async {
+        guard let token = skillLoadTokens[profile] else { return }
         var catalog = skillCatalogsByProfile[profile] ?? SkillCatalog()
         do {
-            catalog.received(try await client.skills(), from: address)
+            let skills = try await client.skills()
+            guard !Task.isCancelled, skillLoadTokens[profile] == token else { return }
+            catalog.received(skills, from: address)
             skillCatalogsByProfile[profile] = catalog
         } catch {
             // Skills closed before the answer: the next open asks again.
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, skillLoadTokens[profile] == token else { return }
             catalog.failed(error as? HermesError ?? .invalidResponse(error.localizedDescription), from: address)
             skillCatalogsByProfile[profile] = catalog
         }
@@ -882,10 +904,13 @@ final class BotWorkspace: Identifiable {
             nextSessionOffset = 0
             modelOptions = nil
             profileModelOptions = [:]
+            profileModelOptionsError = [:]
             profileModelLoads.values.forEach { $0.cancel() }
             profileModelLoads = [:]
+            profileModelLoadTokens = [:]
             skillCatalogsByProfile = [:]
             loadingSkillsProfiles = []
+            skillLoadTokens = [:]
             connection = .idle
             reconcileSelectedProfile()
         }
@@ -2178,6 +2203,8 @@ final class BotWorkspace: Identifiable {
         case .connecting:
             if !connection.isOnline { connection = .connecting }
         case .online(let version):
+            // A stale online state from before a reconnect must not outrun the socket.
+            guard roster?.isConnected == true else { return }
             let wasOnline = connection.isOnline
             connection = .online(version: version)
             updateBusy { $0.reset() }
@@ -2781,6 +2808,12 @@ final class BotWorkspace: Identifiable {
         return profileModelOptions[profile]
     }
 
+    /// Why the last model list for `profile` didn't load, while there's none to show.
+    func modelOptionsError(for profile: String?) -> String? {
+        guard isForeign(profile), let profile else { return modelOptionsError }
+        return profileModelOptionsError[profile]
+    }
+
     /// The model new turns use in `profile` when the person hasn't picked one.
     func defaultModelName(for profile: String?) -> String? {
         modelOptions(for: profile)?.model.map(Formatting.modelShortName)
@@ -2794,19 +2827,42 @@ final class BotWorkspace: Identifiable {
             return
         }
         if !refresh, profileModelOptions[profile] != nil { return }
-        if let running = profileModelLoads[profile] { return await running.value }
-        guard let roster, roster.isConnected else { return }
+        if let running = profileModelLoads[profile] {
+            guard refresh else { return await running.value }
+            running.cancel()
+            profileModelLoads[profile] = nil
+            profileModelLoadTokens[profile] = nil
+        }
+        guard let roster, roster.isConnected else {
+            profileModelOptionsError[profile] = BackendCapabilities.Failure.needsSignIn(domain: .models).localizedDescription
+            return
+        }
+        let token = UUID()
+        profileModelLoadTokens[profile] = token
+        profileModelOptionsError[profile] = nil
         let task = Task { [weak self] in
             var params: [String: JSONValue] = ["profile": .string(profile)]
             if refresh { params["refresh"] = .bool(true) }
-            guard let reply = try? await roster.request("model.options", params, timeout: .seconds(60)),
-                  let data = try? JSONEncoder().encode(reply),
-                  let options = try? ModelOptions.read(data) else { return }
-            self?.profileModelOptions[profile] = options
+            do {
+                let reply = try await roster.request("model.options", params, timeout: .seconds(60))
+                guard !Task.isCancelled else { return }
+                let data = try JSONEncoder().encode(reply)
+                let options = try ModelOptions.read(data)
+                guard let self, self.profileModelLoadTokens[profile] == token else { return }
+                self.profileModelOptions[profile] = options
+                self.profileModelOptionsError[profile] = nil
+            } catch is CancellationError {
+            } catch {
+                guard !Task.isCancelled, let self, self.profileModelLoadTokens[profile] == token else { return }
+                self.profileModelOptionsError[profile] = error.localizedDescription
+            }
         }
         profileModelLoads[profile] = task
         await task.value
-        profileModelLoads[profile] = nil
+        if profileModelLoadTokens[profile] == token {
+            profileModelLoads[profile] = nil
+            profileModelLoadTokens[profile] = nil
+        }
     }
 
     /// Add Key… for a provider without one (`model.save_key`, over Bot Mode), then the models again.

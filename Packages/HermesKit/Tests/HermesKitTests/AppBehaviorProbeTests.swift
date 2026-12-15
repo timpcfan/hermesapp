@@ -1,0 +1,1074 @@
+import Foundation
+import Testing
+
+/// Runs the app's actual state transitions in small standalone Swift probes, the same way the
+/// mock's Python tests exercise app methods without building the app target.
+private enum AppProbe {
+    struct Failure: Error, CustomStringConvertible {
+        var description: String
+    }
+
+    static let root: URL = URL(fileURLWithPath: #filePath)
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+        .deletingLastPathComponent()
+
+    static func source(_ path: String) throws -> String {
+        try String(contentsOf: root.appending(path: path), encoding: .utf8)
+    }
+
+    static func declaration(in source: String, signature: String) throws -> String {
+        guard let start = source.range(of: signature) else {
+            throw Failure(description: "Missing declaration: \(signature)")
+        }
+        guard let brace = source[start.lowerBound...].firstIndex(of: "{") else {
+            throw Failure(description: "No body for: \(signature)")
+        }
+        var depth = 1
+        var index = source.index(after: brace)
+        while depth > 0 {
+            guard index < source.endIndex else {
+                throw Failure(description: "Unclosed declaration: \(signature)")
+            }
+            if source[index] == "{" { depth += 1 }
+            if source[index] == "}" { depth -= 1 }
+            index = source.index(after: index)
+        }
+        return String(source[start.lowerBound..<index])
+    }
+
+    static func run(_ program: String) throws -> String {
+        let directory = FileManager.default.temporaryDirectory
+            .appending(path: "hermes-app-probe-\(UUID().uuidString)", directoryHint: .isDirectory)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appending(path: "main.swift")
+        try program.write(to: file, atomically: true, encoding: .utf8)
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = ["swift", file.path]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = pipe
+        try process.run()
+        let output = pipe.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        let text = String(decoding: output, as: UTF8.self)
+        guard process.terminationStatus == 0 else {
+            throw Failure(description: "Probe failed (\(process.terminationStatus)):\n\(text)")
+        }
+        return text
+    }
+}
+
+@Suite("App behavior probes")
+struct AppBehaviorProbeTests {
+    @Test func rosterResetsStateWhenSwitchingLinkOrReauthenticating() async throws {
+        let roster = try AppProbe.source("App/Model/BotRoster.swift")
+        let update = try AppProbe.declaration(in: roster, signature: "    func update(link: BackendLink, stopped: BotModeStop? = nil) {")
+        let reconnectNow = try AppProbe.declaration(in: roster, signature: "    func reconnectNow(refreshCredential: Bool = false) async {")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+
+        enum BackendCredential { case sessionToken(String) }
+        struct BackendLink: Equatable {
+            enum SignIn: Equatable { case automatic, token, password }
+            var url: URL
+            var signIn: SignIn = .automatic
+        }
+        enum BotModeStop { case refused }
+        struct BotProfile: Equatable {}
+        final class BackendClient {
+            func allowRequests() async {}
+        }
+        final class BotStore {}
+        final class FacePhotoBook { func reset() {} }
+        struct RosterLoad { mutating func reset() {} }
+        struct BotTurnBook { init() {} }
+        enum RosterCache { static func remove(_ id: UUID) {} }
+
+        final class RosterProbe {
+            enum State: Equatable {
+                case idle
+                case connecting
+                case online(version: String?)
+                case signInRequired(String?)
+                case failed(String)
+
+                var isOnline: Bool {
+                    if case .online = self { true } else { false }
+                }
+                var isFailed: Bool {
+                    if case .failed = self { true } else { false }
+                }
+            }
+            var state: State = .idle
+            var link: BackendLink
+            var client = BackendClient()
+            let botID = UUID()
+            let store = BotStore()
+            var profiles: [BotProfile] = [BotProfile()]
+            var visibleBots: [BotProfile] = [BotProfile()]
+            var hiddenBots: [BotProfile] = [BotProfile()]
+            var index: [String: BotProfile] = ["a": BotProfile()]
+            var photos: [String: String] = ["a": "b"]
+            var photoBook = FacePhotoBook()
+            var load = RosterLoad()
+            var version: String? = "old"
+            var versionEpoch: String? = "epoch"
+            var cachedRows: [Int] = [1]
+            var turnBook = BotTurnBook()
+            var stop: BotModeStop? = .refused
+            var reconnectAttempts = 2
+            var connectTask: Task<Void, Never>?
+            var connectIfNeededCalls = 0
+            var disconnectCalls = 0
+            var reconnectCalls = 0
+            var stayStoppedCalls = 0
+
+            init(link: BackendLink) { self.link = link }
+            private static func makeClient(botID: UUID, link: BackendLink, credential: BackendCredential?, store: BotStore) -> BackendClient {
+                BackendClient()
+            }
+            private func savedCredential() -> BackendCredential? { nil }
+            private func disconnect() { disconnectCalls += 1 }
+            private func connectIfNeeded() { connectIfNeededCalls += 1 }
+            private func stayStopped(_ stop: BotModeStop) { stayStoppedCalls += 1 }
+            private func startConnect() { reconnectCalls += 1 }
+
+        \#(update)
+        \#(reconnectNow)
+        }
+
+        let probe = RosterProbe(link: BackendLink(url: URL(string: "http://old.test:9119")!))
+        probe.state = .online(version: "old")
+        probe.update(link: BackendLink(url: URL(string: "http://new.test:9119")!))
+        precondition(probe.state == .idle, "update left stale state \(probe.state)")
+        precondition(probe.connectIfNeededCalls == 1, "update didn't connect")
+
+        probe.state = .online(version: "old")
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            await probe.reconnectNow(refreshCredential: true)
+            semaphore.signal()
+        }
+        semaphore.wait()
+        precondition(probe.state == .idle, "reconnectNow left stale state \(probe.state)")
+        precondition(probe.reconnectCalls == 1, "reconnectNow didn't connect")
+        print("roster state reset")
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("roster state reset"))
+    }
+
+    @Test func workspaceIgnoresOnlineRosterStateWithoutSocket() async throws {
+        let workspace = try AppProbe.source("App/Model/BotWorkspace.swift")
+        let rosterStateChanged = try AppProbe.declaration(in: workspace, signature: "    func rosterStateChanged(_ state: BotRoster.State) {")
+
+        let program = #"""
+        import Foundation
+
+        enum HermesError: Error, Equatable {
+            case invalidResponse(String)
+            case keychainUnavailable
+            case server(status: Int, code: String?, message: String)
+            case unreachable(host: String, reason: Reason)
+
+            enum Reason: Equatable { case cannotConnect }
+
+            var errorDescription: String { "error" }
+        }
+        struct BackendLink: Equatable { var url: URL }
+        struct BotConfiguration {
+            var backend: BackendLink?
+            var name: String = "Mac"
+            var profileName: String? = "default"
+            var displayAddress: String = "mac.local"
+        }
+        final class BotStore {
+            func isVerified(_ bot: BotConfiguration) -> Bool { true }
+        }
+        final class BotRoster {
+            enum State: Equatable {
+                case idle
+                case connecting
+                case online(version: String?)
+                case signInRequired(String?)
+                case failed(String)
+            }
+            var isConnected = false
+        }
+        struct BusySignal { mutating func reset() {} }
+        enum LaunchTrace { static func mark(_ title: String) {} }
+
+        final class WorkspaceProbe {
+            enum Connection: Equatable {
+                case idle
+                case connecting
+                case online(version: String?)
+                case failed(HermesError)
+
+                var isOnline: Bool {
+                    if case .online = self { true } else { false }
+                }
+                var isFailed: Bool {
+                    if case .failed = self { true } else { false }
+                }
+            }
+            var bot = BotConfiguration(backend: BackendLink(url: URL(string: "http://example.test")!))
+            var connection: Connection = .idle
+            var roster: BotRoster?
+            var store = BotStore()
+            var busySignal = BusySignal()
+            var initialLoads = 0
+
+            func updateBusy(_ change: (inout BusySignal) -> Void) { change(&busySignal) }
+            func loadInitialBackendData() async { initialLoads += 1 }
+            private func shareSnapshotChanged() {}
+
+        \#(rosterStateChanged)
+        }
+
+        let probe = WorkspaceProbe()
+        let roster = BotRoster()
+        roster.isConnected = false
+        probe.roster = roster
+        probe.connection = .idle
+        probe.rosterStateChanged(.online(version: "1"))
+        precondition(probe.connection == .idle, "stale online state became \(probe.connection)")
+
+        roster.isConnected = true
+        probe.connection = .idle
+        probe.rosterStateChanged(.online(version: "1"))
+        precondition(probe.connection == .online(version: "1"), "connected roster wasn't projected online")
+        print("workspace online projection")
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("workspace online projection"))
+    }
+
+    private static func modelOptionsProgram(methods: String, main: String) -> String {
+        #"""
+        import Foundation
+        import Dispatch
+
+        enum JSONValue: Codable, Equatable {
+            case string(String)
+            case bool(Bool)
+            case array([JSONValue])
+            case object([String: JSONValue])
+            case null
+
+            init(from decoder: Decoder) throws {
+                let container = try decoder.singleValueContainer()
+                if container.decodeNil() {
+                    self = .null
+                } else if let string = try? container.decode(String.self) {
+                    self = .string(string)
+                } else if let bool = try? container.decode(Bool.self) {
+                    self = .bool(bool)
+                } else if let array = try? container.decode([JSONValue].self) {
+                    self = .array(array)
+                } else {
+                    self = .object(try container.decode([String: JSONValue].self))
+                }
+            }
+
+            func encode(to encoder: Encoder) throws {
+                var container = encoder.singleValueContainer()
+                switch self {
+                case .string(let string): try container.encode(string)
+                case .bool(let bool): try container.encode(bool)
+                case .array(let array): try container.encode(array)
+                case .object(let object): try container.encode(object)
+                case .null: try container.encodeNil()
+                }
+            }
+        }
+
+        struct ProbeError: Error, LocalizedError {
+            var message: String
+            init(_ message: String) { self.message = message }
+            var errorDescription: String? { message }
+        }
+
+        struct ModelOptions: Equatable {
+            var models: [String]
+            static func read(_ data: Data) throws -> ModelOptions {
+                let value = try JSONDecoder().decode(JSONValue.self, from: data)
+                guard case .object(let fields) = value,
+                      case .array(let items)? = fields["models"] else {
+                    throw ProbeError("bad model options")
+                }
+                return ModelOptions(models: items.compactMap {
+                    if case .string(let name) = $0 { return name }
+                    return nil
+                })
+            }
+        }
+
+        enum ProfileRows {
+            static func isHome(_ profile: String, home: String?) -> Bool {
+                profile == (home ?? "")
+            }
+        }
+
+        enum BackendDomain { case models, skills }
+
+        enum BackendCapabilities {
+            enum Failure {
+                case needsSignIn(domain: BackendDomain)
+                case backendUpgradeRequired(domain: BackendDomain, detail: String?)
+
+                var localizedDescription: String {
+                    switch self {
+                    case .needsSignIn: "Sign in required"
+                    case .backendUpgradeRequired: "Upgrade required"
+                    }
+                }
+            }
+        }
+
+        struct BotConfigurationProbe {
+            var profileName: String? = "default"
+        }
+
+        final class RosterProbe {
+            var isConnected = true
+            var handler: ((String, [String: JSONValue], Duration) async throws -> JSONValue)?
+
+            func request(_ method: String, _ params: [String: JSONValue], timeout: Duration) async throws -> JSONValue {
+                guard let handler else { throw ProbeError("no handler") }
+                return try await handler(method, params, timeout)
+            }
+        }
+
+        final class Gate {
+            private let lock = NSLock()
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            private var opened = false
+
+            func wait() async {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    lock.lock()
+                    if opened {
+                        lock.unlock()
+                        continuation.resume()
+                    } else {
+                        waiters.append(continuation)
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func open() {
+                lock.lock()
+                opened = true
+                let resuming = waiters
+                waiters = []
+                lock.unlock()
+                resuming.forEach { $0.resume() }
+            }
+        }
+
+        final class Counter {
+            private let lock = NSLock()
+            private var storage = 0
+            func increment() {
+                lock.lock()
+                storage += 1
+                lock.unlock()
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+            func wait(until target: Int) async -> Bool {
+                for _ in 0..<200 {
+                    if value >= target { return true }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return value >= target
+            }
+        }
+
+        final class ModelOptionsProbe {
+            var profileModelOptions: [String: ModelOptions] = [:]
+            var profileModelOptionsError: [String: String] = [:]
+            var profileModelLoads: [String: Task<Void, Never>] = [:]
+            var profileModelLoadTokens: [String: UUID] = [:]
+            var modelOptions: ModelOptions?
+            var modelOptionsError: String?
+            var bot = BotConfigurationProbe()
+            var roster: RosterProbe?
+            var homeLoadCalls = 0
+
+            func loadModelOptions(refresh: Bool = false) async { homeLoadCalls += 1 }
+
+        \#(methods)
+        }
+
+        \#(main)
+        """#
+    }
+
+    @Test func foreignModelOptionsFailureRefreshAndStaleLoad() async throws {
+        let workspace = try AppProbe.source("App/Model/BotWorkspace.swift")
+        let load = try AppProbe.declaration(in: workspace, signature: "    func loadModelOptions(for profile: String?, refresh: Bool = false) async {")
+        let isForeign = try AppProbe.declaration(in: workspace, signature: "    private func isForeign(_ profile: String?) -> Bool {")
+        let modelOptions = try AppProbe.declaration(in: workspace, signature: "    func modelOptions(for profile: String?) -> ModelOptions? {")
+
+        let main = #"""
+        let failureProbe = ModelOptionsProbe()
+        let failureRoster = RosterProbe()
+        failureRoster.isConnected = true
+        failureRoster.handler = { _, _, _ in throw ProbeError("gateway offline") }
+        failureProbe.roster = failureRoster
+        let failureSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            await failureProbe.loadModelOptions(for: "alt")
+            failureSemaphore.signal()
+        }
+        failureSemaphore.wait()
+        precondition(failureProbe.profileModelOptions["alt"] == nil)
+        precondition(
+            failureProbe.profileModelOptionsError["alt"] == "gateway offline",
+            "foreign failure had no error: \(String(describing: failureProbe.profileModelOptionsError))"
+        )
+
+        let offlineProbe = ModelOptionsProbe()
+        let offlineRoster = RosterProbe()
+        offlineRoster.isConnected = false
+        offlineProbe.roster = offlineRoster
+        let offlineSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            await offlineProbe.loadModelOptions(for: "alt")
+            offlineSemaphore.signal()
+        }
+        offlineSemaphore.wait()
+        precondition(
+            offlineProbe.profileModelOptionsError["alt"] != nil,
+            "offline foreign profile stayed silent"
+        )
+
+        let raceProbe = ModelOptionsProbe()
+        let raceRoster = RosterProbe()
+        raceProbe.roster = raceRoster
+        let gateA = Gate()
+        let gateB = Gate()
+        let nonRefreshRequests = Counter()
+        let refreshRequests = Counter()
+        raceRoster.handler = { _, params, _ in
+            let isRefresh = params["refresh"] == .bool(true)
+            if isRefresh {
+                refreshRequests.increment()
+                await gateB.wait()
+                return .object(["models": .array([.string("refreshed")])])
+            } else {
+                nonRefreshRequests.increment()
+                await gateA.wait()
+                return .object(["models": .array([.string("stale")])])
+            }
+        }
+        let raceSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            let first = Task { await raceProbe.loadModelOptions(for: "alt") }
+            let firstStarted = await nonRefreshRequests.wait(until: 1)
+            precondition(firstStarted, "first model load did not start")
+            let second = Task { await raceProbe.loadModelOptions(for: "alt", refresh: true) }
+            let sawRefresh = await refreshRequests.wait(until: 1)
+            precondition(sawRefresh && refreshRequests.value == 1, "refresh was swallowed by the in-flight load")
+            gateA.open()
+            await first.value
+            precondition(
+                raceProbe.profileModelOptions["alt"] == nil,
+                "stale load wrote cache: \(String(describing: raceProbe.profileModelOptions))"
+            )
+            precondition(
+                raceProbe.profileModelLoads["alt"] != nil,
+                "stale load cleared the newer task slot"
+            )
+            gateB.open()
+            await second.value
+            precondition(
+                raceProbe.profileModelOptions["alt"] == ModelOptions(models: ["refreshed"]),
+                "refreshed options were not kept"
+            )
+            precondition(
+                raceProbe.profileModelLoads["alt"] == nil,
+                "task slot not cleaned after the latest load"
+            )
+            raceSemaphore.signal()
+        }
+        raceSemaphore.wait()
+        print("model options behavior ok")
+        """#
+
+        let output = try AppProbe.run(
+            Self.modelOptionsProgram(
+                methods: [load, isForeign, modelOptions].joined(separator: "\n\n"),
+                main: main
+            )
+        )
+        #expect(output.contains("model options behavior ok"))
+    }
+
+    @Test func foreignModelOptionsErrorIsExposedPerProfile() async throws {
+        let workspace = try AppProbe.source("App/Model/BotWorkspace.swift")
+        let isForeign = try AppProbe.declaration(in: workspace, signature: "    private func isForeign(_ profile: String?) -> Bool {")
+        let errorAccessor = try AppProbe.declaration(in: workspace, signature: "    func modelOptionsError(for profile: String?) -> String? {")
+
+        let main = #"""
+        let probe = ModelOptionsProbe()
+        probe.profileModelOptionsError["alt"] = "offline"
+        probe.modelOptionsError = "home error"
+        precondition(probe.modelOptionsError(for: "alt") == "offline")
+        precondition(probe.modelOptionsError(for: "default") == "home error")
+        precondition(probe.modelOptionsError(for: nil) == "home error")
+        print("model options error accessor ok")
+        """#
+        let output = try AppProbe.run(
+            Self.modelOptionsProgram(
+                methods: [isForeign, errorAccessor].joined(separator: "\n\n"),
+                main: main
+            )
+        )
+        #expect(output.contains("model options error accessor ok"))
+    }
+
+    @Test func skillsLoadsIgnoreStaleTasks() async throws {
+        let workspace = try AppProbe.source("App/Model/BotWorkspace.swift")
+        let loadSkills = try AppProbe.declaration(in: workspace, signature: "    func loadSkills(for profile: String? = nil, force: Bool = false) async {")
+        let loadLegacy = try AppProbe.declaration(in: workspace, signature: "    private func loadSkillsFromLegacy(_ client: HermesClient, address: URL, profile: String) async {")
+        let resolved = try AppProbe.declaration(in: workspace, signature: "    private func resolvedSkillsProfile(_ profile: String?) -> String {")
+        let normalized = try AppProbe.declaration(in: workspace, signature: "    private static func normalizedProfileName(_ profile: String?) -> String? {")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+
+        struct ProbeError: Error, LocalizedError {
+            var message: String
+            init(_ message: String) { self.message = message }
+            var errorDescription: String? { message }
+        }
+
+        enum HermesError: Error, LocalizedError, Equatable {
+            case invalidResponse(String)
+            var errorDescription: String? {
+                switch self {
+                case .invalidResponse(let message): message
+                }
+            }
+        }
+
+        struct Skill: Equatable {
+            var name: String
+            var enabled = true
+        }
+
+        struct SkillCatalog: Equatable {
+            var skills: [Skill] = []
+            var failure: HermesError?
+            var source: URL?
+            var isStale = false
+
+            init() {}
+
+            func needsLoad(from address: URL, isOnline: Bool) -> Bool {
+                isOnline && (source != address || failure != nil || isStale)
+            }
+
+            mutating func received(_ skills: [Skill], from address: URL) {
+                self.skills = skills
+                failure = nil
+                source = address
+                isStale = false
+            }
+
+            mutating func markStale() {
+                isStale = true
+            }
+
+            mutating func failed(_ error: HermesError, from address: URL) {
+                if source != address { skills = [] }
+                failure = error
+                source = address
+            }
+        }
+
+        enum BackendDomain { case skills }
+
+        enum BackendRouteDecision { case backend, legacy, missing, needsSignIn }
+
+        enum BackendCapabilities {
+            enum Failure {
+                case backendUpgradeRequired(domain: BackendDomain, detail: String?)
+                case needsSignIn(domain: BackendDomain)
+
+                var localizedDescription: String {
+                    switch self {
+                    case .backendUpgradeRequired: "Upgrade required"
+                    case .needsSignIn: "Sign in required"
+                    }
+                }
+            }
+        }
+
+        enum ConnectionProbe {
+            case idle
+            case online
+            var isOnline: Bool { self == .online }
+        }
+
+        struct BotProbe {
+            var primaryURL: URL?
+        }
+
+        final class BackendClient {
+            var handler: ((String?) async throws -> [Skill])?
+            func skills(profile: String?) async throws -> [Skill] {
+                guard let handler else { throw ProbeError("no backend handler") }
+                return try await handler(profile)
+            }
+        }
+
+        final class HermesClient {
+            var handler: (() async throws -> [Skill])?
+            func skills() async throws -> [Skill] {
+                guard let handler else { throw ProbeError("no legacy handler") }
+                return try await handler()
+            }
+        }
+
+        final class RosterProbe {
+            let backendClient: BackendClient
+            init(backendClient: BackendClient) { self.backendClient = backendClient }
+        }
+
+        final class Gate {
+            private let lock = NSLock()
+            private var waiters: [CheckedContinuation<Void, Never>] = []
+            private var opened = false
+
+            func wait() async {
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    lock.lock()
+                    if opened {
+                        lock.unlock()
+                        continuation.resume()
+                    } else {
+                        waiters.append(continuation)
+                        lock.unlock()
+                    }
+                }
+            }
+
+            func open() {
+                lock.lock()
+                opened = true
+                let resuming = waiters
+                waiters = []
+                lock.unlock()
+                resuming.forEach { $0.resume() }
+            }
+        }
+
+        final class Counter {
+            private let lock = NSLock()
+            private var storage = 0
+            func incrementAndGet() -> Int {
+                lock.lock()
+                storage += 1
+                let value = storage
+                lock.unlock()
+                return value
+            }
+            var value: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return storage
+            }
+            func wait(until target: Int) async -> Bool {
+                for _ in 0..<200 {
+                    if value >= target { return true }
+                    try? await Task.sleep(nanoseconds: 10_000_000)
+                }
+                return value >= target
+            }
+        }
+
+        final class SkillsProbe {
+            var skillCatalogsByProfile: [String: SkillCatalog] = [:]
+            var loadingSkillsProfiles: Set<String> = []
+            var skillLoadTokens: [String: UUID] = [:]
+            var skillsGeneration = 0
+            var selectedProfile = "selected"
+            var connection = ConnectionProbe.idle
+            var hasBackendSession = true
+            var bot = BotProbe(primaryURL: URL(string: "http://test:9119")!)
+            var routeResult: BackendRouteDecision = .backend
+            var roster: RosterProbe?
+            var client: HermesClient?
+            var hasLegacyAPIKey = false
+            var recordSuccessCalls = 0
+            var recordFailureCalls = 0
+            var recordFailureDecision: BackendRouteDecision = .backend
+            var skillsAddress: URL { bot.primaryURL ?? URL(string: "hermes://test")! }
+
+            func route(_ domain: BackendDomain) -> BackendRouteDecision { routeResult }
+            func recordBackendSuccess(for domain: BackendDomain) { recordSuccessCalls += 1 }
+            func recordBackendFailure(_ error: any Error, for domain: BackendDomain) -> BackendRouteDecision {
+                recordFailureCalls += 1
+                return recordFailureDecision
+            }
+            func missingDetail(for domain: BackendDomain) -> String? { nil }
+
+        \#(loadSkills)
+        \#(loadLegacy)
+        \#(resolved)
+        \#(normalized)
+        }
+
+        let backendProbe = SkillsProbe()
+        let backend = BackendClient()
+        let backendCalls = Counter()
+        let backendGateA = Gate()
+        let backendGateB = Gate()
+        backend.handler = { _ in
+            let call = backendCalls.incrementAndGet()
+            if call == 1 {
+                await backendGateA.wait()
+                return [Skill(name: "old")]
+            }
+            await backendGateB.wait()
+            return [Skill(name: "new")]
+        }
+        backendProbe.roster = RosterProbe(backendClient: backend)
+        let backendSemaphore = DispatchSemaphore(value: 0)
+        Task {
+            let first = Task { await backendProbe.loadSkills(for: "home") }
+            let firstStarted = await backendCalls.wait(until: 1)
+            precondition(firstStarted, "first backend skills load did not start")
+            precondition(backendProbe.loadingSkillsProfiles.contains("home"))
+            backendProbe.skillCatalogsByProfile = [:]
+            backendProbe.loadingSkillsProfiles = []
+            backendProbe.skillLoadTokens = [:]
+            let second = Task { await backendProbe.loadSkills(for: "home") }
+            let secondStarted = await backendCalls.wait(until: 2)
+            precondition(secondStarted, "second backend skills load did not start")
+            precondition(backendProbe.loadingSkillsProfiles.contains("home"))
+            backendGateA.open()
+            await first.value
+            precondition(
+                backendProbe.skillCatalogsByProfile["home"] == nil,
+                "stale backend load wrote cache: \(String(describing: backendProbe.skillCatalogsByProfile))"
+            )
+            precondition(
+                backendProbe.loadingSkillsProfiles.contains("home"),
+                "stale backend load cleared the newer loading flag"
+            )
+            backendGateB.open()
+            await second.value
+            precondition(
+                backendProbe.skillCatalogsByProfile["home"]?.skills == [Skill(name: "new")],
+                "new backend skills were not kept"
+            )
+            precondition(!backendProbe.loadingSkillsProfiles.contains("home"))
+            backendSemaphore.signal()
+        }
+        backendSemaphore.wait()
+
+        let legacyProbe = SkillsProbe()
+        legacyProbe.routeResult = .legacy
+        let legacy = HermesClient()
+        let legacyCalls = Counter()
+        let legacyGateA = Gate()
+        let legacyGateB = Gate()
+        legacy.handler = {
+            let call = legacyCalls.incrementAndGet()
+            if call == 1 {
+                await legacyGateA.wait()
+                return [Skill(name: "legacy-old")]
+            }
+            await legacyGateB.wait()
+            return [Skill(name: "legacy-new")]
+        }
+        legacyProbe.client = legacy
+        let legacySemaphore = DispatchSemaphore(value: 0)
+        Task {
+            let first = Task { await legacyProbe.loadSkills(for: "legacy") }
+            let firstStarted = await legacyCalls.wait(until: 1)
+            precondition(firstStarted, "first legacy skills load did not start")
+            precondition(legacyProbe.loadingSkillsProfiles.contains("legacy"))
+            legacyProbe.skillCatalogsByProfile = [:]
+            legacyProbe.loadingSkillsProfiles = []
+            legacyProbe.skillLoadTokens = [:]
+            let second = Task { await legacyProbe.loadSkills(for: "legacy") }
+            let secondStarted = await legacyCalls.wait(until: 2)
+            precondition(secondStarted, "second legacy skills load did not start")
+            precondition(legacyProbe.loadingSkillsProfiles.contains("legacy"))
+            legacyGateA.open()
+            await first.value
+            precondition(
+                legacyProbe.skillCatalogsByProfile["legacy"] == nil,
+                "stale legacy load wrote cache: \(String(describing: legacyProbe.skillCatalogsByProfile))"
+            )
+            precondition(
+                legacyProbe.loadingSkillsProfiles.contains("legacy"),
+                "stale legacy load cleared the newer loading flag"
+            )
+            legacyGateB.open()
+            await second.value
+            precondition(
+                legacyProbe.skillCatalogsByProfile["legacy"]?.skills == [Skill(name: "legacy-new")],
+                "new legacy skills were not kept"
+            )
+            precondition(!legacyProbe.loadingSkillsProfiles.contains("legacy"))
+            legacySemaphore.signal()
+        }
+        legacySemaphore.wait()
+        print("skills load identity ok")
+        """#
+
+        let output = try AppProbe.run(program)
+        #expect(output.contains("skills load identity ok"))
+    }
+
+    @Test func connectDoesNotStartHooksAfterSocketClosesDuringRefresh() async throws {
+        let roster = try AppProbe.source("App/Model/BotRoster.swift")
+        let connect = try AppProbe.declaration(in: roster, signature: "    private func connect(generation: Int, quietly: Bool) async {")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        import os
+
+        enum BackendCredential: Equatable {
+            case sessionToken(String)
+        }
+
+        struct BackendLink: Equatable {
+            enum SignIn: Equatable { case automatic, token, password }
+            var url: URL?
+            var signIn: SignIn = .automatic
+            init(url: URL? = nil, signIn: SignIn = .automatic) {
+                self.url = url
+                self.signIn = signIn
+            }
+        }
+
+        enum HermesError: Error {
+            case keychainUnavailable
+            var errorDescription: String? { "keychain unavailable" }
+        }
+
+        enum CredentialKind { case backendCredential }
+
+        struct Bot {
+            var backend: BackendLink?
+        }
+
+        final class BotStore {
+            func foundNone(_ kind: CredentialKind, for bot: Bot) -> Bool { true }
+        }
+
+        final class GatewaySocket {
+            var replayEpoch: String? {
+                get async { "epoch" }
+            }
+            func close() async {}
+            func keepOpenWhile(_ check: @escaping () async -> Bool) async {
+                _ = await check()
+            }
+        }
+
+        struct BackendCheck {}
+
+        enum BotModeStop: Equatable {
+            case refused
+            static func after(_ check: BackendCheck, signInRefused: Bool, tokenNotFound: Bool) -> BotModeStop? {
+                nil
+            }
+        }
+
+        actor BackendClient {
+            enum Failure: Error, Equatable {
+                case signInRequired
+                case tokenNotFound
+                case other
+            }
+
+            var credential: BackendCredential?
+            var isRefused = false
+            private let socket: GatewaySocket
+
+            init(credential: BackendCredential?, socket: GatewaySocket) {
+                self.credential = credential
+                self.socket = socket
+            }
+
+            func discoverSessionToken() async throws -> String { "token" }
+            func connectGatewaySocket() async throws -> GatewaySocket { socket }
+            func check() async throws -> BackendCheck { BackendCheck() }
+        }
+
+        final class Activity {
+            func rosterConnected() {}
+        }
+
+        final class Hook {
+            var connectedCalls = 0
+            func connected() { connectedCalls += 1 }
+        }
+
+        final class WidgetsHook {
+            var socketConnectedCalls = 0
+            func socketConnected() { socketConnectedCalls += 1 }
+        }
+
+        final class GroupRooms {
+            var connectedCalls = 0
+            func connected() { connectedCalls += 1 }
+        }
+
+        final class ConversationModel {
+            func botChatReconnected() {}
+            func reconnectedOutOfSight() {}
+        }
+
+        struct WorkspaceConnection {
+            var isFailed = false
+        }
+
+        final class Workspace {
+            var bot = Bot(backend: BackendLink(url: URL(string: "http://workspace.test")!))
+            let activity = Activity()
+            let projects = Hook()
+            let unread = Hook()
+            let plugins = Hook()
+            let setup = Hook()
+            let widgets = WidgetsHook()
+            var connection = WorkspaceConnection()
+            var currentConversation: ConversationModel?
+
+            func gatewayAnswers() async -> Bool { false }
+            func refreshSessions() async {}
+            func connect(quietly: Bool) async {}
+        }
+
+        enum ConnectionLog {
+            static let logger = Logger(subsystem: "probe", category: "probe")
+        }
+
+        enum LaunchTrace {
+            static func mark(_ title: String) {}
+        }
+
+        final class RosterProbe {
+            enum State: Equatable {
+                case idle
+                case connecting
+                case online(version: String?)
+                case signInRequired(String?)
+                case failed(String)
+
+                var isOnline: Bool {
+                    if case .online = self { true } else { false }
+                }
+                var isFailed: Bool {
+                    if case .failed = self { true } else { false }
+                }
+            }
+
+            var state: State = .idle
+            var link = BackendLink()
+            var client: BackendClient
+            let botID = UUID()
+            let store = BotStore()
+            var workspace: Workspace?
+            var socket: GatewaySocket?
+            var connectGeneration = 1
+            var isTornDown = false
+            var isInBackground = false
+            var isPaused = false
+            var version: String?
+            var versionEpoch: String?
+            var connectStartedAt: Date?
+            var connectedAt: Date?
+            var droppedAt: Date?
+            var reconnectTask: Task<Void, Never>?
+            var allConversations: [ConversationModel] = []
+            let groupRooms = GroupRooms()
+            var pollStarted = 0
+            var refreshCalls = 0
+            var refreshAction: (() async -> Void)?
+
+            init(client: BackendClient) {
+                self.client = client
+            }
+
+            private func savedCredential() -> BackendCredential? { nil }
+            private static func makeClient(botID: UUID, link: BackendLink, credential: BackendCredential, store: BotStore) -> BackendClient {
+                fatalError("unused")
+            }
+            private func watchForStartingHermes(generation: Int) {}
+            private func endStartingWatch() {}
+            private func socketStalled(_ socket: GatewaySocket) async {}
+            private func readVersion(generation: Int, epoch: String?) {}
+            private func resumeConnectedWaiters() {}
+            private func endPause() {}
+            private func startPump(_ socket: GatewaySocket) {}
+            private func startPolling() { pollStarted += 1 }
+            private func stopTrying(_ stop: BotModeStop) {}
+            private func backendAsksForSignIn() async -> Bool { false }
+            private func handleConnectFailure(_ error: any Error) {}
+            private static func mayNeedPassword(_ error: any Error) -> Bool { false }
+            private static func mayBeWrongServer(_ error: any Error) -> Bool { false }
+            private func refresh() async {
+                refreshCalls += 1
+                await refreshAction?()
+            }
+
+        \#(connect)
+            func runConnect(generation: Int) async {
+                await connect(generation: generation, quietly: false)
+            }
+        }
+
+        let socket = GatewaySocket()
+        let client = BackendClient(credential: .sessionToken("token"), socket: socket)
+        let probe = RosterProbe(client: client)
+        let workspace = Workspace()
+        probe.workspace = workspace
+        probe.refreshAction = {
+            probe.socket = nil
+            probe.state = .connecting
+        }
+        let semaphore = DispatchSemaphore(value: 0)
+        Task {
+            await probe.runConnect(generation: 1)
+            semaphore.signal()
+        }
+        semaphore.wait()
+        precondition(probe.refreshCalls == 1)
+        precondition(probe.pollStarted == 0, "polling started after the socket closed")
+        precondition(workspace.projects.connectedCalls == 0, "projects hook ran after the socket closed")
+        precondition(workspace.unread.connectedCalls == 0, "unread hook ran after the socket closed")
+        precondition(workspace.plugins.connectedCalls == 0, "plugins hook ran after the socket closed")
+        precondition(workspace.setup.connectedCalls == 0, "setup hook ran after the socket closed")
+        precondition(workspace.widgets.socketConnectedCalls == 0, "widgets hook ran after the socket closed")
+        precondition(probe.groupRooms.connectedCalls == 0, "group rooms hook ran after the socket closed")
+        print("connect socket identity ok")
+        """#
+
+        let output = try AppProbe.run(program)
+        #expect(output.contains("connect socket identity ok"))
+    }
+}

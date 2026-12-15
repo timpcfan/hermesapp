@@ -302,7 +302,7 @@ struct ModelPickerView: View {
                                 .padding(.vertical, 4)
                         }
                     }
-                    if options == nil, let error = workspace.modelOptionsError, !conversation.runsInAnotherProfile {
+                    if options == nil, let error = workspace.modelOptionsError(for: conversation.modelProfile) {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(error).font(.caption).foregroundStyle(Theme.secondaryText)
                             Button("Try Again") { Task { await refresh() } }
@@ -494,7 +494,7 @@ struct ModelPickerView: View {
                         Text("Hermes on \(workspace.bot.name) has no key for these. Or add one there with `hermes model`.")
                     }
                 }
-                if options == nil, let error = workspace.modelOptionsError, !conversation.runsInAnotherProfile {
+                if options == nil, let error = workspace.modelOptionsError(for: conversation.modelProfile) {
                     Section {
                         Text(error).foregroundStyle(Theme.secondaryText)
                         Button("Try Again") { Task { await refresh() } }
