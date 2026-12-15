@@ -123,7 +123,7 @@ nonisolated enum MarkdownCache {
     }()
 
     #if os(iOS)
-    nonisolated(unsafe) private static let memoryObserver: NSObjectProtocol? = NotificationCenter.default.addObserver(
+    nonisolated(unsafe) private static let memoryObserver: (any NSObjectProtocol)? = NotificationCenter.default.addObserver(
         forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
     ) { _ in
         MarkdownCache.clearStreams()
