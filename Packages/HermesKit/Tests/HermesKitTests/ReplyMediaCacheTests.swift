@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import HermesKit
@@ -154,5 +155,43 @@ struct ReplyMediaCacheTests {
         #expect(gate.accepts(newTicket))
         #expect(presentation.value(for: newKey) == "new")
         #expect(presentation.value(for: oldKey) == nil)
+    }
+}
+
+@Suite("Reply media cache budget")
+struct ReplyMediaCacheBudgetTests {
+    private func image(width: Int, height: Int) -> CGImage {
+        let context = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        return context.makeImage()!
+    }
+
+    @Test func entryCostCountsDecodedPixels() {
+        let pixels = image(width: 12, height: 7)
+        let entry = ReplyMediaCache.Entry(image: pixels, duration: nil)
+        #expect(entry.cost == pixels.bytesPerRow * pixels.height)
+        #expect(entry.cost >= 12 * 7 * 4)
+        let poster = ReplyMediaCache.Entry(image: nil, duration: 5)
+        #expect(poster.cost > 0)
+    }
+
+    @Test func cacheBudgetIsCountedInDecodedPixels() {
+        #expect(ReplyMediaCache.countLimit == 60)
+        #expect(ReplyMediaCache.totalCostLimit == 64 * 1024 * 1024)
+        let pixels = image(width: 100, height: 100)
+        let entry = ReplyMediaCache.Entry(image: pixels, duration: nil)
+        let cache = ReplyMediaCache.makeEntries(countLimit: 60, totalCostLimit: entry.cost * 2)
+        #expect(cache.countLimit == 60)
+        #expect(cache.totalCostLimit == entry.cost * 2)
+        let source = ReplyMediaCacheKey(
+            gateway: ReplyMediaGateway(id: UUID(), endpoint: URL(string: "https://gateway-a.example:9119")!),
+            profile: "research",
+            path: "/srv/files/chart.png",
+            kind: .picture,
+            scale: 3
+        )
+        ReplyMediaCache.keep(entry, for: source, in: cache)
+        #expect(cache.object(forKey: source.cacheKey as NSString) != nil)
     }
 }

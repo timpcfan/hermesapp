@@ -56,25 +56,39 @@ public enum ReplyMediaCache {
     public final class Entry: @unchecked Sendable {
         public let image: CGImage?
         public let duration: Double?
+        /// The decoded picture's pixels, as the cache budgets them.
+        public let cost: Int
 
         public init(image: CGImage?, duration: Double?) {
             self.image = image
             self.duration = duration
+            cost = image.map { max(1, $0.bytesPerRow * $0.height) } ?? 1
         }
     }
 
-    nonisolated(unsafe) private static let entries: NSCache<NSString, Entry> = {
+    /// Decoded pixels: 64 MB, at most 60 entries (a 1440 px picture is about 8 MB of pixels).
+    public static let countLimit = 60
+    public static let totalCostLimit = 64 * 1024 * 1024
+
+    nonisolated(unsafe) private static let entries = makeEntries(countLimit: countLimit, totalCostLimit: totalCostLimit)
+
+    static func makeEntries(countLimit: Int, totalCostLimit: Int) -> NSCache<NSString, Entry> {
         let cache = NSCache<NSString, Entry>()
-        cache.countLimit = 60
+        cache.countLimit = countLimit
+        cache.totalCostLimit = totalCostLimit
         return cache
-    }()
+    }
 
     public static func entry(_ key: ReplyMediaCacheKey) -> Entry? {
         entries.object(forKey: key.cacheKey as NSString)
     }
 
     public static func keep(_ entry: Entry, for key: ReplyMediaCacheKey) {
-        entries.setObject(entry, forKey: key.cacheKey as NSString)
+        keep(entry, for: key, in: entries)
+    }
+
+    static func keep(_ entry: Entry, for key: ReplyMediaCacheKey, in cache: NSCache<NSString, Entry>) {
+        cache.setObject(entry, forKey: key.cacheKey as NSString, cost: entry.cost)
     }
 
     /// Cards' sizes, so a card scrolled back into view doesn't ask the gateway again.

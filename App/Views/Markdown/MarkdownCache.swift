@@ -230,8 +230,8 @@ nonisolated enum MarkdownCache {
         return cache
     }()
 
-    /// A finished reply with files, split where its files and widgets are (`ReplySplitter`),
-    /// once: not on every redraw nor every scroll back into view (`docs/chat.md` §3a).
+    /// A finished reply, split where its files and widgets are (`ReplySplitter`), once: not on
+    /// every redraw nor every scroll back into view (`docs/chat.md` §3a).
     static func segments(for text: String, inlineWidgets: Bool, typedAsText: Bool, attachments: [ReplyAttachment]) -> [ReplySegment] {
         let files = attachments.map(\.path).joined(separator: "\u{0}")
         let key = digest("\(inlineWidgets ? 1 : 0)\(typedAsText ? 1 : 0)", files, text)
@@ -242,26 +242,63 @@ nonisolated enum MarkdownCache {
         return split
     }
 
+    /// One reply for `prewarm`: a finished one is split into its Markdown pieces and kept, a
+    /// streaming one is parsed as it stands.
+    struct Prewarm: Sendable {
+        var text: String
+        var attachments: [ReplyAttachment] = []
+        var finished = true
+        var inlineWidgets = false
+        var typedAsText = false
+
+        init(text: String, attachments: [ReplyAttachment] = [], finished: Bool = true,
+             inlineWidgets: Bool = false, typedAsText: Bool = false) {
+            self.text = text
+            self.attachments = attachments
+            self.finished = finished
+            self.inlineWidgets = inlineWidgets
+            self.typedAsText = typedAsText
+        }
+    }
+
     /// Parses these texts (and tokenizes their code) off the main thread.
     static func prewarm(_ texts: [String]) async {
-        guard !texts.isEmpty else { return }
+        await prewarm(texts.map { Prewarm(text: $0, finished: false) })
+    }
+
+    /// Splits finished replies into their Markdown pieces and parses them (and their code) off
+    /// the main thread. The split itself is done here too, so a reply with widgets, pages or
+    /// files is not split on the main thread when it draws.
+    static func prewarm(_ replies: [Prewarm]) async {
+        guard !replies.isEmpty else { return }
         await Task.detached(priority: .userInitiated) {
-            for text in texts {
-                for block in document(for: text).blocks {
-                    if case .codeBlock(let language, let code) = block {
-                        // The highlighted text itself, not only its tokens: building it run by run
-                        // on the main thread cost tens of milliseconds per long block as it drew.
-                        // Keyed by what the block shows, as `CodeBlockView` asks for it.
-                        _ = highlighted(CodeBlockLayout.shown(code).text, language: language, build: CodeBlockView.attributed)
-                    }
+            for reply in replies {
+                if reply.finished {
+                    let text = ArtifactDetector.liftingArtifacts(from: reply.text).text
+                    let segments = segments(for: text, inlineWidgets: reply.inlineWidgets,
+                                            typedAsText: reply.typedAsText, attachments: reply.attachments)
+                    for case .markdown(let markdown) in segments { warm(markdown) }
+                } else {
+                    warm(reply.text)
                 }
-                #if os(macOS)
-                // The reply as one text, as the transcript draws a finished reply: at the message
-                // size (the compact size is a Bot's delivery, which is never prewarmed), on the
-                // screen replies last drew on. iPhone and iPad build it only for a long press.
-                _ = reply(for: text, compact: false, scale: shownScale.withLock { $0 })
-                #endif
             }
         }.value
+    }
+
+    private static func warm(_ text: String) {
+        for block in document(for: text).blocks {
+            if case .codeBlock(let language, let code) = block {
+                // The highlighted text itself, not only its tokens: building it run by run
+                // on the main thread cost tens of milliseconds per long block as it drew.
+                // Keyed by what the block shows, as `CodeBlockView` asks for it.
+                _ = highlighted(CodeBlockLayout.shown(code).text, language: language, build: CodeBlockView.attributed)
+            }
+        }
+        #if os(macOS)
+        // The reply as one text, as the transcript draws a finished reply: at the message
+        // size (the compact size is a Bot's delivery, which is never prewarmed), on the
+        // screen replies last drew on. iPhone and iPad build it only for a long press.
+        _ = reply(for: text, compact: false, scale: shownScale.withLock { $0 })
+        #endif
     }
 }

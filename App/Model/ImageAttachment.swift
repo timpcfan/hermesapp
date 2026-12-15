@@ -17,6 +17,17 @@ struct ImageAttachment: Identifiable, Hashable {
         self.preview = preview
     }
 
+    /// An attachment whose picture was decoded off the main thread.
+    init(id: UUID, jpegData: Data, decoded image: CGImage) {
+        self.id = id
+        self.jpegData = jpegData
+        #if os(macOS)
+        preview = NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
+        #else
+        preview = UIImage(cgImage: image)
+        #endif
+    }
+
     static func == (lhs: ImageAttachment, rhs: ImageAttachment) -> Bool { lhs.id == rhs.id }
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 
@@ -33,7 +44,29 @@ struct ImageAttachment: Identifiable, Hashable {
         let jpeg = await Task.detached(priority: .userInitiated) {
             Self.normalizedJPEG(from: data)
         }.value
-        return jpeg.flatMap { ImageAttachment(jpegData: $0) }
+        guard let jpeg else { return nil }
+        return await stored(jpegData: jpeg, id: UUID())
+    }
+
+    /// Decodes a stored JPEG off the main thread, then wraps its pixels on this actor.
+    static func stored(jpegData: Data, id: UUID) async -> ImageAttachment? {
+        guard let image = await Task.detached(priority: .userInitiated) {
+            Self.decodedImage(from: jpegData)
+        }.value else { return nil }
+        return ImageAttachment(id: id, jpegData: jpegData, decoded: image)
+    }
+
+    /// A stored JPEG's pixels, already at most `maxPixelSize` on its longest edge.
+    nonisolated static func decodedImage(from data: Data) -> CGImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+        else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 
     nonisolated static func normalizedJPEG(from data: Data) -> Data? {
@@ -100,13 +133,13 @@ final class SentImageStore {
         }
     }
 
-    /// Images for the `occurrence`-th user message with this text in the conversation.
-    func images(conversation: String, text: String, occurrence: Int) -> [ImageAttachment] {
+    /// Images for the `occurrence`-th user message with this text that are in memory already.
+    /// Stored files are read and decoded off the main thread (`read`, `slots`) before the rows
+    /// are built (`preloadImages`).
+    func readyImages(conversation: String, text: String, occurrence: Int) -> [ImageAttachment] {
         slots(conversation: conversation, text: text, occurrence: occurrence).compactMap { slot in
-            switch slot {
-            case .ready(let image): image
-            case .file(let id, let url): (try? Data(contentsOf: url)).flatMap { ImageAttachment(jpegData: $0, id: id) }
-            }
+            if case .ready(let image) = slot { return image }
+            return nil
         }
     }
 

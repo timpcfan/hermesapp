@@ -31,9 +31,9 @@ struct ReplyBody: View, Equatable {
     var owner = ""
 
     var body: some View {
-        // A finished reply with files is split once and kept, with its parsed Markdown
-        // (`MarkdownCache`); one without any is told so by a scan of its bytes, as before.
-        let segments = caches && !streaming && !attachments.isEmpty
+        // A finished reply is split once and kept, with its parsed Markdown (`MarkdownCache`);
+        // a streaming one is scanned as it grows.
+        let segments = caches && !streaming
             ? MarkdownCache.segments(for: text, inlineWidgets: inlineWidgets, typedAsText: typedAsText, attachments: attachments)
             : ReplySplitter.split(text, inlineWidgets: inlineWidgets, streaming: streaming, typedAsText: typedAsText, attachments: attachments)
         if segments.count == 1, case .markdown(let markdown) = segments[0] {

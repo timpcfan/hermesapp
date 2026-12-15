@@ -93,11 +93,26 @@ public enum VoiceReplies {
 
     /// The ids of the replies that get the strip: each reply after a voice message (until the
     /// person writes again), or every reply, or none.
-    public static func turns(in items: [TranscriptItem], setting: Setting) -> Set<String> {
+    /// - Parameter first: only replies from here on are returned. The nearest person message
+    ///   above the window still decides whether they answer a voice message.
+    /// - Parameter end: exclusive end of the window.
+    public static func turns(in items: [TranscriptItem], from first: Int = 0, to end: Int? = nil,
+                             setting: Setting) -> Set<String> {
         guard setting != .never else { return [] }
+        let start = min(max(0, first), items.count)
+        let upper = min(max(start, end ?? items.count), items.count)
+        guard start < upper else { return [] }
         var answering = setting == .always
+        if setting == .whenISpeak {
+            for item in items[..<start].reversed() {
+                if case .user(let entry) = item, entry.isFromPerson, !entry.isSteer {
+                    answering = entry.voicePath != nil
+                    break
+                }
+            }
+        }
         var turns: Set<String> = []
-        for item in items {
+        for item in items[start..<upper] {
             switch item {
             case .user(let entry) where entry.isFromPerson && !entry.isSteer:
                 answering = setting == .always || entry.voicePath != nil

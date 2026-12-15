@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import HermesKit
 import Observation
@@ -194,6 +195,11 @@ final class ConversationModel: Identifiable {
     /// transcript reloads. An answered question goes into its turn's reply instead
     /// (`QuestionPlacement`), until the stored one takes its place.
     @ObservationIgnored private var localItems: [(after: String?, item: TranscriptItem)] = []
+    /// The `delegate_task` calls the rows and the running turn claim, read by
+    /// `TranscriptView.unclaimedTeams`: worked out when the rows are built or a delegation
+    /// starts, not on every redraw of the transcript.
+    @ObservationIgnored private(set) var teamClaims: Set<String> = []
+    @ObservationIgnored private var teamClaimIndex = TeamClaims()
     /// Receipts from the running turn: shown between its message and its reply.
     private var turnReceipts: [TranscriptItem] = []
     /// Receipts from a turn held on screen (`heldOver`) before Hermes stored its message: they
@@ -1489,7 +1495,11 @@ final class ConversationModel: Identifiable {
         let runningID = working ? live?.turn.id : nil
         if runningID != liveTurnID { liveTurnID = runningID }
         let outline = live?.turn.outline
-        if outline != liveOutline { liveOutline = outline }
+        if outline != liveOutline {
+            liveOutline = outline
+            teamClaimIndex.setLive(outline)
+            publishTeamClaims()
+        }
         let plan = live?.turn.plan ?? []
         if plan != livePlan { livePlan = plan }
     }
@@ -1645,28 +1655,68 @@ final class ConversationModel: Identifiable {
 
     /// The newest page from the gateway, put after the earlier rows already held (when they
     /// meet; otherwise the page alone, with earlier rows still to fetch). A page that changes
-    /// nothing leaves the transcript as it is: no rebuild, no redraw.
-    private func apply(_ transcript: SessionTranscript) {
-        guard let merged = merge(transcript) else { return }
-        rebuild(from: merged)
+    /// nothing leaves the transcript as it is: no rebuild, no redraw. Returns false when the
+    /// task was cancelled before the page was adopted.
+    private func apply(_ transcript: SessionTranscript) async -> Bool {
+        guard !Task.isCancelled else { return false }
+        var page = fold(transcript)
+        guard page.changed else {
+            commitPage(transcript, page)
+            return true
+        }
+        var built: [TranscriptItem] = []
+        while true {
+            let generation = rowsGeneration
+            built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
+            await preloadImages(for: built)
+            guard !Task.isCancelled else { return false }
+            if generation == rowsGeneration { break }
+            // A page came, or a turn settled, while these rows were folded: fold the page onto
+            // what's held now rather than put the older rows back.
+            page = fold(transcript)
+            guard page.changed else {
+                commitPage(transcript, page)
+                return true
+            }
+        }
+        commitPage(transcript, page)
+        rebuild(from: page.messages, built: built)
         saveCache()
+        return true
     }
 
-    /// The page put together with the rows held (see `apply`); `nil` when nothing changed.
-    private func merge(_ transcript: SessionTranscript) -> [SessionMessage]? {
-        lastFetchedAt = .now
-        if transcript.sessionID != sessionID {
-            sessionID = transcript.sessionID
-        }
+    /// A transcript page folded onto the rows held, before the chat adopts it.
+    private struct FoldedPage {
+        var messages: [SessionMessage]
+        var hasEarlier: Bool
+        var changed: Bool
+    }
+
+    private func fold(_ transcript: SessionTranscript) -> FoldedPage {
         var merged = transcript.messages
         var earlier = transcript.hasEarlier
         if transcript.hasEarlier, let first = transcript.messages.first?.id, let newest = rawMessages.last?.id, first <= newest {
             merged = transcript.appending(toEarlier: rawMessages)
             earlier = hasEarlierMessages
         }
-        if earlier != hasEarlierMessages { hasEarlierMessages = earlier }
-        if merged == rawMessages, !items.isEmpty, turnReceipts.isEmpty { return nil }
-        return merged
+        let changed = merged != rawMessages || items.isEmpty || !turnReceipts.isEmpty
+        return FoldedPage(messages: merged, hasEarlier: earlier, changed: changed)
+    }
+
+    /// Adopts a page's metadata once its rows are the ones kept.
+    private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage) {
+        lastFetchedAt = .now
+        if transcript.sessionID != sessionID {
+            sessionID = transcript.sessionID
+        }
+        if page.hasEarlier != hasEarlierMessages { hasEarlierMessages = page.hasEarlier }
+    }
+
+    /// The page put together with the rows held (see `apply`); `nil` when nothing changed.
+    private func merge(_ transcript: SessionTranscript) -> [SessionMessage]? {
+        let page = fold(transcript)
+        commitPage(transcript, page)
+        return page.changed ? page.messages : nil
     }
 
     /// `apply` for a transcript being opened: the rows are folded into turns and the newest
@@ -1715,20 +1765,26 @@ final class ConversationModel: Identifiable {
         return built
     }
 
-    /// The replies' text in these rows as they're drawn (a finished one without its artifacts),
-    /// for `MarkdownCache.prewarm`.
-    static func answers(in items: some Sequence<TranscriptItem>) -> [String] {
-        items.flatMap { item -> [String] in
-            guard case .assistant(let turn) = item, !turn.answer.isEmpty else { return [] }
-            let text = turn.isWorking ? turn.answer : ArtifactDetector.liftingArtifacts(from: turn.answer).text
-            guard !turn.isWorking, !turn.attachments.isEmpty else { return [text] }
-            // A reply with files is drawn as the Markdown between them (`ReplyBody`): those are
-            // the texts to parse, and the split is kept for when it draws.
-            return MarkdownCache.segments(for: text, inlineWidgets: WidgetSettings.rendersInlineBlocks, typedAsText: false,
-                                          attachments: turn.attachments).compactMap { segment in
-                if case .markdown(let markdown) = segment { markdown } else { nil }
+    /// The replies in these rows as they're drawn (a finished one without its artifacts), for
+    /// `MarkdownCache.prewarm`.
+    static func answers(in items: some Sequence<TranscriptItem>) -> [MarkdownCache.Prewarm] {
+        items.compactMap { item -> MarkdownCache.Prewarm? in
+            guard case .assistant(let turn) = item, !turn.answer.isEmpty else { return nil }
+            if turn.isWorking {
+                return MarkdownCache.Prewarm(text: turn.answer, finished: false, inlineWidgets: WidgetSettings.rendersInlineBlocks)
             }
+            return MarkdownCache.Prewarm(
+                text: turn.answer,
+                attachments: turn.attachments,
+                finished: true,
+                inlineWidgets: WidgetSettings.rendersInlineBlocks,
+                typedAsText: false)
         }
+    }
+
+    private func publishTeamClaims() {
+        let all = teamClaimIndex.all
+        if all != teamClaims { teamClaims = all }
     }
 
     /// Builds `items` from stored rows (or takes them `built` already).
@@ -1778,6 +1834,9 @@ final class ConversationModel: Identifiable {
             merged = TurnPlacement.place(held.shown, userRowID: held.persisted?.userRowID, after: held.after, in: merged, messages: messages)
         }
         items = merged + heldReceipts
+        teamClaimIndex.setStored(items)
+        teamClaimIndex.setLive(liveOutline)
+        publishTeamClaims()
         applyOverlays()
         if let stored = heldOver, held == nil {
             heldOver = nil
@@ -2350,8 +2409,8 @@ final class ConversationModel: Identifiable {
         }
     }
 
-    /// The images `resolveImages` would read for these rows, read off the main thread first, so
-    /// building the rows finds them in memory. (Rows aren't redrawn for images that arrive later.)
+    /// The images for these rows, read and decoded off the main thread first, so building the
+    /// rows finds them in memory. (Rows aren't redrawn for images that arrive later.)
     private func preloadImages(for items: [TranscriptItem]) async {
         guard let store = workspace?.imageStore, let key = stableKey else { return }
         var wanted: [(entryID: String, slots: [SentImageStore.Slot])] = []
@@ -2364,24 +2423,42 @@ final class ConversationModel: Identifiable {
             let slots = store.slots(conversation: key, text: entry.text, occurrence: occurrence)
             if !slots.isEmpty { wanted.append((entry.id, slots)) }
         }
+        guard !wanted.isEmpty else { return }
         let files = wanted.flatMap(\.slots).compactMap { slot -> URL? in
             if case .file(_, let url) = slot { url } else { nil }
         }
-        guard !files.isEmpty else { return }
-        let contents = await SentImageStore.read(files)
+        let contents: [URL: Data]
+        if files.isEmpty {
+            contents = [:]
+        } else {
+            contents = await SentImageStore.read(files)
+            guard !Task.isCancelled else { return }
+        }
+        let decoded: [URL: CGImage]
+        if contents.isEmpty {
+            decoded = [:]
+        } else {
+            decoded = await Task.detached(priority: .userInitiated) { () -> [URL: CGImage] in
+                contents.compactMapValues { ImageAttachment.decodedImage(from: $0) }
+            }.value
+            guard !Task.isCancelled else { return }
+        }
         for (entryID, slots) in wanted where userImages[entryID] == nil {
             let images = slots.compactMap { slot -> ImageAttachment? in
                 switch slot {
                 case .ready(let image): image
-                case .file(let id, let url): contents[url].flatMap { ImageAttachment(jpegData: $0, id: id) }
+                case .file(let id, let url):
+                    guard let data = contents[url], let pixels = decoded[url] else { return nil }
+                    return ImageAttachment(id: id, jpegData: data, decoded: pixels)
                 }
             }
             if !images.isEmpty { userImages[entryID] = images }
         }
     }
 
-    /// Re-attaches locally kept images to user messages the server stored with photo lines
-    /// (`@image:` paths and `[screenshot]` placeholders, ``StoredImages``).
+    /// Re-attaches locally kept images that are already in memory to user messages the server
+    /// stored with photo lines (`@image:` paths and `[screenshot]` placeholders,
+    /// ``StoredImages``).
     private func resolveImages(in items: [TranscriptItem]) {
         guard let store = workspace?.imageStore, let key = stableKey else { return }
         var occurrences: [String: Int] = [:]
@@ -2390,7 +2467,7 @@ final class ConversationModel: Identifiable {
             let occurrence = occurrences[entry.text, default: 0]
             occurrences[entry.text] = occurrence + 1
             if userImages[entry.id] == nil {
-                let images = store.images(conversation: key, text: entry.text, occurrence: occurrence)
+                let images = store.readyImages(conversation: key, text: entry.text, occurrence: occurrence)
                 if !images.isEmpty { userImages[entry.id] = images }
             }
         }
@@ -5040,7 +5117,9 @@ final class ConversationModel: Identifiable {
                     if generation == rowsGeneration {
                         prepared = (merged, items)
                     } else if let remerged = merge(fetched) {
-                        prepared = (remerged, await Self.prepare(remerged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil))
+                        let rebuilt = await Self.prepare(remerged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+                        await preloadImages(for: rebuilt)
+                        prepared = (remerged, rebuilt)
                     }
                 }
                 break
@@ -6385,8 +6464,9 @@ extension ConversationModel {
         let headline = result["summary"]?["headline"]?.stringValue ?? String(localized: "Compacted the conversation.")
         live = nil
         if let botName, let stored = sessionID, let transcript = try? await roster.transcript(storedSessionID: stored, profile: botName) {
-            apply(transcript)
+            guard await apply(transcript) else { return }
         }
+        guard !Task.isCancelled else { return }
         let note = wasReset
             ? String(localized: "Bot Chats are one continuous conversation, so this one was compacted instead. \(headline)")
             : headline

@@ -15,12 +15,15 @@ public enum TranscriptSeparators {
     ///   its history). A chat started here gets none until a gap, so none appears above it later.
     /// - Parameter first: only rows from here on (the ones shown) get lines, so a streamed token
     ///   doesn't walk the whole history. The nearest dated row above the window still counts.
-    public static func marks(in rows: [TranscriptItem], from first: Int = 0,
+    /// - Parameter end: exclusive end of the window; rows at or after it get no lines.
+    public static func marks(in rows: [TranscriptItem], from first: Int = 0, to end: Int? = nil,
                              datesOpening: Bool, calendar: Calendar = .current) -> [String: TranscriptSeparator] {
         var result: [String: TranscriptSeparator] = [:]
+        let start = min(max(0, first), rows.count)
+        let upper = min(max(start, end ?? rows.count), rows.count)
         // The nearest dated row above the window decides the first shown row's line.
-        var previous: Date? = rows[..<min(first, rows.count)].reversed().lazy.compactMap(Self.date(of:)).first
-        for row in rows[min(first, rows.count)...] {
+        var previous: Date? = rows[..<start].reversed().lazy.compactMap(Self.date(of:)).first
+        for row in rows[start..<upper] {
             guard let date = Self.date(of: row) else { continue }
             if let previous {
                 if !calendar.isDate(date, inSameDayAs: previous) {

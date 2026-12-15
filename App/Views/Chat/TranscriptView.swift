@@ -187,15 +187,18 @@ struct TranscriptView: View {
     }
 
     /// The replies since the person's last message: the newest, and those its pages' messages
-    /// brought, which show no message of their own (`docs/chat.md` §3c).
-    static func livePageReplies(in rows: [TranscriptItem]) -> Set<String> {
+    /// brought, which show no message of their own (`docs/chat.md` §3c). Only replies in the
+    /// shown window are returned.
+    static func livePageReplies(in rows: [TranscriptItem], from first: Int, to end: Int) -> Set<String> {
+        let start = min(max(0, first), rows.count)
+        let upper = min(max(start, end), rows.count)
+        guard start < upper else { return [] }
+        let lastUser = rows.lastIndex { if case .user = $0 { true } else { false } }
+        let lower = lastUser.map { max(start, $0 + 1) } ?? start
+        guard lower < upper else { return [] }
         var replies: Set<String> = []
-        for row in rows.reversed() {
-            switch row {
-            case .assistant(let turn): replies.insert(turn.id)
-            case .user: return replies
-            default: continue
-            }
+        for row in rows[lower..<upper] {
+            if case .assistant(let turn) = row { replies.insert(turn.id) }
         }
         return replies
     }
@@ -212,19 +215,21 @@ struct TranscriptView: View {
         let all = conversation.listRows
         let first = firstShownIndex(in: all)
         let end = windowEnd(in: all, from: first)
+        let window = all[first..<end]
         let reachesEnd = end == all.count
-        let separators = TranscriptSeparators.marks(in: all, from: first, datesOpening: conversation.openedWithHistory)
-        let rows = all[first..<end].map { DisplayRow(key: conversation.displayID(for: $0), item: $0) }
+        let separators = TranscriptSeparators.marks(in: all, from: first, to: end, datesOpening: conversation.openedWithHistory)
+        let rows = window.map { DisplayRow(key: conversation.displayID(for: $0), item: $0) }
         // Calls that ended fold into their card (`callSummary`, `docs/voice.md` §4.3).
         let calls = TalkCenter.shared.records(for: conversation.sessionID)
-        let folds = CallFolding.folds(Array(all[first..<end]), spans: calls.map { .init(id: $0.id, start: $0.startedAt, end: $0.endedAt) })
-        let unclaimed = Self.unclaimedTeams(in: all, store: conversation.helpers)
+        let folds = CallFolding.folds(Array(window), spans: calls.map { .init(id: $0.id, start: $0.startedAt, end: $0.endedAt) })
+        let unclaimed = Self.unclaimedTeams(in: all, from: first, to: end, claimed: conversation.teamClaims, store: conversation.helpers)
         // Replies to a voice message open with the Bot's voice (`docs/voice.md` §2).
-        let spokenReplies = VoiceReplies.turns(in: all, setting: VoiceReplies.Setting(rawValue: voiceReplies) ?? .whenISpeak)
+        let spokenReplies = VoiceReplies.turns(in: all, from: first, to: end,
+                                               setting: VoiceReplies.Setting(rawValue: voiceReplies) ?? .whenISpeak)
         let latestReply = all.last { if case .assistant = $0 { true } else { false } }?.id
-        let livePages = Self.livePageReplies(in: all)
+        let livePages = Self.livePageReplies(in: all, from: first, to: end)
         // A reply to a routine's or a script's delivery, or to another Bot, says so (`docs/chat.md` §2a).
-        let deliveryReplies = Delivery.answering(in: all)
+        let deliveryReplies = Delivery.answering(in: all, from: first, to: end)
         ScrollView {
             VStack(alignment: .leading, spacing: Self.rowSpacing) {
                 if showsLoadingRow(first: first) {
@@ -1517,22 +1522,18 @@ struct TranscriptView: View {
     }
 
     /// Helper teams no `delegate_task` in the chat claims (seen before the call returned, or a chat
-    /// opened mid-run), for the latest reply. Reads only the store's team list, which changes when
-    /// a team comes or goes, not on every helper event.
-    static func unclaimedTeams(in rows: [TranscriptItem], store: HelperStore) -> (turnID: String?, teams: [String]) {
+    /// opened mid-run), for the latest reply. Only the window showing the latest reply needs them.
+    /// The claims are kept by `ConversationModel` when it builds the rows; the store's team list
+    /// changes only when a team comes or goes, not on every helper event.
+    static func unclaimedTeams(in rows: [TranscriptItem], from first: Int = 0, to end: Int? = nil,
+                               claimed: Set<String>, store: HelperStore) -> (turnID: String?, teams: [String]) {
         guard !store.teamKeys.isEmpty else { return (nil, []) }
-        var claimed = Set<String>()
-        var latest: String?
-        for item in rows {
-            guard case .assistant(let turn) = item else { continue }
-            latest = turn.id
-            for step in turn.steps {
-                guard case .tool(let tool) = step, tool.name == "delegate_task" else { continue }
-                if let call = tool.callID { claimed.insert(call) }
-                if let stored = StoredDelegation(tool: tool) { claimed.insert(stored.delegationID) }
-            }
-        }
-        return (latest, store.unanchoredTeamIDs(claimed: claimed))
+        let start = min(max(0, first), rows.count)
+        let upper = min(max(start, end ?? rows.count), rows.count)
+        guard let latestIndex = rows.lastIndex(where: { if case .assistant = $0 { true } else { false } }),
+              latestIndex >= start, latestIndex < upper,
+              case .assistant(let latestTurn) = rows[latestIndex] else { return (nil, []) }
+        return (latestTurn.id, store.unanchoredTeamIDs(claimed: claimed))
     }
 
     /// Where the end of the chat is, and what moves it.

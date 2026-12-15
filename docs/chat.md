@@ -90,7 +90,8 @@ sent ([follow-ups.md](follow-ups.md)). Hermes stores a message's photos as lines
 `@image:<path>` for each, then `[screenshot]` for each when a vision model saw them. It's the same
 whether the message ran at once or Hermes held it for the next turn.
 The app keeps its own copy of each photo it sent and shows it in their place (`StoredImages`,
-`SentImageStore`), or "1 image" when this device has no copy.
+`SentImageStore`), or "1 image" when this device has no copy. A chat's stored pictures are read
+and decoded off the main thread before its rows are built.
 
 Things that belong to the chat rather than to one turn come after the last row: side answers
 (`asideCard`), mid-turn messages still settling, and the error card of a turn that failed.
@@ -735,11 +736,11 @@ code with syntax colours, a language label and Copy, horizontal rules, and image
   (`applyToLive`): tens of pieces a second each redrawing it were a tenth of the Mac's main thread
   while it wrote. Anything else that changes the turn (a tool, an approval, the end) redraws it at
   once.
-- **Caching**: finished replies are parsed off the main thread when a transcript arrives
-  (`MarkdownCache`), so opening a chat or scrolling back doesn't parse on the main thread.
-  Streaming parsers are kept in one byte budget across replies and code blocks, dropped on a
-  memory warning or pressure, and removed when their reply or code block finishes; every cache is
-  charged in UTF-8 bytes or UTF-16 storage bytes.
+- **Caching**: the finished replies a transcript prewarms are split where their files, widgets and
+  pages are and parsed off the main thread (`MarkdownCache`), so opening a chat or scrolling back
+  doesn't split or parse them on the main thread. Streaming parsers are kept in one byte budget
+  across replies and code blocks, dropped on a memory warning or pressure, and removed when their
+  reply or code block finishes; every cache is charged in UTF-8 bytes or UTF-16 storage bytes.
 - **Selection**: on the Mac, a finished reply is one text (`ReplyTextView`): one drag selects
   across its paragraphs, headings, lists, checklists and quotes, over its code blocks, tables,
   images and rules, and Cmd-A inside it selects that reply and nothing else. Clicking elsewhere
@@ -847,11 +848,12 @@ the chat's Bot profile, like the Inspector: a picture whole through `GET /api/fs
 "too big to show here"), downsampled to 480 pt; a video's first frame and length through Range
 reads of `GET /api/files/stream` (`MediaStreamLoader`), never the whole file; a card's size from a
 `HEAD` of `/api/fs/download`, nothing else. Decoded pictures and posters are kept in memory for the
-chats on screen (`ReplyMediaCache`), never on disk. A cache entry or card size belongs to its gateway
-(workspace and backend address), effective profile, file and kind, and display scale: the gateway
-answers first whether the file can be read, and switching context with the same path never shows or
-reuses another one's picture. Answers that arrive after a tile or card moved on are dropped. The app
-grants itself no access: what the gateway refuses stays refused.
+chats on screen (`ReplyMediaCache`), bounded to 60 entries and 64 MB of pixels, never on disk. A
+cache entry or card size belongs to its gateway (workspace and backend address), effective profile,
+file and kind, and display scale: the gateway answers first whether the file can be read, and
+switching context with the same path never shows or reuses another one's picture. Answers that
+arrive after a tile or card moved on are dropped. The app grants itself no access: what the gateway
+refuses stays refused.
 
 **States.** A picture or video that can't be shown becomes the file's card saying why, in the
 viewer's words ([widgets.md](widgets.md) §9.2), never a blank well: "Not on the gateway anymore"
@@ -865,10 +867,10 @@ ends or the turn does (`ReplyAttachment.holdingBackArrival`), so a half-written 
 and a file is never asked for by half its name.
 
 **Cost.** The files are read from the message once, when the transcript is built or the live turn
-takes a word, never while drawing. A finished reply with files is split once and kept with its
-parsed Markdown (`MarkdownCache.segments`), and the Markdown between its files is parsed ahead of
-time like any reply's (`MarkdownCache.prewarm`). A reply without files takes the same path as
-before: one scan of its bytes.
+takes a word, never while drawing. A finished reply handed to `MarkdownCache.prewarm` is split
+there, off the main thread, wherever its files, widgets or pages are, and its Markdown pieces are
+parsed ahead of time (`MarkdownCache.segments`, `MarkdownCache.prewarm`). A reply still streaming is
+scanned and parsed as it stands.
 
 **The agent knows.** The app tells the widgets plugin it draws `gateway-files` and `office-files`
 ([widgets.md](widgets.md) §11), so the model hears that a `MEDIA:` line shows here; diagrams,
