@@ -751,6 +751,245 @@ struct BotConfigurationTests {
         #expect(try Data(contentsOf: store.fileURL) == v1Data)
     }
 
+    /// If writing the migrated `bots.json` fails after the legacy API keys were removed, the keys
+    /// and address pins are put back with the old file, the load warns, and a later load retries
+    /// the migration and cleans the old keys up.
+    @Test func writeFailureDuringMigrationRestoresLegacyKeysAndPinsThenRetries() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let dualID = UUID()
+        let legacyID = UUID()
+        let oldGateway = URL(string: "https://hermes.example.com/p/research")!
+        let backend = BackendLink(url: URL(string: "https://hermes.example.com/backend")!, signIn: .token)
+        let v2Dual = BotConfiguration(
+            id: dualID, name: "Research", baseURL: oldGateway, accent: "gold",
+            createdAt: Date(timeIntervalSinceReferenceDate: 100),
+            backend: backend, legacy: true, schemaVersion: 2
+        )
+        let v2Legacy = BotConfiguration(
+            id: legacyID, name: "Home", baseURL: URL(string: "https://mac-mini.local:8642")!,
+            accent: "ocean", createdAt: Date(timeIntervalSinceReferenceDate: 200),
+            backend: nil, legacy: true, schemaVersion: 2
+        )
+        let directory = fixture.directory
+        defer { fixture.tearDown([v2Dual, v2Legacy]) }
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path(percentEncoded: false)) }
+
+        let store = fixture.store
+        try store.save([v2Dual], edited: v2Dual)
+        try store.save([v2Dual, v2Legacy], edited: v2Legacy)
+        try store.setAPIKey("dual-legacy-key", for: dualID)
+        try store.setAPIKey("home-legacy-key", for: legacyID)
+        try store.setBackendCredential(.sessionToken("dual-backend-token"), for: dualID)
+        let originalData = try Data(contentsOf: store.fileURL)
+        try originalData.write(to: store.backupFileURL)
+
+        // A backup already exists, so only the migrated `bots.json` write fails.
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: directory.path(percentEncoded: false))
+        let failed = try store.loadWithStatus()
+        #expect(failed.migrationWarning != nil)
+        #expect(failed.bots == [v2Dual, v2Legacy])
+        #expect(try Data(contentsOf: store.fileURL) == originalData)
+        #expect(try store.destinations(for: dualID) == BotStore.Destinations(v2Dual))
+        #expect(try store.destinations(for: legacyID) == BotStore.Destinations(v2Legacy))
+        #expect(try store.apiKey(for: v2Dual) == "dual-legacy-key")
+        #expect(try store.apiKey(for: v2Legacy) == "home-legacy-key")
+        #expect(try store.backendCredential(for: v2Dual) == .sessionToken("dual-backend-token"))
+        #expect(store.isVerified(v2Dual))
+        #expect(store.isVerified(v2Legacy))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: directory.path(percentEncoded: false))
+        let retried = BotStore(fileURL: store.fileURL, keychain: fixture.keychain)
+        let completed = try retried.loadWithStatus()
+        #expect(completed.migrationWarning == nil)
+        #expect(completed.bots.count == 2)
+        let migratedDual = try #require(completed.bots.first { $0.id == dualID })
+        #expect(migratedDual.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(migratedDual.baseURL == nil)
+        #expect(migratedDual.backend == backend)
+        #expect(migratedDual.profile == "research")
+        #expect(try retried.destinations(for: dualID) == BotStore.Destinations(migratedDual))
+        #expect(try retried.apiKey(for: migratedDual) == nil)
+        #expect(try retried.backendCredential(for: migratedDual) == .sessionToken("dual-backend-token"))
+        let migratedLegacy = try #require(completed.bots.first { $0.id == legacyID })
+        #expect(migratedLegacy.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(migratedLegacy.isAwaitingBackendMigration)
+        #expect(try retried.destinations(for: legacyID) == BotStore.Destinations(migratedLegacy))
+        #expect(try retried.apiKey(for: migratedLegacy) == nil)
+        #expect(try Data(contentsOf: store.backupFileURL) == originalData)
+    }
+
+    /// A failed legacy API key deletion rolls its address pin back, keeps the key usable, warns,
+    /// and retries on the next load.
+    @Test func legacyKeyRemovalFailureRestoresPinKeepsKeyAndRetries() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let v2Legacy = BotConfiguration(
+            id: id, name: "Home", baseURL: URL(string: "http://mac-mini.local:8642")!,
+            accent: "gold", createdAt: Date(timeIntervalSinceReferenceDate: 300),
+            legacy: true, schemaVersion: 2
+        )
+        defer { fixture.tearDown([v2Legacy]) }
+        let store = fixture.store
+        try store.save([v2Legacy], edited: v2Legacy)
+        try store.setAPIKey("old-key", for: id)
+        let originalData = try Data(contentsOf: store.fileURL)
+
+        fixture.fail { account, writing in
+            writing && account == id.uuidString ? errSecInteractionNotAllowed : nil
+        }
+        let result = try store.loadWithStatus()
+        #expect(result.migrationWarning != nil)
+        #expect(result.bots == [v2Legacy])
+        #expect(try Data(contentsOf: store.fileURL) == originalData)
+        #expect(try store.destinations(for: id) == BotStore.Destinations(v2Legacy))
+        #expect(try store.apiKey(for: v2Legacy) == "old-key")
+        #expect(store.isVerified(v2Legacy))
+
+        fixture.fail(nil)
+        let retried = BotStore(fileURL: store.fileURL, keychain: fixture.keychain)
+        let completed = try retried.loadWithStatus()
+        #expect(completed.migrationWarning == nil)
+        #expect(completed.bots.count == 1)
+        let migrated = completed.bots[0]
+        #expect(migrated.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(migrated.baseURL == nil)
+        #expect(migrated.isAwaitingBackendMigration)
+        #expect(try retried.destinations(for: id) == BotStore.Destinations(migrated))
+        #expect(try retried.apiKey(for: migrated) == nil)
+    }
+
+    /// If the legacy API key can't be read before deletion (for a safe rollback), that record is
+    /// left untouched with a warning and migrated once the Keychain answers again.
+    @Test func legacyKeyReadFailureDefersMigrationAndRetries() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let endpoint = BackendLink(url: URL(string: "https://hermes.example.com/backend")!, signIn: .token)
+        let v2Dual = BotConfiguration(
+            id: id, name: "Studio", baseURL: URL(string: "https://hermes.example.com/p/research")!,
+            accent: "gold", createdAt: Date(timeIntervalSinceReferenceDate: 350),
+            backend: endpoint, legacy: true, schemaVersion: 2
+        )
+        defer { fixture.tearDown([v2Dual]) }
+        let store = fixture.store
+        try store.save([v2Dual], edited: v2Dual)
+        try store.setAPIKey("old-key", for: id)
+        let originalData = try Data(contentsOf: store.fileURL)
+
+        fixture.fail { account, writing in
+            !writing && account == id.uuidString ? errSecInteractionNotAllowed : nil
+        }
+        let result = try store.loadWithStatus()
+        #expect(result.migrationWarning != nil)
+        #expect(result.bots == [v2Dual])
+        #expect(try Data(contentsOf: store.fileURL) == originalData)
+        #expect(try store.destinations(for: id) == BotStore.Destinations(v2Dual))
+
+        fixture.fail(nil)
+        #expect(try store.apiKey(for: v2Dual) == "old-key")
+        let retried = BotStore(fileURL: store.fileURL, keychain: fixture.keychain)
+        let completed = try retried.loadWithStatus()
+        #expect(completed.migrationWarning == nil)
+        let migrated = try #require(completed.bots.first)
+        #expect(migrated.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(migrated.baseURL == nil)
+        #expect(try retried.destinations(for: id) == BotStore.Destinations(migrated))
+        #expect(try retried.apiKey(for: migrated) == nil)
+    }
+
+    /// A failed pin write during migration leaves the legacy key and old configuration intact,
+    /// warns, and retries on the next load.
+    @Test func pinFailureDuringMigrationLeavesLegacyKeyAndRetries() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let id = UUID()
+        let backend = BackendLink(url: URL(string: "https://hermes.example.com/backend")!, signIn: .token)
+        let v2Dual = BotConfiguration(
+            id: id, name: "Studio", baseURL: URL(string: "https://hermes.example.com/p/research")!,
+            accent: "gold", createdAt: Date(timeIntervalSinceReferenceDate: 375),
+            backend: backend, legacy: true, schemaVersion: 2
+        )
+        defer { fixture.tearDown([v2Dual]) }
+        let store = fixture.store
+        try store.save([v2Dual], edited: v2Dual)
+        try store.setAPIKey("old-key", for: id)
+        let originalData = try Data(contentsOf: store.fileURL)
+
+        fixture.fail { account, writing in
+            writing && account.hasSuffix(".destinations") ? errSecInteractionNotAllowed : nil
+        }
+        let result = try store.loadWithStatus()
+        #expect(result.migrationWarning != nil)
+        #expect(result.bots == [v2Dual])
+        #expect(try Data(contentsOf: store.fileURL) == originalData)
+        #expect(try store.destinations(for: id) == BotStore.Destinations(v2Dual))
+        #expect(try store.apiKey(for: v2Dual) == "old-key")
+
+        fixture.fail(nil)
+        let retried = BotStore(fileURL: store.fileURL, keychain: fixture.keychain)
+        let completed = try retried.loadWithStatus()
+        #expect(completed.migrationWarning == nil)
+        let migrated = try #require(completed.bots.first)
+        #expect(migrated.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(try retried.destinations(for: id) == BotStore.Destinations(migrated))
+        #expect(try retried.apiKey(for: migrated) == nil)
+    }
+
+    /// When one record's Keychain migration fails and another's succeeds, the good record is
+    /// written, each pin matches its record's configuration, the load warns, and the next load
+    /// retries only what is left.
+    @Test func partialMigrationFailureWarnsKeepsPinsConsistentAndRetries() throws {
+        let fixture = KeychainFixture(inMemory: true)
+        let firstID = UUID()
+        let secondID = UUID()
+        let firstBackend = BackendLink(url: URL(string: "https://a.example/backend")!, signIn: .token)
+        let first = BotConfiguration(
+            id: firstID, name: "First", baseURL: URL(string: "https://a.example/p/one")!,
+            accent: "gold", createdAt: Date(timeIntervalSinceReferenceDate: 400),
+            backend: firstBackend, legacy: true, schemaVersion: 2
+        )
+        let second = BotConfiguration(
+            id: secondID, name: "Second", baseURL: URL(string: "http://mac-mini.local:8642")!,
+            accent: "ocean", createdAt: Date(timeIntervalSinceReferenceDate: 500),
+            backend: nil, legacy: true, schemaVersion: 2
+        )
+        defer { fixture.tearDown([first, second]) }
+        let store = fixture.store
+        try store.save([first], edited: first)
+        try store.save([first, second], edited: second)
+        try store.setAPIKey("first-key", for: firstID)
+        try store.setAPIKey("second-key", for: secondID)
+        try store.setBackendCredential(.sessionToken("first-token"), for: firstID)
+
+        fixture.fail { account, writing in
+            writing && account == secondID.uuidString ? errSecInteractionNotAllowed : nil
+        }
+        let partial = try store.loadWithStatus()
+        #expect(partial.migrationWarning != nil)
+        #expect(partial.bots.count == 2)
+        let migratedFirst = try #require(partial.bots.first { $0.id == firstID })
+        let pendingSecond = try #require(partial.bots.first { $0.id == secondID })
+        #expect(migratedFirst.schemaVersion == BotConfiguration.currentSchemaVersion)
+        #expect(migratedFirst.baseURL == nil)
+        #expect(pendingSecond.schemaVersion == 2)
+        #expect(pendingSecond.baseURL == second.baseURL)
+        #expect(try store.destinations(for: firstID) == BotStore.Destinations(migratedFirst))
+        #expect(try store.destinations(for: secondID) == BotStore.Destinations(second))
+        #expect(try store.apiKey(for: migratedFirst) == nil)
+        #expect(try store.apiKey(for: second) == "second-key")
+        #expect(try store.backendCredential(for: migratedFirst) == .sessionToken("first-token"))
+        let disk = try JSONDecoder().decode([BotConfiguration].self, from: Data(contentsOf: store.fileURL))
+        #expect(disk == partial.bots)
+
+        fixture.fail(nil)
+        let retried = BotStore(fileURL: store.fileURL, keychain: fixture.keychain)
+        let completed = try retried.loadWithStatus()
+        #expect(completed.migrationWarning == nil)
+        #expect(completed.bots.allSatisfy { $0.schemaVersion == BotConfiguration.currentSchemaVersion })
+        let migratedSecond = try #require(completed.bots.first { $0.id == secondID })
+        #expect(try retried.destinations(for: secondID) == BotStore.Destinations(migratedSecond))
+        #expect(try retried.apiKey(for: migratedSecond) == nil)
+        #expect(try retried.backendCredential(for: migratedFirst) == .sessionToken("first-token"))
+    }
+
     /// Pure-backend v2 records omit `"baseURL"`, encode `"signIn"` explicitly, round-trip cleanly,
     /// and support address matching across backend URLs, profiles, and legacy gateway URLs.
     @Test(.realKeychain) func v2BackendOnlyRoundTripsWithoutBaseURLAndMatchesAddresses() throws {

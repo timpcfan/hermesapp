@@ -65,8 +65,8 @@ public struct KeychainStore: Sendable {
     public let service: String
     let macFallback: MacFallback
     let calls: Calls
-    /// Makes a read or write fail as a locked or refusing Keychain would, by account: the status
-    /// to fail with, or nil to go ahead. Only tests set it (`BotConfigurationTests`).
+    /// Makes a read, write or delete fail as a locked or refusing Keychain would, by account: the
+    /// status to fail with, or nil to go ahead. Only tests set it (`BotConfigurationTests`).
     let fault: (@Sendable (_ account: String, _ writing: Bool) -> OSStatus?)?
 
     /// A gateway key runs commands on that machine: it stays on this device, readable after the
@@ -180,6 +180,10 @@ public struct KeychainStore: Sendable {
     }
 
     public func removeValue(for account: String) throws {
+        if let status = fault?(account, true) {
+            if status == errSecItemNotFound { return }
+            throw Failure.unexpectedStatus(status)
+        }
         #if os(macOS)
         let acceptable: Set<OSStatus> = [errSecSuccess, errSecItemNotFound, errSecMissingEntitlement]
         let protected = calls.delete(baseQuery(account: account, useDataProtection: true))

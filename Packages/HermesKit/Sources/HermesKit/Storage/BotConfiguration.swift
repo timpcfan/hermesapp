@@ -626,7 +626,9 @@ public struct BotStore: Sendable {
     /// Loads saved Bots and runs idempotent v1/v2 → v3 schema migration when needed.
     ///
     /// Migration writes `bots.v2.backup.json` once before updating `bots.json` (never overwriting
-    /// an existing backup and never deleting backups while legacy-only records exist).
+    /// an existing backup and never deleting backups while legacy-only records exist). If updating
+    /// `bots.json` fails, each migrated record's address pin and legacy API key are put back with
+    /// its old configuration, and a later load retries the migration.
     ///
     /// - Pure backend records (`backend != nil`, `baseURL == nil`): bumped to v3 with zero field
     ///   changes and zero Keychain writes.
@@ -664,7 +666,7 @@ public struct BotStore: Sendable {
 
             if backupReady {
                 var migrated = bots
-                var rePinnedOrigins: [BotConfiguration] = []
+                var rePinnedOrigins: [(bot: BotConfiguration, legacyAPIKey: String?)] = []
                 var anyChanged = false
 
                 for index in bots.indices where bots[index].schemaVersion < BotConfiguration.currentSchemaVersion {
@@ -678,6 +680,16 @@ public struct BotStore: Sendable {
                         continue
                     }
 
+                    // Keep the legacy API key in memory until the migrated `bots.json` is written,
+                    // so a failed write can put the key back together with the old file.
+                    let legacyAPIKey: String?
+                    do {
+                        legacyAPIKey = try keychain.string(for: original.id.uuidString)
+                    } catch {
+                        migrationWarning = "Couldn't finish updating your saved servers while the Keychain was unavailable. Your existing settings will be updated once it is unlocked."
+                        continue
+                    }
+
                     // Dual and legacy-only records MUST re-pin `<id>.destinations` BEFORE deleting
                     // the legacy `<id>` API key and BEFORE clearing `baseURL` in `bots.json`, or
                     // `examine` will reject the cleared `baseURL` as tampering and roll it back.
@@ -686,11 +698,11 @@ public struct BotStore: Sendable {
                         do {
                             try keychain.removeValue(for: original.id.uuidString)
                         } catch {
-                            try? pin(original)
+                            restorePin(for: original)
                             throw error
                         }
                         verified.set(Destinations(upgraded), for: upgraded.id)
-                        rePinnedOrigins.append(original)
+                        rePinnedOrigins.append((bot: original, legacyAPIKey: legacyAPIKey))
                         migrated[index] = upgraded
                         anyChanged = true
                     } catch {
@@ -703,9 +715,11 @@ public struct BotStore: Sendable {
                         try write(migrated)
                         bots = migrated
                     } catch {
-                        for original in rePinnedOrigins {
-                            try? pin(original)
-                            verified.set(Destinations(original), for: original.id)
+                        for entry in rePinnedOrigins {
+                            restorePin(for: entry.bot)
+                            if let legacyAPIKey = entry.legacyAPIKey {
+                                try? keychain.setString(legacyAPIKey, for: entry.bot.id.uuidString)
+                            }
                         }
                         migrationWarning = "Couldn't save your updated servers (\(error.localizedDescription)). Your existing settings weren't changed."
                     }
@@ -886,6 +900,16 @@ public struct BotStore: Sendable {
     private func pin(_ bot: BotConfiguration) throws {
         let data = try JSONEncoder().encode(Destinations(bot))
         try keychain.setString(String(decoding: data, as: UTF8.self), for: "\(bot.id.uuidString).destinations")
+    }
+
+    /// Restores a Bot's address pin and marks it verified only when the Keychain accepted the pin.
+    private func restorePin(for bot: BotConfiguration) {
+        do {
+            try pin(bot)
+            verified.set(Destinations(bot), for: bot.id)
+        } catch {
+            verified.set(nil, for: bot.id)
+        }
     }
 
     /// The key, read only for the addresses it was saved for (`check`).
