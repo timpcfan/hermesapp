@@ -33,6 +33,14 @@ public enum WidgetPrivacy {
         }
     }
 
+    // MARK: - App switcher
+
+    /// Whether a private widget surface is blurred and locked while the app isn't in front
+    /// (§8). The Mac has no app switcher; iPhone and iPad cover every surface that shows one.
+    public static func coversInAppSwitcher(isPrivate: Bool, sceneIsActive: Bool) -> Bool {
+        isPrivate && !sceneIsActive
+    }
+
     // MARK: - At rest
 
     /// Chat rows as the device keeps them (the transcript cache): a private widget's payload

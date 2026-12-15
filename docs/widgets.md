@@ -269,8 +269,9 @@ widget is private) follow contract §9:
   widget's alt is its title). A reply that is only widgets reads "Sent a widget"; an answer reads
   as what it did ("Approved"), without its words. Push notifications are the push plugin's
   (`docs/notifications.md`): a private widget there says "Hermes sent a widget."
-- **The app switcher:** on iPhone and iPad a private card is blurred, with a lock, whenever the app
-  isn't in front (`PrivateWidgetCover`), its pictures included.
+- **The app switcher:** on iPhone and iPad every surface of a private widget is blurred, with a
+  lock, whenever the app isn't in front (`PrivateWidgetCover`): its card, folded row, suggestion
+  rows, stack, fallback text and Where This Came From sheet, its pictures included.
 - **Pictures on the gateway** (`hermes-file:`, §9) are held in memory by the card that shows them
   and nowhere else: read through the backend, whose session keeps no URL cache, decoded in memory,
   never written to a temporary file, the picture cache (`RemotePictures`) or the widget cache,

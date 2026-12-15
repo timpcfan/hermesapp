@@ -406,7 +406,7 @@ final class TalkSession: Identifiable, TalkDisplay {
                 // The Live Activity: the state, Mute and the last words, as they change (it keeps
                 // to its own budget).
                 let changes = Observations { [weak self] in
-                    self.map { ActivitySnapshot(phase: $0.phase, muted: $0.isMuted, caption: $0.caption.map { $0.settled + $0.lighter }) }
+                    self.map { ActivitySnapshot(phase: $0.phase, muted: $0.isMuted, showsCaptions: $0.showsCaptions, caption: $0.caption.map { $0.settled + $0.lighter }) }
                 }
                 for await _ in changes {
                     guard let self, !self.ended else { return }
@@ -678,22 +678,23 @@ final class TalkSession: Identifiable, TalkDisplay {
     }
 
     /// GPT-Live asked Hermes to act: what the person said becomes a turn (a newer request
-    /// supersedes one still running), and its progress and reply go back to the voice.
+    /// supersedes one still running), and its progress and reply go back to the voice. A pending
+    /// approval or clarify question takes the spoken answer first, as it does in Hermes Voice.
     private func delegated(_ id: String, prompt: String, context: String) {
         guard !ended else { return }
-        if TalkEars.isStopPhrase(prompt), prompt.split(separator: " ").count <= 2 {
+        routeSpoken(prompt, stopWords: 2) {
             TalkCenter.shared.end()
-            return
+        } onTurn: {
+            if conversation.isWorking { conversation.stop() }
+            delegation = (id, nil, 0, nil)
+            if conversation.sendSpoken(prompt, voice: VoiceTurn(isVoiceTurn: false, context: context)) {
+                spokenTurns += 1
+            } else {
+                realtime?.speak(id, String(localized: "Sorry, I could not reach Hermes for that request."))
+                delegation = nil
+            }
+            updatePhase()
         }
-        if conversation.isWorking { conversation.stop() }
-        delegation = (id, nil, 0, nil)
-        if conversation.sendSpoken(prompt, voice: VoiceTurn(isVoiceTurn: false, context: context)) {
-            spokenTurns += 1
-        } else {
-            realtime?.speak(id, String(localized: "Sorry, I could not reach Hermes for that request."))
-            delegation = nil
-        }
-        updatePhase()
     }
 
     /// The delegated turn's tools and reply, back to the voice as they happen.
@@ -755,36 +756,44 @@ final class TalkSession: Identifiable, TalkDisplay {
     // MARK: Turns
 
     private func deliver(_ words: String, endedAt: TimeInterval) {
-        // Noise the transcriber wrote down as "." is nobody's turn.
-        guard SpokenAnswers.hasWords(words) else { return }
-        noteShownApproval()
-        if let approval = conversation.pendingApproval {
-            answer(approval, with: words)
-            return
-        }
-        if clarifying != nil {
-            answerClarify(with: words)
-            return
-        }
-        if conversation.requests.contains(where: { !Self.canAnswerByVoice($0) }) {
-            // Secrets, sudo and sign-ins are typed, never spoken.
-            say(String(localized: "I need you to type that. It's on the card."))
-            return
-        }
-        if TalkEars.isStopPhrase(words), words.split(separator: " ").count <= 3 {
+        routeSpoken(words, stopWords: 3) {
             // "Stop" is said to the call, not to Hermes: it stopped the voice already, and it
             // stops a turn still working. It isn't sent as a message.
             if conversation.isWorking, conversation.pendingApproval == nil { conversation.stop() }
-            return
+        } onTurn: {
+            let voiceTurn = VoiceTurn(context: voiceContext, interrupted: interruptedReply)
+            if conversation.sendSpoken(words, voice: voiceTurn) {
+                interruptedReply = false
+                spokenTurns += 1
+                speechEndedAt = endedAt
+                voice.cue(.sent)
+            } else {
+                phase = .offline
+            }
         }
-        let voiceTurn = VoiceTurn(context: voiceContext, interrupted: interruptedReply)
-        if conversation.sendSpoken(words, voice: voiceTurn) {
-            interruptedReply = false
-            spokenTurns += 1
-            speechEndedAt = endedAt
-            voice.cue(.sent)
-        } else {
-            phase = .offline
+    }
+
+    /// Routes a spoken utterance, from either engine, to the pending ask or a new turn.
+    private func routeSpoken(_ words: String, stopWords: Int, onStop: () -> Void, onTurn: () -> Void) {
+        guard SpokenAnswers.hasWords(words) else { return }
+        noteShownApproval()
+        switch TalkInputRouter.route(
+            words,
+            pendingApproval: conversation.pendingApproval != nil,
+            clarifying: clarifying != nil,
+            hasTypedRequest: conversation.requests.contains(where: { !Self.canAnswerByVoice($0) }),
+            stopWords: stopWords
+        ) {
+        case .approval:
+            if let approval = conversation.pendingApproval { answer(approval, with: words) }
+        case .clarify:
+            answerClarify(with: words)
+        case .typeOnCard:
+            say(String(localized: "I need you to type that. It's on the card."))
+        case .stop:
+            onStop()
+        case .turn:
+            onTurn()
         }
     }
 
@@ -906,6 +915,10 @@ final class TalkSession: Identifiable, TalkDisplay {
         #if os(macOS)
         guard prefersSpeaker else { return }
         #endif
+        if let realtime {
+            realtime.speak(delegation?.id, line)
+            return
+        }
         voice.speak([SpokenSentence(text: line, block: 0, range: 0..<0)])
         voice.finishSpeaking()
     }
@@ -1116,6 +1129,7 @@ private struct ConversationSnapshot: Equatable {
 private struct ActivitySnapshot: Equatable {
     var phase: TalkSession.Phase
     var muted: Bool
+    var showsCaptions: Bool
     var caption: String?
 }
 

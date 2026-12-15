@@ -216,8 +216,8 @@ struct RootView: View {
         // Settings → Apps & Tools opens in the Settings window, with a plugin link's review there
         // (`docs/connections.md` §2).
         .onChange(of: router.settingsWindowRequest) {
-            if let name = router.pluginInstallRequest {
-                router.pluginInstallRequest = nil
+            if let name = router.settingsOpen.pluginInstallRequest {
+                router.settingsOpen.consumePluginInstall(name)
                 app.currentWorkspace?.appsAndTools.installRequest = name
             }
             openSettings()

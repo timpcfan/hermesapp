@@ -37,7 +37,9 @@ final class TalkActivity {
         guard let activity else { return }
         let state = Self.state(of: session)
         guard state != lastState else { return }
-        let onlyLine = lastState.map { $0.phase == state.phase && $0.isMuted == state.isMuted } ?? false
+        // Hiding the line (Captions off, or the words cleared) applies at once; a new line waits
+        // for the 4 s budget.
+        let onlyLine = lastState.map { $0.phase == state.phase && $0.isMuted == state.isMuted && state.line != nil } ?? false
         let since = Date.now.timeIntervalSince(lastLineUpdate)
         if onlyLine, since < 4 {
             // The last words still get there, once the budget allows.
@@ -103,7 +105,7 @@ final class TalkActivity {
         case .onHold, .offline, .noMicrophone, .failed: .onHold
         }
         let caption = session.caption.map { ($0.settled + $0.lighter).trimmingCharacters(in: .whitespaces) }
-        let line = caption.flatMap { $0.isEmpty ? nil : SpokenAnswers.tail($0, limit: 90) }
+        let line = SpokenAnswers.liveActivityLine(caption, showsCaptions: session.showsCaptions)
         return .init(phase: phase, isMuted: session.isMuted, line: line)
     }
     #endif

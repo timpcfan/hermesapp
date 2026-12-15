@@ -54,6 +54,8 @@ private struct SettingsList: View {
     @State private var editing: BotConfiguration?
     @State private var isAddingBot = false
     @State private var diagnostics: BotWorkspace?
+    /// Apps and Tools from Skills or a plugin link.
+    @State private var opensAppsAndTools = false
     /// A voice fallback note's Set Up… opens Voice & Audio.
     @State private var opensVoice = false
 
@@ -137,9 +139,10 @@ private struct SettingsList: View {
                 }
             }
             .formStyle(.grouped)
-            .onAppear {
-                if router?.opensVoiceSettings == true { opensVoice = true }
-                router?.opensVoiceSettings = false
+            .onAppear { takeOpenRequests() }
+            .onChange(of: router?.settingsOpen.revision) { _, _ in takeOpenRequests() }
+            .navigationDestination(isPresented: $opensAppsAndTools) {
+                if let workspace = app.currentWorkspace { AppsAndToolsView(model: workspace.appsAndTools) }
             }
             .navigationDestination(isPresented: $opensVoice) {
                 SettingsVoiceView(workspace: app.currentWorkspace)
@@ -161,12 +164,24 @@ private struct SettingsList: View {
         .frame(width: 520, height: 560)
         #endif
     }
+
+    /// Takes an Apps and Tools request (Skills' row or a plugin link) and a Voice & Audio request.
+    private func takeOpenRequests() {
+        guard let router else { return }
+        if router.settingsOpen.takeAppsAndTools(workspaceAvailable: app.currentWorkspace != nil) {
+            opensAppsAndTools = true
+        }
+        if router.opensVoiceSettings {
+            router.opensVoiceSettings = false
+            opensVoice = true
+        }
+    }
 }
 
 #if os(iOS)
 /// A page of iPad Settings, picked in the sidebar.
 private enum SettingsPane: Hashable {
-    case agents, general, chat, voice, notifications
+    case agents, apps, general, chat, voice, notifications
 }
 
 /// iPad (`ipadSettings`, `ipadSettingsPortrait`, `ipadSettingsAX5`): `Servers` and `App Settings`
@@ -214,11 +229,20 @@ private struct SettingsSplitView: View {
         // Nothing hides the sidebar: there's no toggle, and portrait keeps both columns.
         .onChange(of: columns) { if columns != .all { columns = .all } }
         .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { isLandscape = $0 }
-        .onAppear {
-            if router?.opensVoiceSettings == true { pane = .voice }
-            router?.opensVoiceSettings = false
-        }
+        .onAppear { takeOpenRequests() }
+        .onChange(of: router?.settingsOpen.revision) { _, _ in takeOpenRequests() }
         .serverSheets(editing: $editing, isAddingBot: $isAddingBot, diagnostics: $diagnostics)
+    }
+
+    private func takeOpenRequests() {
+        guard let router else { return }
+        if router.settingsOpen.takeAppsAndTools(workspaceAvailable: app.currentWorkspace != nil) {
+            pane = .apps
+        }
+        if router.opensVoiceSettings {
+            router.opensVoiceSettings = false
+            pane = .voice
+        }
     }
 
     private var sidebar: some View {
@@ -252,6 +276,8 @@ private struct SettingsSplitView: View {
         switch pane ?? .general {
         case .agents:
             SettingsAgentsView()
+        case .apps:
+            if let workspace = app.currentWorkspace { AppsAndToolsView(model: workspace.appsAndTools) }
         case .general:
             SettingsGeneralView()
         case .chat:

@@ -112,6 +112,7 @@ struct WidgetCard: View {
             guard !Task.isCancelled else { return }
             clock = .now
         }
+        .modifier(PrivateWidgetCover(isPrivate: WidgetReader.Result.ready(payload).isPrivate, radius: density.radius))
     }
 
     private func card(interaction: WidgetInteraction) -> some View {
@@ -177,7 +178,6 @@ struct WidgetCard: View {
         .environment(\.openURL, linkAction)
         .contextMenu { menu(interaction) }
         .modifier(WidgetAuthAlert(id: payload.id))
-        .modifier(PrivateWidgetCover(isPrivate: WidgetReader.Result.ready(payload).isPrivate, radius: density.radius))
     }
 
     private func surfaceCard(interaction: WidgetInteraction) -> some View {
@@ -226,7 +226,6 @@ struct WidgetCard: View {
             WidgetSourceSheet(payload: payload)
         }
         .modifier(WidgetAuthAlert(id: payload.id))
-        .modifier(PrivateWidgetCover(isPrivate: payload.isPrivate, radius: density.radius))
         #if os(macOS)
         .onCopyCommand { [NSItemProvider(object: copyText as NSString)] }
         #endif
@@ -967,6 +966,8 @@ struct WidgetMissingCard: View {
 struct WidgetFallbackView: View {
     let fallback: WidgetFallback
 
+    @Environment(\.widgetDensity) private var density
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             MarkdownView(text: fallback.text ?? fallback.title ?? String(localized: "A widget this app can't show."))
@@ -981,6 +982,7 @@ struct WidgetFallbackView: View {
             Button("Copy as Text", systemImage: "doc.on.doc") { Pasteboard.copy(fallback.text ?? "") }
             Section(reason) {}
         }
+        .modifier(PrivateWidgetCover(isPrivate: fallback.isPrivate, radius: density.radius))
     }
 
     private var reason: String {
@@ -1067,6 +1069,7 @@ struct WidgetSourceSheet: View {
                 }
             }
         }
+        .modifier(PrivateWidgetCover(isPrivate: payload.isPrivate, radius: 0))
         #if os(macOS)
         .frame(width: 420, height: 380)
         #else
@@ -1104,7 +1107,7 @@ struct PrivateWidgetCover: ViewModifier {
 
     func body(content: Content) -> some View {
         #if os(iOS)
-        let covered = isPrivate && phase != .active
+        let covered = WidgetPrivacy.coversInAppSwitcher(isPrivate: isPrivate, sceneIsActive: phase == .active)
         content
             .blur(radius: covered ? 24 : 0, opaque: false)
             .overlay {

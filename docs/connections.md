@@ -91,7 +91,8 @@ keeps them.
   servers") opens the same page.
 - **A plugin link:** `hermesapp://plugin/install?catalog=<name>` opens Settings → Apps and Tools
   and asks before installing (§5). On the Mac it opens the Settings window on Apps & Tools, with
-  the plugin's review in Suggested; iPhone and iPad open the Settings sheet.
+  the plugin's review in Suggested; iPhone and iPad open the Settings sheet on Apps and Tools with
+  the plugin's review.
 - Not built yet: a "Manage…" link from a chat's request card (when Hermes says an app is missing)
   to this page.
 

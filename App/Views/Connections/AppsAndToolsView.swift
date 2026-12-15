@@ -70,7 +70,7 @@ struct AppsAndToolsView: View {
             }
         }
         .task { await openDebugRoute() }
-        .task { await takeInstallRequest() }
+        .task(id: router?.settingsOpen.pluginInstallRequest) { await takeInstallRequest() }
     }
 
     /// The scope line, the tabs and the selected tab's list.
@@ -147,14 +147,19 @@ struct AppsAndToolsView: View {
 
     /// A `plugin/install?catalog=` link: resolve it in the catalog and ask before installing.
     private func takeInstallRequest() async {
-        guard let name = router?.pluginInstallRequest else { return }
-        router?.pluginInstallRequest = nil
+        guard let name = router?.settingsOpen.pluginInstallRequest else { return }
+        // Leaving the page cancels this task: consume the name even then, so it can't linger and
+        // reopen Apps and Tools on a later Settings open. A newer link keeps its own name.
+        defer { router?.settingsOpen.consumePluginInstall(name) }
         model.tab = .plugins
         for _ in 0..<40 where !model.hasLoaded { try? await Task.sleep(for: .milliseconds(250)) }
+        guard !Task.isCancelled else { return }
         // The review is the consent (`docs/plugins.md` §5): the link opens it, never installs.
         if let workspace = model.workspace, let found = await workspace.pluginHub.lookUp(name) {
+            guard !Task.isCancelled else { return }
             model.route = .review(.catalog(found))
         } else {
+            guard !Task.isCancelled else { return }
             model.message = String(localized: "\(name) isn't in the Hermes catalog.")
         }
     }

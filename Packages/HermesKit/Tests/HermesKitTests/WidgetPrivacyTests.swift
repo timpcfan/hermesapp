@@ -76,6 +76,43 @@ struct WidgetPrivacyTests {
         #expect(line?.speaker == .you)
     }
 
+    // MARK: App switcher
+
+    @Test func privateSurfacesCoverWhileTheAppIsntInFront() throws {
+        let privatePayload = setting(try example("chart-1"), "sensitivity", "private")
+        let privateResult = WidgetReader.read(privatePayload)
+        #expect(privateResult.isPrivate)
+        #expect(WidgetPrivacy.coversInAppSwitcher(isPrivate: privateResult.isPrivate, sceneIsActive: false))
+        #expect(!WidgetPrivacy.coversInAppSwitcher(isPrivate: privateResult.isPrivate, sceneIsActive: true))
+
+        // A payload that falls back to text stays private while failing closed.
+        let fallback: JSONValue = ["type": "unknown-type", "sensitivity": "private", "title": "Private title", "fallback_text": "Private words"]
+        let fallbackResult = WidgetReader.read(fallback)
+        guard case .fallback(let widgetFallback) = fallbackResult else {
+            Issue.record("expected fallback")
+            return
+        }
+        #expect(widgetFallback.isPrivate)
+        #expect(WidgetPrivacy.coversInAppSwitcher(isPrivate: fallbackResult.isPrivate, sceneIsActive: false))
+    }
+
+    @Test func privateStackChildCoversTheWholeStack() throws {
+        var stack = setting(try example("stack-1"), "sensitivity", "normal")
+        if case .object(var object) = stack, case .array(var children)? = object["children"], let first = children.first {
+            children[0] = setting(first, "sensitivity", "private")
+            for index in children.indices.dropFirst() {
+                children[index] = setting(children[index], "sensitivity", "normal")
+            }
+            object["children"] = .array(children)
+            stack = .object(object)
+        }
+        let result = WidgetReader.read(stack)
+        #expect(result.isPrivate)
+        #expect(WidgetPrivacy.coversInAppSwitcher(isPrivate: result.isPrivate, sceneIsActive: false))
+        let open = WidgetReader.read(setting(try example("metric-1"), "sensitivity", "normal"))
+        #expect(WidgetPrivacy.coversInAppSwitcher(isPrivate: open.isPrivate, sceneIsActive: false) == false)
+    }
+
     // MARK: At rest
 
     @Test func privatePayloadsLeaveTheCachedRows() throws {

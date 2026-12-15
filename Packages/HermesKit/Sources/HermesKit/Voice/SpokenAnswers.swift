@@ -103,6 +103,14 @@ public enum SpokenAnswers {
     ]
 
     /// Lowercased words without punctuation: "Yes, allow it." → "yes allow it".
+    /// The line a Live Activity quotes under the call's title (`docs/voice.md` §4.4). Captions
+    /// off hides it there too: turning captions off leaves no words on the Lock Screen.
+    public static func liveActivityLine(_ caption: String?, showsCaptions: Bool, limit: Int = 90) -> String? {
+        guard showsCaptions, let caption else { return nil }
+        let text = caption.trimmingCharacters(in: .whitespaces)
+        return text.isEmpty ? nil : tail(text, limit: limit)
+    }
+
     /// The end of a caption that has to fit `limit` characters (a Live Activity's line): whole
     /// words from where it's cut, after "…".
     public static func tail(_ text: String, limit: Int) -> String {

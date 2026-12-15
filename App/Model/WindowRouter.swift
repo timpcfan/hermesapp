@@ -130,8 +130,9 @@ final class WindowRouter {
         action?()
     }
 
-    /// Settings opens on Apps and Tools (Skills' Tools and Apps row).
-    var opensAppsAndTools = false
+    /// Apps and Tools opening requests from Skills and `hermesapp://plugin/install?catalog=`
+    /// links (`docs/connections.md` §2, §5).
+    var settingsOpen = SettingsOpenRequest()
 
     /// The Inspector is open: on iPad it takes the sidebar's room; on a Mac window under 1,400 pt
     /// opening it beside the chat collapses the sidebar, and opening it over the chat, under
@@ -164,7 +165,7 @@ final class WindowRouter {
         UserDefaults.standard.set("apps", forKey: MacSettingsView.paneKey)
         settingsWindowRequest += 1
         #else
-        opensAppsAndTools = true
+        settingsOpen.openAppsAndTools()
         sheet = .settings
         #endif
     }
@@ -178,11 +179,6 @@ final class WindowRouter {
         sheet = .settings
     }
 
-    /// A catalog plugin a `plugin/install?catalog=` link asked for: Settings → Apps and Tools
-    /// takes it and asks before installing. On the Mac, RootView hands it to the gateway's Apps &
-    /// Tools for the Settings window, which has no router.
-    var pluginInstallRequest: String?
-
     /// Explicit upgrade guidance when a removed `v=1` pairing link is opened via Camera or URL.
     var legacyPairingNotice: String?
 
@@ -193,7 +189,7 @@ final class WindowRouter {
         if url.host() == "plugin", url.path() == "/install",
            let name = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "catalog" })?.value,
            !name.isEmpty {
-            pluginInstallRequest = name
+            settingsOpen.openPluginInstall(name)
             #if os(macOS)
             showAppsAndTools()
             #else

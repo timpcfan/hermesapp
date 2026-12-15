@@ -81,4 +81,13 @@ struct SpokenAnswersTests {
         #expect(tail.count <= 40)
         #expect(tail == "…moving the app to Swift 6, step by step")
     }
+
+    @Test func liveActivityLineFollowsCaptions() {
+        #expect(SpokenAnswers.liveActivityLine("Check the NAS.", showsCaptions: true) == "Check the NAS.")
+        #expect(SpokenAnswers.liveActivityLine("Check the NAS.", showsCaptions: false) == nil)
+        #expect(SpokenAnswers.liveActivityLine(nil, showsCaptions: true) == nil)
+        #expect(SpokenAnswers.liveActivityLine("   ", showsCaptions: true) == nil)
+        let long = "Here’s the full picture of moving the app to Swift 6, step by step"
+        #expect(SpokenAnswers.liveActivityLine(long, showsCaptions: true, limit: 40) == SpokenAnswers.tail(long, limit: 40))
+    }
 }

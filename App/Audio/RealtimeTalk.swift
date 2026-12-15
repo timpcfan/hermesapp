@@ -69,9 +69,6 @@ final class RealtimeTalk: NSObject {
     #endif
     static let logger = Logger(subsystem: "co.caffeinatedcode.hermes", category: "talk")
 
-    /// GPT-Live keeps appended text to this many characters a message.
-    static let appendLimit = 1400
-
     // MARK: Starting and ending
 
     /// Connects: the offer goes to the gateway, the answer comes back, audio flows. `history` is
@@ -156,21 +153,15 @@ final class RealtimeTalk: NSObject {
 
     /// Quiet progress for the voice ("Hermes is working: running a command. Not done yet.").
     func think(_ delegation: String?, _ text: String) {
-        let content = text.split(whereSeparator: \.isWhitespace).joined(separator: " ")
-        guard !content.isEmpty else { return }
-        send(.object([
-            "type": .string("session.thinking.append"), "delegation_id": delegation.map(JSONValue.string) ?? .null,
-            "event_id": .string(nextEventID("think")), "content": .string(String(content.prefix(Self.appendLimit))),
-        ]))
+        guard let event = RealtimeEvents.thinking(delegation: delegation, eventID: nextEventID("think"), text: text) else { return }
+        send(event)
     }
 
-    /// A result for the voice to say (it paraphrases).
-    func speak(_ delegation: String, _ text: String) {
-        for chunk in Self.chunks(text) {
-            send(.object([
-                "type": .string("session.commentary.append"), "delegation_id": .string(delegation),
-                "event_id": .string(nextEventID("say")), "content": .string(chunk),
-            ]))
+    /// A result for the voice to say (it paraphrases). `nil` is an ask that outlived its
+    /// delegation (an approval still waiting from before Realtime connected).
+    func speak(_ delegation: String?, _ text: String) {
+        for chunk in RealtimeEvents.chunks(text) {
+            send(RealtimeEvents.commentary(delegation: delegation, eventID: nextEventID("say"), content: chunk))
         }
     }
 
@@ -186,23 +177,6 @@ final class RealtimeTalk: NSObject {
         #if os(iOS)
         device?.engineRestarted()
         #endif
-    }
-
-    /// Sentences, cut to the append limit.
-    static func chunks(_ text: String) -> [String] {
-        var chunks: [String] = []
-        var current = ""
-        for sentence in text.components(separatedBy: ". ") {
-            let piece = current.isEmpty ? sentence : current + ". " + sentence
-            if piece.count > appendLimit, !current.isEmpty {
-                chunks.append(current + ".")
-                current = sentence
-            } else {
-                current = piece
-            }
-        }
-        if !current.trimmingCharacters(in: .whitespaces).isEmpty { chunks.append(String(current.prefix(appendLimit))) }
-        return chunks
     }
 
     // MARK: Internals
