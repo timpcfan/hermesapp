@@ -481,7 +481,7 @@ struct CommentField: NSViewRepresentable {
 /// screen.
 final class CommentTextView: NSTextView {
     var onSave: (() -> Void)?
-    private var keyObserver: NSObjectProtocol?
+    private var keyObserver: (any NSObjectProtocol)?
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -495,7 +495,7 @@ final class CommentTextView: NSTextView {
         keyObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
         ) { [weak self] _ in
-            self?.claimKeys()
+            Task { @MainActor [weak self] in self?.claimKeys() }
         }
         claimKeys()
     }
