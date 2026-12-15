@@ -110,6 +110,7 @@ final class MediaPage: Identifiable {
         guard !isVideo, task == nil else { return }
         if case .shown = content { return }
         let source = source
+        let path = item.media.src
         let references = references
         content = .loading
         task = Task { [weak self] in
@@ -127,7 +128,7 @@ final class MediaPage: Identifiable {
                     return
                 }
                 try Task.checkCancellation()
-                guard let image = await MediaDecoder.image(bytes) else { throw MediaPageUndecodable() }
+                guard let image = await MediaDecoder.image(bytes, path: path) else { throw MediaPageUndecodable() }
                 try Task.checkCancellation()
                 self?.data = bytes
                 self?.content = .shown(image)
@@ -181,7 +182,10 @@ nonisolated enum MediaDecoder {
     static let maxPixels = 3072
 
     @concurrent
-    static func image(_ data: Data, maxPixels: Int = maxPixels) async -> CGImage? {
+    static func image(_ data: Data, path: String, maxPixels: Int = maxPixels) async -> CGImage? {
+        if MediaFileType(path: path)?.mimeType == "image/svg+xml" {
+            return await DrawnBlockRenderer.shared.svgImage(data, maxPixels: maxPixels)
+        }
         guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
         else { return nil }
         let options: [CFString: Any] = [

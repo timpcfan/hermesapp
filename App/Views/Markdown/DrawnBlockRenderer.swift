@@ -34,6 +34,7 @@ final class DrawnBlockRenderer: NSObject, WKNavigationDelegate {
         var look: Look
         /// Pixels per point.
         var scale: CGFloat
+        var sideLimit: Int = 4096
     }
 
     /// The colours and type size a diagram or formula is drawn in.
@@ -100,6 +101,16 @@ final class DrawnBlockRenderer: NSObject, WKNavigationDelegate {
         cache.object(forKey: Key(request))
     }
 
+    /// Use the same offline image sandbox as SVG blocks. Keep the original file for sharing.
+    func svgImage(_ data: Data, maxPixels: Int) async -> CGImage? {
+        guard data.count <= DrawnBlock.maxLength(.svg), !Task.isCancelled,
+              let source = String(data: data, encoding: .utf8) else { return nil }
+        let request = Request(block: DrawnBlock(kind: .svg, source: source),
+                              look: look(dark: false, highContrast: false, font: 16),
+                              scale: 3, sideLimit: maxPixels)
+        return await draw(request).image
+    }
+
     /// Draws the block, or waits for the same drawing already under way.
     func draw(_ request: Request) async -> Drawing {
         if let done = drawing(for: request) { return done }
@@ -136,7 +147,7 @@ final class DrawnBlockRenderer: NSObject, WKNavigationDelegate {
             "kind": request.block.kind.rawValue,
             "source": request.block.source,
             "scale": Double(request.scale),
-            "maxSide": Self.maxSide,
+            "maxSide": min(request.sideLimit, Self.maxSide),
             "maxPixels": Self.maxPixels,
             "theme": [
                 "dark": request.look.dark, "font": request.look.font, "canvas": request.look.canvas,

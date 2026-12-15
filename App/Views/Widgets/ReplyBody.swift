@@ -431,7 +431,7 @@ private struct ReplyMediaTile: View {
                 } else {
                     let (data, _) = try await client.downloadPicture(path, profile: profile)
                     try Task.checkCancellation()
-                    guard let image = await MediaDecoder.image(data, maxPixels: pixels) else { throw ReplyMediaUndecodable() }
+                    guard let image = await MediaDecoder.image(data, path: path, maxPixels: pixels) else { throw ReplyMediaUndecodable() }
                     entry = ReplyMediaCache.Entry(image: image, duration: nil)
                 }
                 try Task.checkCancellation()

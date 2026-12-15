@@ -18,6 +18,7 @@ public struct MediaFileType: Sendable, Hashable {
     /// Videos are only the ones Hermes streams (`/api/files/stream` answers 415 for any other
     /// suffix) and the system player plays: MPEG-4 and QuickTime.
     private static let byExtension: [String: MediaFileType] = [
+        "svg": .init(kind: .picture, mimeType: "image/svg+xml", uniformType: "public.svg-image", name: "SVG"),
         "jpg": .init(kind: .picture, mimeType: "image/jpeg", uniformType: "public.jpeg", name: "JPEG"),
         "jpeg": .init(kind: .picture, mimeType: "image/jpeg", uniformType: "public.jpeg", name: "JPEG"),
         "png": .init(kind: .picture, mimeType: "image/png", uniformType: "public.png", name: "PNG"),

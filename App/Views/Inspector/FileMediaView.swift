@@ -225,7 +225,7 @@ final class FileMediaModel {
                     let (data, _) = try await backend.downloadPicture(path, profile: profile)
                     try Task.checkCancellation()
                     let size = await MediaDecoder.pixelSize(data)
-                    guard let image = await MediaDecoder.image(data) else { throw FileMediaUndecodable() }
+                    guard let image = await MediaDecoder.image(data, path: path) else { throw FileMediaUndecodable() }
                     try Task.checkCancellation()
                     self?.pixels = size
                     self?.bytes = Int64(data.count)

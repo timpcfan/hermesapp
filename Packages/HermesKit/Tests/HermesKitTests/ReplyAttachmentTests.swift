@@ -20,6 +20,16 @@ struct ReplyAttachmentTests {
     MEDIA:/Users/me/out/bundle.zip
     """
 
+    @Test func svgAttachmentsJoinPicturesWithoutChangingOrdinaryLinks() throws {
+        let files = ReplyAttachment.parse("MEDIA:/tmp/icon.SVG\nMEDIA:/tmp/chart.png\nMEDIA:/tmp/page.html")
+        #expect(files.map(\.kind) == [.picture, .picture, .document])
+        #expect(ReplyAttachment.viewerFiles(in: [.attachments(files)]).map(\.fileName) == ["icon.SVG", "chart.png"])
+        let icon = try #require(files.first)
+        #expect(icon.media.kind == .image)
+        #expect(GatewayFileOpening.opensInPreview(icon.path))
+        #expect(MediaFileType(path: icon.media.src)?.mimeType == "image/svg+xml")
+    }
+
     // MARK: Which lines are files
 
     @Test func eachKindIsReadFromItsExtension() {
