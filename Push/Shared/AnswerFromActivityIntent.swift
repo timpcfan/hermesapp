@@ -13,21 +13,29 @@ struct AnswerFromActivityIntent: LiveActivityIntent {
 
     @Parameter(title: "Gateway") var gatewayID: String
     @Parameter(title: "Chat") var sessionID: String
+    @Parameter(title: "Profile") var profile: String?
     @Parameter(title: "Request") var requestID: String
     @Parameter(title: "Allow") var allow: Bool
 
     init() {}
 
-    init(gatewayID: UUID, sessionID: String, requestID: String, allow: Bool) {
+    init(gatewayID: UUID, sessionID: String, profile: String? = nil, requestID: String, allow: Bool) {
         self.gatewayID = gatewayID.uuidString
         self.sessionID = sessionID
+        self.profile = profile
         self.requestID = requestID
         self.allow = allow
     }
 
     func perform() async throws -> some IntentResult {
         #if !HERMES_WIDGET
-        await ActivityAnswering.answer(gatewayID: UUID(uuidString: gatewayID), sessionID: sessionID, requestID: requestID, allow: allow)
+        await ActivityAnswering.answer(
+            gatewayID: UUID(uuidString: gatewayID),
+            sessionID: sessionID,
+            profile: profile,
+            requestID: requestID,
+            allow: allow
+        )
         #endif
         return .result()
     }

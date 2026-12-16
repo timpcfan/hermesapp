@@ -76,7 +76,15 @@ public struct NoticeRouting: Sendable {
     /// The chat a link names (`ChatLink`, a Live Activity's tap), only when the app knows it: a
     /// Bot's own chat opens the Bot, a listed chat opens itself, and anything else is nil. Unlike a
     /// notice, a link can come from any app, so it never opens a chat by an id the list doesn't hold.
-    public func knownChat(_ id: String) -> NoticeDestination? {
+    public func knownChat(_ id: String, profile: String? = nil) -> NoticeDestination? {
+        let normalizedProfile = TurnActivityState.normalizeProfile(profile)
+        if let bot = botChats[id], normalizedProfile == nil || bot.caseInsensitiveCompare(normalizedProfile!) == .orderedSame {
+            return .bot(bot)
+        }
+        if let home, let normalizedProfile {
+            let profiledKey = ProfileRowKey.key(storedID: id, profile: normalizedProfile, home: home)
+            if let key = chatKeys[profiledKey] { return .chat(key) }
+        }
         if let bot = botChats[id] { return .bot(bot) }
         if let key = chatKeys[id] { return .chat(key) }
         return nil

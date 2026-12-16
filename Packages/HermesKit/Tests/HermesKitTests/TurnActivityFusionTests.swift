@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import HermesKit
 @testable import HermesPush
 
 @Suite("Turn Activity Fusion 02")
@@ -401,5 +402,52 @@ struct TurnActivityFusionTests {
         shared.setBotFaces(["ops": look], gateway: gw1)
         #expect(shared.botFaces(gateway: gw1)["ops"] == look)
         #expect(shared.botFaces(gateway: gw2).isEmpty)
+    }
+
+    @Test("NoticeRouting.knownChat disambiguates identical session IDs by profile")
+    func noticeRoutingKnownChatProfileScoped() {
+        let routing = NoticeRouting(
+            botChats: ["bot_sess": "ops"],
+            chatKeys: [
+                "shared_id": "shared_id",
+                "p:ops:shared_id": "p:ops:shared_id",
+            ],
+            home: "default"
+        )
+        #expect(routing.knownChat("shared_id", profile: nil) == .chat("shared_id"))
+        #expect(routing.knownChat("shared_id", profile: "ops") == .chat("p:ops:shared_id"))
+        #expect(routing.knownChat("bot_sess", profile: "ops") == .bot("ops"))
+        #expect(routing.knownChat("unknown_id", profile: "ops") == nil)
+    }
+
+    @Test("AppPushClient.setActivity sends v2 focus fields while keeping legacy session_id")
+    func appPushClientSetActivityV2() async throws {
+        actor Capture {
+            var args: [String] = []
+            func append(_ s: String) { args.append(s) }
+        }
+        let capture = Capture()
+        let client = AppPushClient { _, params in
+            if let arg = params["arg"]?.stringValue { await capture.append(arg) }
+            return .object(["type": .string("plugin"), "output": .string(#"{"ok": true}"#)])
+        }
+        try await client.setActivity(
+            deviceID: "dev-1",
+            token: "abcdef0123456789abcdef0123456789",
+            sessionID: "sess_b",
+            activityID: "act-1",
+            protocolVersion: 2,
+            focusSessionID: "sess_b",
+            focusProfile: "ops",
+            action: "focus"
+        )
+        let sent = try #require(await capture.args.first)
+        #expect(sent.hasPrefix("activity {"))
+        let json = try JSONDecoder().decode(JSONValue.self, from: Data(sent.dropFirst("activity ".count).utf8))
+        #expect(json["protocol"]?.doubleValue == 2)
+        #expect(json["session_id"]?.stringValue == "sess_b")
+        #expect(json["focus_session_id"]?.stringValue == "sess_b")
+        #expect(json["focus_profile"]?.stringValue == "ops")
+        #expect(json["action"]?.stringValue == "focus")
     }
 }

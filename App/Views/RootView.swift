@@ -199,9 +199,9 @@ struct RootView: View {
         }
         .onOpenURL { url in
             #if os(iOS)
-            if !openChatLink(url), !openShareLink(url), !ignoresBoardLink(url) { router.open(url) }
+            if !openChatLink(url), !openActivityListLink(url), !openShareLink(url), !ignoresBoardLink(url) { router.open(url) }
             #else
-            if !openChatLink(url), !ignoresBoardLink(url) { router.open(url) }
+            if !openChatLink(url), !openActivityListLink(url), !ignoresBoardLink(url) { router.open(url) }
             #endif
         }
         #if os(iOS)
@@ -362,6 +362,17 @@ struct RootView: View {
                 #else
                 .presentationSizing(.page)
                 #endif
+        case .activeTasks(let gatewayID):
+            if let workspace = app.workspaces[gatewayID] {
+                ActiveTasksSheet(gatewayID: gatewayID, workspace: workspace) {
+                    router.sheet = nil
+                }
+                #if os(macOS)
+                .frame(minWidth: 420, idealWidth: 480, minHeight: 360, idealHeight: 520)
+                #else
+                .presentationDetents([.medium, .large])
+                #endif
+            }
         }
     }
 
@@ -381,6 +392,20 @@ struct RootView: View {
         #else
         workspace.showChatList()
         #endif
+        return true
+    }
+
+    /// `hermesapp://activities?gateway=<id>` (the Live Activity's multi-task footer,
+    /// `docs/notifications.md` §4): opens Pilot's same-gateway active tasks sheet so the person
+    /// can jump into any running session or switch which task stays focused on the main card.
+    private func openActivityListLink(_ url: URL) -> Bool {
+        guard let link = ActivityListLink(url: url, acceptedSchemes: PairingLink.acceptedSchemes) else { return false }
+        guard app.workspaces[link.gateway] != nil else {
+            windowWorkspace?.showChatList()
+            return true
+        }
+        app.select(link.gateway, in: router.windowID)
+        router.sheet = .activeTasks(link.gateway)
         return true
     }
 

@@ -25,6 +25,8 @@ enum WindowSheet: Identifiable {
     case skills
     /// Stats, over the window on iPad and Mac.
     case monitoring
+    /// Same-gateway active tasks opened from the Live Activity's multi-task footer (`ActivityListLink`).
+    case activeTasks(UUID)
 
     var id: String {
         switch self {
@@ -35,6 +37,7 @@ enum WindowSheet: Identifiable {
         case .tasks: "tasks"
         case .skills: "skills"
         case .monitoring: "monitoring"
+        case .activeTasks(let gatewayID): "active-tasks-\(gatewayID)"
         case .pairing(let botID): "pairing-\(botID)"
         case .connect(let link, _): "connect-\(link.primaryURL.absoluteString)"
         case .scanner: "scanner"

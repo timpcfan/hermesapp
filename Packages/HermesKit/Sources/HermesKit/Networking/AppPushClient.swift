@@ -213,12 +213,27 @@ public struct AppPushClient: Sendable {
         return Int(answer["open"]?.doubleValue ?? 0)
     }
 
-    /// A Live Activity started (`token`) or ended (`nil`) for a chat.
-    public func setActivity(deviceID: String, token: String?, sessionID: String?, activityID: String?) async throws {
+    /// A Live Activity started (`token`), changed focus (`action: "focus"`) or ended (`nil`).
+    /// Protocol v2 sends `protocol: 2` plus `focus_session_id` / `focus_profile` while still
+    /// populating `session_id` so older v1 plugins continue tracking the focused session.
+    public func setActivity(
+        deviceID: String,
+        token: String?,
+        sessionID: String?,
+        activityID: String?,
+        protocolVersion: Int? = nil,
+        focusSessionID: String? = nil,
+        focusProfile: String? = nil,
+        action: String? = nil
+    ) async throws {
         var args: [String: JSONValue] = ["device_id": .string(deviceID)]
         if let token { args["token"] = .string(token) }
         if let sessionID { args["session_id"] = .string(sessionID) }
         if let activityID { args["activity_id"] = .string(activityID) }
+        if let protocolVersion { args["protocol"] = .number(Double(protocolVersion)) }
+        if let focusSessionID { args["focus_session_id"] = .string(focusSessionID) }
+        if let focusProfile, !focusProfile.isEmpty { args["focus_profile"] = .string(focusProfile) }
+        if let action { args["action"] = .string(action) }
         _ = try await run("activity", args)
     }
 

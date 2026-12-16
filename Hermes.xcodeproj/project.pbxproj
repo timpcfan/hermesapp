@@ -109,6 +109,7 @@
 		44ED42635D980BA1BE34A607 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = BF7AE21B71BAB7DB97797752 /* SettingsView.swift */; };
 		453879F5AF70D6DCA4E17BE9 /* MediaZoomAndPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20AB680A8363EE4EE31C4558 /* MediaZoomAndPlayer.swift */; };
 		46B8DDFB84FBE174CDDCC7D5 /* HermesPush in Frameworks */ = {isa = PBXBuildFile; productRef = 5100437768E2C0FC4BBEAA6A /* HermesPush */; };
+		4864B8AA5ADEE960F8A8AE92 /* ViewAgentUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1EB9B6BEE064E00A4CC11A43 /* ViewAgentUITests.swift */; };
 		48EA057ED8531546EDFAD8AB /* UniformTypeIdentifiers.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 48BD34B36E3DA0B94C71097F /* UniformTypeIdentifiers.framework */; };
 		4948B7AD2D875F3C844E8D93 /* MonitoringNavigation.swift in Sources */ = {isa = PBXBuildFile; fileRef = D82FAC1B67DBD9DC11051666 /* MonitoringNavigation.swift */; };
 		4A086E91BF42966BA121E3CB /* SpokenMessages.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C3EC43231CE0C77CA20F7BE /* SpokenMessages.swift */; };
@@ -153,6 +154,7 @@
 		62CB8A117202C05FF5342482 /* PairingScanner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6503D50FE251017B2F3A4A76 /* PairingScanner.swift */; };
 		63FE8E809D2365A8AF19E9CC /* Palette.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A1CBED0AAD3FDE87A4E72B /* Palette.swift */; };
 		64643004D312EC1013CB8903 /* WidgetStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = C96731735B7A4F027C2B939A /* WidgetStyle.swift */; };
+		65A12D3B3226D998118BD08B /* ActiveTasksSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = B621861E152F09F705B0AF3E /* ActiveTasksSheet.swift */; };
 		6645AF31D60F00E646F58226 /* ScreenLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 933DF3C59199DA5AA7CD64D7 /* ScreenLock.swift */; };
 		664A910B217D5ADF0CDA9BC5 /* BotMainChatCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E186E16BC78CAB4588AE87E8 /* BotMainChatCard.swift */; };
 		665755A319E2B05399C5E076 /* ChangesModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9D2D5DCEF43257F63678086 /* ChangesModel.swift */; };
@@ -485,6 +487,7 @@
 		1B4F3531DAC5AE58784937A6 /* InspectorTabWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorTabWindow.swift; sourceTree = "<group>"; };
 		1C3EC43231CE0C77CA20F7BE /* SpokenMessages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpokenMessages.swift; sourceTree = "<group>"; };
 		1D7C3D8889E2F335D5966AF1 /* BotRoster.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotRoster.swift; sourceTree = "<group>"; };
+		1EB9B6BEE064E00A4CC11A43 /* ViewAgentUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewAgentUITests.swift; sourceTree = "<group>"; };
 		1EEB48E5D8ECCD6F6B3537E8 /* InspectorModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorModel.swift; sourceTree = "<group>"; };
 		1F1848A93EBD13325AEB3483 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
 		1F96872BC70B063149D21947 /* AppPluginsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppPluginsModel.swift; sourceTree = "<group>"; };
@@ -704,6 +707,7 @@
 		B44702411639E8D97E9C1E82 /* TurnActivityController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnActivityController.swift; sourceTree = "<group>"; };
 		B4E8D804398B2FA4A08F5813 /* HermesVoiceEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HermesVoiceEngine.swift; sourceTree = "<group>"; };
 		B5F0A1D9EA4D45C85DCE5267 /* SetupFlow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupFlow.swift; sourceTree = "<group>"; };
+		B621861E152F09F705B0AF3E /* ActiveTasksSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ActiveTasksSheet.swift; sourceTree = "<group>"; };
 		B6CE9610C52E4823749DE17A /* MacPasswordsPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPasswordsPane.swift; sourceTree = "<group>"; };
 		B7DEA8D56275CE408F7C096A /* InboxList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InboxList.swift; sourceTree = "<group>"; };
 		B83C2D7B4FEAF12F2B50F155 /* TalkShortcuts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkShortcuts.swift; sourceTree = "<group>"; };
@@ -1203,6 +1207,7 @@
 				15FE26933154EBF12B5A749D /* RequestCardUITests.swift */,
 				9C824EFFEA9BFDA9D3771D52 /* RowCountUITests.swift */,
 				544BA2966BE8A104F675577A /* ToolbarButtonsUITests.swift */,
+				1EB9B6BEE064E00A4CC11A43 /* ViewAgentUITests.swift */,
 				30FD5A4F9BCB3E9CEFDF9CBA /* VoiceOverFocusUITests.swift */,
 				50BD332B5E6974D145FD6A19 /* VoiceUITests.swift */,
 				2BF7364666C120B869D7095D /* WidgetGalleryUITests.swift */,
@@ -1546,6 +1551,7 @@
 		C83760ED95506A3F79A21CB1 /* App */ = {
 			isa = PBXGroup;
 			children = (
+				B621861E152F09F705B0AF3E /* ActiveTasksSheet.swift */,
 				6AFB1CC865189FD4112A877C /* MacNotifier.swift */,
 				9056EA027A87EF84EE487D10 /* NotificationSettingsView.swift */,
 				4ABE779FF5657A35A4130CED /* PushAppDelegate.swift */,
@@ -1994,6 +2000,7 @@
 				1D29FFEFED30AD19557D7263 /* RequestCardUITests.swift in Sources */,
 				AB8ABC06F2FB77A0DEFBF460 /* RowCountUITests.swift in Sources */,
 				8F2AE4ED6EC7B2BA91EBCE9D /* ToolbarButtonsUITests.swift in Sources */,
+				4864B8AA5ADEE960F8A8AE92 /* ViewAgentUITests.swift in Sources */,
 				8A115017ABCA5F77E39E3272 /* VoiceOverFocusUITests.swift in Sources */,
 				C28896533AA3CF30D16E846E /* VoiceUITests.swift in Sources */,
 				CBE81E73B7A75266EABC750C /* WidgetGalleryUITests.swift in Sources */,
@@ -2006,6 +2013,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3AB9E4CB87F978FBCAEB8D12 /* AccessSignInSheet.swift in Sources */,
+				65A12D3B3226D998118BD08B /* ActiveTasksSheet.swift in Sources */,
 				BA709E899934F1B0D0D9D4D4 /* AgentCapabilitiesViews.swift in Sources */,
 				811C60221E93FF0262AE4973 /* AgentEntryViews.swift in Sources */,
 				09C481BFBF3E80CED2842505 /* AgentIdentityView.swift in Sources */,

@@ -59,6 +59,9 @@ extension PushCenter {
             Task { await removeDelivered(requests: [old.id]) }
             #endif
         }
+        #if os(iOS)
+        (activities as? TurnActivityController)?.approvalChanged(in: conversation, approval: approval, replacing: old)
+        #endif
         guard let approval, approval.id != old?.id else { return }
         // A chat nobody opened (setup's About You) is no moment to ask (`docs/onboarding.md` §4).
         if !conversation.sentInBackground { considerAsking(.approval) }
@@ -75,6 +78,7 @@ extension PushCenter {
         #if os(iOS)
         let gone = before.subtracting(now)
         if !gone.isEmpty { Task { await removeDelivered(requests: gone) } }
+        (activities as? TurnActivityController)?.requestsChanged(in: conversation, requests: requests, old: old)
         #endif
         #if os(macOS)
         for id in before.subtracting(now) { MacNotifier.shared.resolved(id) }

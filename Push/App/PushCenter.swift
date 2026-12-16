@@ -716,6 +716,9 @@ final class PushCenter {
     /// the gateway is being removed.
     private func finishLeaving(_ workspace: BotWorkspace, removed: Bool) {
         if removed {
+            #if os(iOS)
+            (activities as? TurnActivityController)?.gatewayRemoved(workspace.id)
+            #endif
             shared.forget(appID: workspace.id)
         } else {
             // The stop holds on every device until Set Up (`docs/notifications.md` §1.2).
@@ -992,7 +995,7 @@ final class PushCenter {
         await followReads(in: notice)
         await applyBadge()
         #if os(iOS)
-        (activities as? TurnActivityController)?.requestsResolved(ids)
+        (activities as? TurnActivityController)?.requestsResolved(ids, gatewayID: gatewayID(of: notice))
         #endif
     }
 
@@ -1065,7 +1068,7 @@ final class PushCenter {
     }
 
     private func open(_ link: ChatLink, in workspace: BotWorkspace) {
-        switch routing(in: workspace).knownChat(link.session) {
+        switch routing(in: workspace).knownChat(link.session, profile: link.profile) {
         case .bot(let profile)?:
             workspace.sidebarMode = .bots
             workspace.selection = .bot(profile)
@@ -1168,6 +1171,12 @@ final class PushCenter {
         facesRenderedAt[workspace.id] = .now
         shared.setBotNames(Dictionary(roster.profiles.map { ($0.name, $0.title) }, uniquingKeysWith: { first, _ in first }),
                            gateway: workspace.id)
+        var drawnFaces: [String: FaceLook] = [:]
+        for bot in roster.profiles {
+            let appearance = roster.appearance(for: bot)
+            if appearance.imageURL == nil { drawnFaces[bot.name] = appearance.look }
+        }
+        shared.setBotFaces(drawnFaces, gateway: workspace.id)
         // Faces drawn before the current style (`docs/bot-faces.md`) are drawn again once.
         let styleKey = "faces.style", style = 4
         let restyle = shared.defaults.integer(forKey: styleKey) != style

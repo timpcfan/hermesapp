@@ -415,32 +415,51 @@ enum PushResponder {
 /// Answers from the Live Activity's buttons (`AnswerFromActivityIntent`).
 enum ActivityAnswering {
     @MainActor
-    static func answer(gatewayID: UUID?, sessionID: String, requestID: String, allow: Bool) async {
+    static func answer(gatewayID: UUID?, sessionID: String, profile: String? = nil, requestID: String, allow: Bool) async {
         let center = PushCenter.shared
-        guard let gatewayID else { return }
+        guard let gatewayID, !sessionID.isEmpty, !requestID.isEmpty else { return }
         let installation = center.installationID(for: gatewayID) ?? ""
         #if os(iOS)
-        let route = (center.activities as? TurnActivityController)?.answerRoute(gatewayID: gatewayID)
+        let controller = center.activities as? TurnActivityController
+        let verification = controller?.verifyIntentAnswer(
+            gatewayID: gatewayID, sessionID: sessionID, profile: profile, requestID: requestID, allow: allow
+        )
+        let route = verification?.route ?? controller?.answerRoute(gatewayID: gatewayID, sessionID: sessionID, requestID: requestID)
+        let resolvedProfile = verification?.profile
+            ?? TurnActivityState.normalizeProfile(profile)
+            ?? center.shared.botChats(gateway: gatewayID)[sessionID]
         #else
+        let verification: (refusal: PushResponder.Failure?, route: PushNotice.Answer?, profile: String?)? = nil
         let route: PushNotice.Answer? = nil
+        let resolvedProfile = TurnActivityState.normalizeProfile(profile) ?? center.shared.botChats(gateway: gatewayID)[sessionID]
         #endif
         var notice = PushNotice(
             kind: .approval, id: requestID, thread: sessionID, sessionID: sessionID, requestID: requestID,
             gateway: .init(id: installation, name: center.shared.gateways[installation]?.name ?? ""),
             answer: route ?? .init(via: "socket", sessionID: sessionID)
         )
-        // A Bot's session is found by its profile; without it Hermes answers `not_found`.
-        notice.profile = center.shared.botChats(gateway: gatewayID)[sessionID]
+        // A Bot's or multi-profile chat's session is found by its profile; without it Hermes answers `not_found`.
+        notice.profile = resolvedProfile
         do {
-            // Deny needs no check: it can only stop something.
+            if let refusal = verification?.refusal { throw refusal }
+            // Deny needs no pre-check: it can only stop something.
             if allow { try await PushResponder.checkActivityApproval(notice, center: center) }
             try await PushResponder.approve(notice, choice: allow ? .once : .deny, center: center)
             await center.removeDelivered(requests: [requestID])
             await center.refreshBadge()
             #if os(iOS)
-            (center.activities as? TurnActivityController)?.requestsResolved([requestID])
+            controller?.requestsResolved([requestID], gatewayID: gatewayID)
             #endif
         } catch {
+            // Never mark the request resolved on transport/refusal failure; only clear when Hermes
+            // confirmed the request is already expired or stopped waiting.
+            #if os(iOS)
+            if case PushResponder.Failure.expired? = error as? PushResponder.Failure {
+                controller?.requestsResolved([requestID], gatewayID: gatewayID)
+            } else if case PushResponder.Failure.stoppedWaiting? = error as? PushResponder.Failure {
+                controller?.requestsResolved([requestID], gatewayID: gatewayID)
+            }
+            #endif
             await PushResponder.reportFailure(notice, error: error, center: center)
         }
     }
