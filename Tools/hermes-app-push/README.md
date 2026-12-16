@@ -80,7 +80,10 @@ Scheduled tasks: `deliver: apppush`, and `failure_deliver: apppush:fail` to hear
 | the app's `read` (a chat or group chat read on another device) | background "read" push to devices away from the app that were sent a reply or Bot message for it or count it, and a badge-only push (`aps {badge}`) to those that count unread chats. A reply or message read before its notice goes notifies nothing | — | — |
 
 Live Activities: `pre_llm_call`, `pre_tool_call`, approvals and questions, and `on_session_end` update the
-activity a device registered for that chat.
+activity a device registered. Protocol v1 clients receive updates strictly for their registered `session_id`;
+protocol v2 clients receive gateway-wide multi-task state inside `content-state.sealed` (stable per-device
+focus, temporary FIFO priority overrides for waiting requests, fallback on finish, and `end` only when the
+last active task finishes), bounded to 4 KB.
 
 Rules: one notice per request (`apns-collapse-id` = request id), `apns-expiration` = the request's
 deadline, no push to a device showing that chat, none to a Mac whose app is running (it posts its own),
@@ -99,7 +102,7 @@ Plugins can't add gateway RPC methods, so the app calls
 | `preferences` | `device_id`, `preferences` | the stored preferences |
 | `presence` | `device_id`, `state` (`foreground` + `session_id`, `running`, `away`), `live` (chats the app notifies about itself, the Mac), `sync` (with `away`: chats to keep current; a turn ending in one sends the device a background `sync` push, at most one a minute), `unread` and `muted` (with `away`: `{chats, rooms}`, what the app icon's badge counts and what it never counts; at most 200 of each), `listed` (with `away`: every chat the app lists; only those count), `unmarked` (with `away`: listed chats Hermes never marked, which count only once a `read` names them) | `open`, `read` (the last six hours' reads, as notices list them) |
 | `read` | `device_id` (the device that read), `chats` (session ids), `rooms` (group chat ids), at most 50 of each | `ok`, `open` |
-| `activity` | `device_id`, `token` (or none to end), `session_id`, `activity_id` | `ok` |
+| `activity` | `device_id`, `token` (none to end, or omitted with `action: "focus"`), `session_id`, `activity_id`; protocol v2 adds `protocol: 2`, `focus_session_id`, `focus_profile`, `action` | `ok` |
 | `status` | `device_id` (optional) | version, relay, devices, registered, preferences, open, read |
 | `test` | `device_id` | sends a test notice now |
 | `host` | none | `host {os, machine_id, jobs}`: Hermes's launchd jobs on this Mac (gateways, dashboards and their proxies) with `label`, `role`, `plist`, `process_type`, `spawn_type`, `pid`, `priority` |

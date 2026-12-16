@@ -96,7 +96,7 @@ chat, and an older Hermes gets the command without a session, as before. `/app-w
 | `preferences` | `device_id`, `preferences` | the stored preferences |
 | `presence` | `device_id`, `state` (`foreground` with `session_id`, `running`, `away`), `live`, `sync` (with `away`: the chats to keep current, at most 20), `unread` and `muted` (with `away`: `{chats, rooms}`, the chats the app icon badge counts, one session id each, and the muted ones, when it counts unread chats) with `listed` (every chat its list shows, the only ones the plugin may add; 1.4.2), `unmarked` (the listed chats Hermes never marked, which it adds only once a `read` names them; 1.4.7), `badge_others` (what the person's other gateways add to the badge; plugin 1.4.0) and `badge` (what the icon shows as the app leaves; 1.4.5) | `open` (open requests), `read` (the last six hours' reads, as notices list them; 1.4.6) |
 | `read` | `device_id` (the device that read), `chats` (session ids: each chat's id and its lineage root, a Bot Chat's stored id), `rooms` (group room ids). Plugin 1.4.0 | `ok`, `open` |
-| `activity` | `device_id`, `token` (none to end), `session_id`, `activity_id` | `ok` |
+| `activity` | `device_id`, `token` (none to end, or omitted with `action: "focus"`), `session_id`, `activity_id`, and (protocol v2, plugin 1.5.0) `protocol: 2`, `focus_session_id`, `focus_profile`, `action` (`register` / `focus` / `end`) | `ok` |
 | `status` | `device_id` | `version`, `gateway`, `relay_error`, `devices`, `registered`, `preferences`, `open`, `read` (1.4.6) |
 | `test` | `device_id` | sends a test notice now |
 | `host` | none | `host {os, machine_id, jobs}`: Hermes's launchd jobs on the gateway's Mac and how launchd runs them, for Settings → Setup → Priority ([setup.md](setup.md) §4.17; plugin 1.3.0) |
@@ -585,45 +585,57 @@ Rules:
 ## 4. Live Activity and Dynamic Island
 
 - ActivityKit starts activities only for an app in front, so the app starts one
-  (`TurnActivityController`, `pushType: .token`) when a turn has run 15 s while the app is showing,
-  or as the person leaves if a turn already has. One activity per gateway: the newest running turn
-  wins and replaces the older one. Its push token goes to the plugin (`/app-push activity`), which
-  sends the updates through the relay.
+  (`TurnActivityController`, `pushType: .token`) once any running turn on a gateway has passed 15 s
+  while the app is showing, or as the person leaves if a turn already has. One activity per gateway:
+  an existing focused task stays on top when new turns start on the same gateway; a footer bar
+  ("N more") summarizes other active tasks and links to Pilot's same-gateway Active Tasks sheet
+  (`ActivityListLink`, `<scheme>://activities?gateway=<gateway id>`), where tapping a row opens that
+  session and tapping Focus switches the main card. Its push token and focus go to the plugin
+  (`/app-push activity`, protocol v2), which tracks active tasks across profiles per gateway and
+  ends the activity (clearing the token, guarded by `activity_id`) only when the last active task on
+  that gateway finishes. Legacy v1 clients (which omit `protocol: 2`) still receive updates strictly
+  for their registered `session_id` and never receive cross-session overrides.
 - The plugin's updates carry only the phase in the clear (`content-state {phase, sealed}`); the
-  widget opens the rest with the device key. Updates the app makes itself carry the state as is
-  (`local`) with this installation's token (`PushShared.activityToken`, random, in the shared
-  Keychain, never sent anywhere); a `local` state without it, as a push through the relay would be,
-  is ignored.
+  widget opens the rest with the device key. All v2 routing, multi-task and summary fields stay
+  inside `sealed`, bounded to APNs's 4 KB limit (`notices.fit_activity_state`). Updates the app
+  makes itself carry the state as is (`local`) with this installation's token
+  (`PushShared.activityToken`, random, in the shared Keychain, never sent anywhere); a `local` state
+  without it, as a push through the relay would be, is ignored.
 - States (`TurnActivityState`):
-  - **Working:** the step from the latest tool ("Running a command: npm test", "Searching the web"),
-    progress from the plan (steps done of total), elapsed time. The plugin sends at most one working
+  - **Working:** header with Bot face/identity and system elapsed timer; title, prominent current
+    sanitized step (never raw tool output, arguments, paths, tokens or reasoning), optional recent
+    verified completed step with system relative time (omitted when none exists: foreground tool
+    completions and plugin plan-progress/request-resolution events only), and a right-hand circular
+    progress ring with `done / total` only when a real plan exists. Compact Island shows a small
+    progress ring around the avatar (when a plan exists) and a short action label; Minimal clearly
+    distinguishes waiting, done, failed, stale and progress. The plugin sends at most one working
     update every 12 s.
-  - **Needs you:** the command (or the question). Deny and Allow Once (`AnswerFromActivityIntent`, a
-    `LiveActivityIntent` that needs Face ID or the passcode) show only beside a command on one line
-    of at most 50 characters; anything longer opens the app. The app never puts a flagged command's
-    request on the activity it starts. Allow first reads the request back from Hermes (the session's
-    `prompts` on Hermes Agent 0.23, else its `open_requests`, or the run's pending approval): one
-    Hermes no longer lists is "Already answered", and a card fill or a flagged command gets "Answer
-    in Hermes" instead of an answer. A 0.23 prompt doesn't say whether the command was flagged, so
-    one that offers neither Allow in This Chat nor Always Allow, or carries an edit, is treated as
-    flagged.
-  - **Done:** the result line and whether it succeeded; it ends after 4 minutes.
+  - **Needs you (temporary priority override):** any visible task on the gateway waiting on an
+    approval, question or password temporarily takes priority on the card without overwriting the
+    underlying focus, with a system countdown when a deadline exists. Multiple pending requests
+    queue FIFO. Deny and Allow Once (`AnswerFromActivityIntent`, a `LiveActivityIntent` requiring
+    Face ID or passcode, bound to the requesting task's dynamic `(gateway, profile, session,
+    request)` rather than initial `attributes.sessionID`) show only when details are visible, the
+    activity is not stale or expired, routing is unambiguous, the command fits whole on one line of
+    at most 50 characters (never truncated with `…`), and it is neither flagged nor a card fill.
+    Allow first verifies the decrypted activity state and reads the request back from Hermes; failed
+    answers never report fake success. Once genuinely resolved, the card advances to the next
+    pending request, restores the original focused task if still active, or falls back to a
+    remaining running task.
+  - **Stale / Privacy:** when `staleDate` passes while working, the card indicates no recent updates
+    and prompts to check status; under Lock Screen privacy redaction or Show Message Text off,
+    details and quick buttons are hidden, showing only generic phase and active count.
+  - **Done:** the true result or failure line of the last finishing task; ends after 4 minutes.
 - Designs: `liveActivity`, `liveActivityNeedsYou`, `liveActivityDone`, `islandCompact`,
-  `islandCompactNeedsYou`, `islandExpanded`. A Bot with a drawn face shows it in the Island; others
-  show the Hermes wing.
+  `islandCompactNeedsYou`, `islandExpanded`. Drawn Bot faces are cached per gateway in `PushShared`
+  so remote pushes draw the active or overriding Bot's face; others show the Hermes wing.
 - A needs-you update alerts once (a kind-only alert with sound), so the Island expands by itself.
-- Answering anywhere moves the activity back to working ("Continuing"); the turn ending ends it, from
-  the app and from the plugin.
-- **Tapping it** (the Lock Screen view, the Island's compact or expanded view, anywhere but Deny
-  and Allow Once) opens its chat: the widget links to
-  `<scheme>://chat?gateway=<gateway id>&session=<session id>` (`ChatLink`, `hermesapp`, or
-  `hermesapp-dev` in Debug builds), and the app reads it beside the Board link. A Bot's own chat
-  opens as its Bot Chat, any other chat the list holds opens in Chats, switching the window to that
-  gateway first. The link only shows a chat: it never sends, answers, approves or starts anything,
-  and the app ignores whatever else it carries. An unknown gateway, or a chat the gateway's Bots
-  and chat list don't hold (once both have loaded), lands on the chat list and changes nothing
-  else: on iPhone the list comes back over what was open, and on iPad and Mac a sidebar put away
-  comes out beside it.
+- **Tapping it:** tapping the main card (Lock Screen or Island) opens the currently displayed task's
+  chat via `<scheme>://chat?gateway=<gateway id>&session=<session id>[&profile=<profile>]`
+  (`ChatLink`); tapping the multi-task footer opens Pilot's same-gateway Active Tasks sheet via
+  `<scheme>://activities?gateway=<gateway id>` (`ActivityListLink`). Both links only show existing
+  chats/lists and never send, answer, approve or mutate anything. An unknown gateway or chat lands
+  on the chat list.
 - Toggle: Settings → Notifications → Live Activity.
 
 ## 5. Asking for permission and settings
