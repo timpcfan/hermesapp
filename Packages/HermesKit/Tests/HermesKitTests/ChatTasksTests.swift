@@ -179,6 +179,25 @@ struct ChatTasksTests {
         #expect(tracker.archivedTeamIDs.isEmpty)
     }
 
+    @Test func partialFailuresKeepTheirOriginalNumberAndSeparateTeams() throws {
+        let rows = ["first", "second"].map { team in
+            JSONValue.object(["delegation_id": .string(team), "task_index": .number(2),
+                              "goal": .string("Same task"), "status": .string("timeout")])
+        }
+        var tracker = HelperTracker()
+        tracker.reconcile(list: .object(["subagents": .array([]), "delegations": .array(rows)]), sessionID: "rt")
+        var activity = ChatTaskActivity()
+        activity.updateHelpers(from: HelperTracker(), to: tracker)
+        #expect(activity.failures == 2)
+        let team = try #require(tracker.team(id: "first"))
+        let helper = try #require(team.topLevel.first)
+        #expect(team.number(of: helper) == "3")
+        #expect(team.displayCount(for: helper) == nil)
+        activity.viewedHelper(helper.id, in: team.id)
+        #expect(activity.failures == 1)
+        #expect(activity.helpers.first?.id == .helper(team: "second", id: "second-2"))
+    }
+
     @Test func anEmptyArchiveCannotEraseKnownFailures() {
         var tracker = HelperTracker()
         let failure = JSONValue.object(["delegation_id": .string("a"), "task_index": .number(0), "status": .string("timeout")])

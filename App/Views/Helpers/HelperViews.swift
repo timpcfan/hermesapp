@@ -84,8 +84,10 @@ enum HelperFormat {
     /// "Helper 1 of 4, Audit the app targets for strict concurrency, running, 1 minute 42".
     static func accessibility(_ helper: Helper, team: HelperTeam, now: Date) -> String {
         let number = team.number(of: helper)
-        let count = helper.parentID == nil ? team.total : team.children(of: helper.parentID ?? "").count
-        var parts = [String(localized: "Helper \(number) of \(count)"), helper.goal]
+        let position = team.displayCount(for: helper).map { count in
+            String(localized: "Helper \(number) of \(count)")
+        } ?? "#\(number) · \(team.id)"
+        var parts = [position, helper.goal]
         switch helper.status {
         case .queued: parts.append(String(localized: "waiting for a free slot"))
         case .running: parts.append(String(localized: "running"))
@@ -184,6 +186,12 @@ struct HelperRow: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(helper.status == .queued ? Theme.secondaryText : Theme.primaryText)
                     .lineLimit(2)
+                if team.isPartial {
+                    Text(verbatim: team.id)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(Theme.tertiaryText)
+                        .lineLimit(1).truncationMode(.middle)
+                }
                 if let line {
                     Text(line.text)
                         .font(line.mono ? .caption.monospaced() : .caption)

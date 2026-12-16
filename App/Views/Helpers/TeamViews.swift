@@ -353,13 +353,14 @@ struct HelperDetailView: View {
 
     private func header(_ helper: Helper, _ team: HelperTeam) -> some View {
         let number = team.number(of: helper)
-        let count = helper.parentID.map { team.children(of: $0).count } ?? team.total
         return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
                 HelperBadge(number: number, isRunning: helper.status == .running, size: 26)
-                Text("Helper \(number) of \(count)")
-                    .font(.subheadline)
-                    .foregroundStyle(Theme.secondaryText)
+                if let count = team.displayCount(for: helper) {
+                    Text("Helper \(number) of \(count)")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondaryText)
+                }
                 HelperStatusTag(helper: helper, team: team)
             }
             Text(helper.goal)

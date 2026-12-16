@@ -1,5 +1,14 @@
 import Foundation
 
+extension HelperTeam {
+    /// Reconnect can report only the failed slots. Their indices survive, but the team size is unknown.
+    public func displayCount(for helper: Helper) -> Int? {
+        guard !isPartial else { return nil }
+        let count = helper.parentID.map { children(of: $0).count } ?? total
+        return count > helper.taskIndex ? count : nil
+    }
+}
+
 /// What the composer needs from one conversation. A helper and a process have separate ID
 /// spaces. Output, thinking and elapsed time belong to the open list and detail views.
 public struct ChatTaskActivity: Equatable, Sendable {
