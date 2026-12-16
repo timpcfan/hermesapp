@@ -581,6 +581,29 @@ public final class PushShared: @unchecked Sendable {
         encode(chats, "push.botChats.\(appID.uuidString)")
     }
 
+    /// Drawn Bot faces by profile name, so the Live Activity widget can render the active or
+    /// overriding Bot's face on remote plugin pushes without bloating the APNs payload.
+    public func botFaces(gateway appID: UUID) -> [String: FaceLook] {
+        decode([String: FaceLook].self, "push.botFaces.\(appID.uuidString)") ?? [:]
+    }
+
+    public func setBotFaces(_ faces: [String: FaceLook], gateway appID: UUID) {
+        encode(faces, "push.botFaces.\(appID.uuidString)")
+    }
+
+    /// This device's focused Live Activity task on `appID`, isolated per gateway.
+    public func activityFocus(gateway appID: UUID) -> TurnActivityTaskKey? {
+        decode(TurnActivityTaskKey.self, "push.activityFocus.\(appID.uuidString)")
+    }
+
+    public func setActivityFocus(_ key: TurnActivityTaskKey?, gateway appID: UUID) {
+        if let key {
+            encode(key, "push.activityFocus.\(appID.uuidString)")
+        } else {
+            defaults.removeObject(forKey: "push.activityFocus.\(appID.uuidString)")
+        }
+    }
+
     // MARK: Device keys
 
     // Each gateway's push plugin (one relay installation, shared by the profiles of one Hermes)
