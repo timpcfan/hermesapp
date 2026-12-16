@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-16: 版本 `1.0`，构建号 `2612161709`，commit `25502a262b6ea2559091880e9e7519692f4fdb58`，Delivery `4bb66dc5-a5d4-48d6-8bbe-294452aa2442`（右侧检查器浮动显示，优化手机模型选择，统一查看子任务与后台进程。）
+
 - 2026-12-16: 版本 `1.0`，构建号 `2612161522`，commit `526d072ec0d33b68ddf6dc6846c91cbb44a98cad`，Delivery `150563d7-db2a-4da8-ab2f-b5488b9623f0`（实时活动和灵动岛展示任务进度与最近动态，支持多任务关注及审批后恢复。）
 
 - 2026-12-16: 版本 `1.0`，构建号 `2612161335`，commit `f48dd02997aa74b8b1d35851afa1dbc984244f7f`，Delivery `d6ec99ec-0da2-49f2-905f-7edd44cda950`（修复后台通知合并时聊天进度停止更新、追问被排到下一轮的问题）
