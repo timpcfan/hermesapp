@@ -18,12 +18,6 @@ final class TurnActivityController {
         var startedAt: Date
     }
 
-    struct IntentVerification {
-        var refusal: PushResponder.Failure?
-        var route: PushNotice.Answer?
-        var profile: String?
-    }
-
     struct ActiveTaskRow: Identifiable, Hashable {
         var key: TurnActivityTaskKey
         var title: String
@@ -125,18 +119,21 @@ final class TurnActivityController {
         var state = gatewayState(for: gatewayID, workspace: workspace)
         var changed = false
 
+        let convKey = taskKey(for: conversation)
         if let old, old.id != approval?.id {
             let oldIDs = Set([old.requestID, old.gatewayRequestID, old.id].compactMap { $0 })
-            if state.resolveRequests(oldIDs, now: .now) { changed = true }
+            if state.resolveRequests(oldIDs, for: convKey, now: .now) { changed = true }
         }
-        if let approval, let key = taskKey(for: conversation),
+        if let approval, let key = convKey,
            let reqID = approval.requestID ?? approval.gatewayRequestID, !reqID.isEmpty {
-            let openOnly = approval.smartDenied || approval.isPaymentFill
             let route: PushNotice.Answer? = if let runID = conversation.live?.runID {
                 .init(via: "run", runID: runID)
-            } else {
+            } else if workspace.bot.backend != nil || workspace.roster?.state.isOnline == true {
                 .init(via: "socket", sessionID: key.sessionID)
+            } else {
+                nil
             }
+            let openOnly = approval.smartDenied || approval.isPaymentFill || route == nil
             let expiresAt = approval.timeout.map { (approval.askedAt ?? .now).addingTimeInterval($0) }
             let pending = TurnActivityPendingRequest(
                 requestID: reqID,
@@ -167,12 +164,13 @@ final class TurnActivityController {
         var state = gatewayState(for: gatewayID, workspace: workspace)
         var changed = false
 
+        let convKey = taskKey(for: conversation)
         let oldIDs = Set(old.map(\.id))
         let newIDs = Set(requests.map(\.id))
         let gone = oldIDs.subtracting(newIDs)
-        if !gone.isEmpty, state.resolveRequests(gone, now: .now) { changed = true }
+        if !gone.isEmpty, state.resolveRequests(gone, for: convKey, now: .now) { changed = true }
 
-        if let key = taskKey(for: conversation) {
+        if let key = convKey {
             for req in requests {
                 let kind: TurnActivityState.RequestKind = req.kind.carriesSecret ? .password : .question
                 let prompt: String = switch req.kind {
@@ -203,20 +201,21 @@ final class TurnActivityController {
         pushActiveUpdate(gatewayID: gatewayID, workspace: workspace)
     }
 
-    func requestsResolved(_ ids: Set<String>, gatewayID: UUID? = nil) {
-        requestsResolved(Array(ids), gatewayID: gatewayID)
+    func requestsResolved(_ ids: Set<String>, gatewayID: UUID? = nil, for key: TurnActivityTaskKey? = nil) {
+        requestsResolved(Array(ids), gatewayID: gatewayID, for: key)
     }
 
     /// One or more waiting requests settled (answered here or on another device): removes ONLY
-    /// those request ids, then advances to the next pending request, restores focus, or falls back.
-    func requestsResolved(_ ids: [String], gatewayID: UUID? = nil) {
+    /// those request ids (scoped to `key` when provided so another profile's identical id is never
+    /// cleared), then advances to the next pending request, restores focus, or falls back.
+    func requestsResolved(_ ids: [String], gatewayID: UUID? = nil, for key: TurnActivityTaskKey? = nil) {
         let idSet = Set(ids.filter { !$0.isEmpty })
         guard !idSet.isEmpty else { return }
 
         let targetGateways: [UUID] = if let gatewayID { [gatewayID] } else { Array(gateways.keys) }
         for gid in targetGateways {
             guard var state = gateways[gid] else { continue }
-            if state.resolveRequests(idSet, now: .now) {
+            if state.resolveRequests(idSet, for: key, now: .now) {
                 gateways[gid] = state
                 center.shared.setActivityFocus(state.focus, gateway: gid)
                 if let workspace = center.model?.workspaces[gid] {
@@ -304,63 +303,37 @@ final class TurnActivityController {
 
     // MARK: - Intent Verification & Answer Routing
 
+    /// Fail-closed verification of a Live Activity Allow / Deny intent against the currently active
+    /// decrypted activity, display policy, ownership, command completeness, and explicit route.
     func verifyIntentAnswer(
-        gatewayID: UUID,
-        sessionID: String,
-        profile: String?,
-        requestID: String,
-        allow: Bool
-    ) -> IntentVerification {
-        let now = Date.now
-        // 1. Check decrypted Live Activity content state first (authoritative on Lock Screen).
-        if let activity = activeActivity(for: gatewayID) {
-            let state = openedState(of: activity)
-            if state.requestID == requestID {
-                if state.isApprovalExpired(at: now) {
-                    return IntentVerification(refusal: .expired, route: state.answer, profile: state.normalizedProfile)
-                }
-                if state.resolvedSessionID(fallback: activity.attributes.sessionID) != sessionID {
-                    return IntentVerification(refusal: .expired, route: state.answer, profile: state.normalizedProfile)
-                }
-                if allow {
-                    if state.openOnly == true || state.smartDenied == true || state.surface == PaymentFill.surface
-                        || state.answerable == false || PaymentFill.isPaymentFill(state.command) {
-                        return IntentVerification(refusal: .answerInApp, route: state.answer, profile: state.normalizedProfile)
-                    }
-                    if center.shared.preferences.showDetails == .never {
-                        return IntentVerification(refusal: .answerInApp, route: state.answer, profile: state.normalizedProfile)
-                    }
-                }
-                return IntentVerification(refusal: nil, route: state.answer, profile: state.normalizedProfile)
-            }
-        }
-        // 2. Fall back to in-memory gateway coordinator for the exact requestID.
-        if let pending = gateways[gatewayID]?.pendingRequest(id: requestID, at: now) {
-            if pending.key.sessionID != sessionID {
-                return IntentVerification(refusal: .expired, route: pending.answer, profile: pending.key.optionalProfile)
-            }
-            if allow, pending.openOnly || pending.smartDenied || pending.surface == PaymentFill.surface || !pending.answerable {
-                return IntentVerification(refusal: .answerInApp, route: pending.answer, profile: pending.key.optionalProfile)
-            }
-            return IntentVerification(refusal: nil, route: pending.answer, profile: pending.key.optionalProfile)
-        }
-        return IntentVerification(refusal: nil, route: nil, profile: TurnActivityState.normalizeProfile(profile))
+        _ request: TurnActivityIntentRequest,
+        now: Date = .now
+    ) -> Result<TurnActivityVerifiedAnswer, TurnActivityAnswerRefusal> {
+        TurnActivityIntentVerifier.verify(
+            request: request,
+            activeActivity: activeSnapshot(for: request.gatewayID, now: now),
+            coordinator: gateways[request.gatewayID],
+            showDetails: center.shared.preferences.showDetails,
+            now: now
+        )
     }
 
-    func answerRoute(gatewayID: UUID, sessionID: String, requestID: String) -> PushNotice.Answer? {
-        if let pending = gateways[gatewayID]?.pendingRequest(id: requestID, at: .now),
-           pending.key.sessionID == sessionID, let answer = pending.answer {
-            return answer
-        }
-        if let activity = activeActivity(for: gatewayID) {
-            let state = openedState(of: activity)
-            if state.requestID == requestID,
-               state.resolvedSessionID(fallback: activity.attributes.sessionID) == sessionID,
-               let answer = state.answer {
-                return answer
-            }
-        }
-        return nil
+    private func activeSnapshot(for gatewayID: UUID, now: Date) -> TurnActivityActiveSnapshot? {
+        guard let activity = activeActivity(for: gatewayID) else { return nil }
+        let isStale = activity.activityState == .stale
+            || (activity.content.staleDate.map { $0 <= now } ?? false)
+        let verified = activity.content.state.verifiedState(
+            keys: center.shared.keys(for: gatewayID),
+            token: center.shared.activityToken(creating: false)
+        )
+        return TurnActivityActiveSnapshot(
+            id: activity.id,
+            gatewayID: activity.attributes.gatewayID,
+            fallbackSessionID: activity.attributes.sessionID,
+            isActive: activity.activityState == .active,
+            isStale: isStale,
+            verifiedState: verified
+        )
     }
 
     // MARK: - App Lifecycle
@@ -517,17 +490,23 @@ final class TurnActivityController {
             refreshTrackedConversations(for: gatewayID, workspace: workspace)
             syncRemoteActiveTasks(gatewayID: gatewayID, workspace: workspace)
             var activeKeys = Set<TurnActivityTaskKey>()
-            var openReqIDs = Set<String>()
+            var openRequestKeys = Set<TurnActivityRequestKey>()
             for (_, conv) in workspace.attachedConversations where conv.isWorking {
-                if let key = taskKey(for: conv) { activeKeys.insert(key) }
-                if let app = conv.pendingApproval, let rid = app.requestID ?? app.gatewayRequestID { openReqIDs.insert(rid) }
-                for req in conv.requests { openReqIDs.insert(req.id) }
+                if let key = taskKey(for: conv) {
+                    activeKeys.insert(key)
+                    if let app = conv.pendingApproval, let rid = app.requestID ?? app.gatewayRequestID {
+                        openRequestKeys.insert(.init(taskKey: key, requestID: rid))
+                    }
+                    for req in conv.requests {
+                        openRequestKeys.insert(.init(taskKey: key, requestID: req.id))
+                    }
+                }
             }
             for (rowKey, line) in workspace.activity.lines where line.isLive {
                 if let key = taskKey(forInboxKey: rowKey, in: workspace) { activeKeys.insert(key) }
             }
             if var state = gateways[gatewayID], !activeKeys.isEmpty {
-                _ = state.reconcile(activeKeys: activeKeys, openRequestIDs: openReqIDs, now: .now)
+                _ = state.reconcile(activeKeys: activeKeys, openRequestKeys: openRequestKeys, now: .now)
                 gateways[gatewayID] = state
                 pushActiveUpdate(gatewayID: gatewayID, workspace: workspace)
             }
@@ -658,8 +637,10 @@ final class TurnActivityController {
            let reqID = approval.requestID ?? approval.gatewayRequestID, !reqID.isEmpty {
             let route: PushNotice.Answer? = if let runID = conversation.live?.runID {
                 .init(via: "run", runID: runID)
-            } else {
+            } else if workspace.bot.backend != nil || workspace.roster?.state.isOnline == true {
                 .init(via: "socket", sessionID: key.sessionID)
+            } else {
+                nil
             }
             let expiresAt = approval.timeout.map { (approval.askedAt ?? .now).addingTimeInterval($0) }
             state.upsertRequest(.init(
@@ -672,7 +653,7 @@ final class TurnActivityController {
                 command: approval.command,
                 expiresAt: expiresAt,
                 openedAt: approval.askedAt ?? .now,
-                openOnly: approval.smartDenied || approval.isPaymentFill,
+                openOnly: approval.smartDenied || approval.isPaymentFill || route == nil,
                 smartDenied: approval.smartDenied,
                 surface: approval.isPaymentFill ? PaymentFill.surface : nil,
                 answerable: route != nil,

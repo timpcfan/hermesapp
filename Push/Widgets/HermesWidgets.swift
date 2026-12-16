@@ -26,6 +26,7 @@ struct TurnActivityWidget: Widget {
             let face = DeviceKey.face(gateway: context.attributes.gatewayID, state: state, attributes: context.attributes)
             let otherFaces = DeviceKey.otherFaces(gateway: context.attributes.gatewayID, others: state.others ?? [])
             TurnActivityView(
+                activityID: context.activityID,
                 attributes: context.attributes,
                 state: state,
                 isStale: context.isStale,
@@ -61,6 +62,7 @@ struct TurnActivityWidget: Widget {
                 }
                 DynamicIslandExpandedRegion(.bottom) {
                     IslandExpandedBody(
+                        activityID: context.activityID,
                         attributes: attributes,
                         state: state,
                         isStale: context.isStale,
@@ -140,7 +142,8 @@ enum DeviceKey {
             return cachedFace
         }
         // Only fall back to the initial attributes face when displaying the original non-overridden session.
-        if state.isOverride != true, state.sessionID == nil || state.sessionID == attributes.sessionID {
+        let resolved = state.resolvedSessionID(fallback: attributes.sessionID)
+        if state.isOverride != true, resolved == attributes.sessionID {
             return attributes.face
         }
         return nil
@@ -207,6 +210,7 @@ private enum ActivityTone {
 
 /// Fusion 02 unified Lock Screen card (`liveActivity`, `liveActivityNeedsYou`, `liveActivityDone`).
 struct TurnActivityView: View {
+    let activityID: String
     let attributes: TurnActivityAttributes
     let state: TurnActivityState
     let isStale: Bool
@@ -224,14 +228,17 @@ struct TurnActivityView: View {
 
     private var onDark: Bool { colorScheme == .dark }
     private var accent: Color { ActivityTone.accent(for: face, onDark: onDark, increasedContrast: contrast == .increased) }
+    private var matchesOriginalSession: Bool {
+        state.isOverride != true && state.resolvedSessionID(fallback: attributes.sessionID) == attributes.sessionID
+    }
     private var displayedTitle: String {
         let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let title, !title.isEmpty { return title }
-        return state.isOverride == true ? String(localized: "Chat") : attributes.chatTitle
+        return matchesOriginalSession ? attributes.chatTitle : String(localized: "Chat")
     }
     private var displayedBot: String {
         if let bot = state.bot, !bot.isEmpty { return bot }
-        if state.isOverride != true, let bot = attributes.bot, !bot.isEmpty { return bot }
+        if matchesOriginalSession, let bot = attributes.bot, !bot.isEmpty { return bot }
         return "Hermes"
     }
 
@@ -282,6 +289,7 @@ struct TurnActivityView: View {
         switch state.phase {
         case .needsYou:
             NeedsYouBody(
+                activityID: activityID,
                 attributes: attributes,
                 state: state,
                 title: displayedTitle,
@@ -461,6 +469,7 @@ private struct WorkingFocusRow: View {
 }
 
 private struct NeedsYouBody: View {
+    let activityID: String
     let attributes: TurnActivityAttributes
     let state: TurnActivityState
     let title: String
@@ -480,30 +489,33 @@ private struct NeedsYouBody: View {
                 .lineLimit(1)
 
             if canQuick,
+               let command = state.command,
                let requestID = state.requestID,
                let sessionID = state.resolvedSessionID(fallback: attributes.sessionID) {
-                if let command = state.command {
-                    Text(command)
-                        .font(.system(.footnote, design: .monospaced))
-                        .foregroundStyle(onDark ? Color.white.opacity(0.86) : Color.secondary)
-                        .lineLimit(1)
+                // Only show Deny / Allow Once when the entire command fits in the actual rendered
+                // width and height without truncation; otherwise fall back to open-only (no buttons).
+                ViewThatFits(in: [.horizontal, .vertical]) {
+                    QuickApproveCandidate(
+                        command: command,
+                        gatewayID: attributes.gatewayID,
+                        activityID: activityID,
+                        sessionID: sessionID,
+                        profile: state.normalizedProfile,
+                        requestID: requestID,
+                        onDark: onDark
+                    )
+                    OpenOnlyGuidanceView(
+                        guidance: String(localized: "Command is too long to confirm here. Open chat to review."),
+                        actionHint: actionHint,
+                        onDark: onDark
+                    )
                 }
-                AnswerButtons(
-                    gatewayID: attributes.gatewayID,
-                    sessionID: sessionID,
-                    profile: state.normalizedProfile,
-                    requestID: requestID,
+            } else {
+                OpenOnlyGuidanceView(
+                    guidance: guidanceLine,
+                    actionHint: actionHint,
                     onDark: onDark
                 )
-            } else {
-                Text(guidanceLine)
-                    .font(.footnote)
-                    .foregroundStyle(onDark ? Color.white.opacity(0.78) : Color.secondary)
-                    .lineLimit(2)
-                Text(actionHint)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(Palette.warning)
-                    .lineLimit(1)
             }
         }
     }
@@ -514,7 +526,8 @@ private struct NeedsYouBody: View {
                 return String(localized: "This request expired or needs a fresh check in the chat.")
             }
             if state.smartDenied == true || state.openOnly == true || state.surface == PaymentFill.surface
-                || PaymentFill.isPaymentFill(state.command) || state.answerable == false {
+                || PaymentFill.isPaymentFill(state.command) || state.answerable == false
+                || state.answer == nil {
                 return String(localized: "Open the chat to review and confirm this request.")
             }
             return String(localized: "Command is too long to confirm here. Open chat to review.")
@@ -526,6 +539,54 @@ private struct NeedsYouBody: View {
         state.effectiveRequestKind == .approval
             ? String(localized: "Review full command ›")
             : String(localized: "Open chat to reply ›")
+    }
+}
+
+private struct QuickApproveCandidate: View {
+    let command: String
+    let gatewayID: UUID
+    let activityID: String
+    let sessionID: String
+    let profile: String?
+    let requestID: String
+    let onDark: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(command)
+                .font(.system(.footnote, design: .monospaced))
+                .foregroundStyle(onDark ? Color.white.opacity(0.86) : Color.secondary)
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+            AnswerButtons(
+                gatewayID: gatewayID,
+                activityID: activityID,
+                sessionID: sessionID,
+                profile: profile,
+                requestID: requestID,
+                onDark: onDark
+            )
+        }
+    }
+}
+
+private struct OpenOnlyGuidanceView: View {
+    let guidance: String
+    let actionHint: String
+    let onDark: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(guidance)
+                .font(.footnote)
+                .foregroundStyle(onDark ? Color.white.opacity(0.78) : Color.secondary)
+                .lineLimit(2)
+            Text(actionHint)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Palette.warning)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -738,9 +799,10 @@ struct AppTile: View {
     }
 }
 
-/// Deny and Allow Once, bound to the requesting task's dynamic session/profile/requestID, behind Face ID.
+/// Deny and Allow Once, bound to the requesting task's dynamic activity/session/profile/requestID, behind Face ID.
 struct AnswerButtons: View {
     let gatewayID: UUID
+    let activityID: String
     let sessionID: String
     let profile: String?
     let requestID: String
@@ -748,7 +810,7 @@ struct AnswerButtons: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Button(intent: AnswerFromActivityIntent(gatewayID: gatewayID, sessionID: sessionID, profile: profile, requestID: requestID, allow: false)) {
+            Button(intent: AnswerFromActivityIntent(gatewayID: gatewayID, activityID: activityID, sessionID: sessionID, profile: profile, requestID: requestID, allow: false)) {
                 Text("Deny")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(Palette.danger)
@@ -756,7 +818,7 @@ struct AnswerButtons: View {
                     .background(onDark ? AnyShapeStyle(Color.white.opacity(0.14)) : AnyShapeStyle(.fill.tertiary), in: .capsule)
             }
             .buttonStyle(.plain)
-            Button(intent: AnswerFromActivityIntent(gatewayID: gatewayID, sessionID: sessionID, profile: profile, requestID: requestID, allow: true)) {
+            Button(intent: AnswerFromActivityIntent(gatewayID: gatewayID, activityID: activityID, sessionID: sessionID, profile: profile, requestID: requestID, allow: true)) {
                 Text("Allow Once")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(onDark ? Color.black : Palette.onInk)
@@ -780,9 +842,12 @@ private struct IslandExpandedLeading: View {
     @Environment(\.redactionReasons) private var redactionReasons
 
     private var hidesDetails: Bool { redactionReasons.contains(.privacy) || !showsDetails }
+    private var matchesOriginalSession: Bool {
+        state.isOverride != true && state.resolvedSessionID(fallback: attributes.sessionID) == attributes.sessionID
+    }
     private var displayedBot: String {
         if let bot = state.bot, !bot.isEmpty { return bot }
-        if state.isOverride != true, let bot = attributes.bot, !bot.isEmpty { return bot }
+        if matchesOriginalSession, let bot = attributes.bot, !bot.isEmpty { return bot }
         return "Hermes"
     }
 
@@ -810,6 +875,7 @@ private struct IslandExpandedLeading: View {
 }
 
 private struct IslandExpandedBody: View {
+    let activityID: String
     let attributes: TurnActivityAttributes
     let state: TurnActivityState
     let isStale: Bool
@@ -822,10 +888,13 @@ private struct IslandExpandedBody: View {
 
     private var hidesDetails: Bool { redactionReasons.contains(.privacy) || !showsDetails }
     private var accent: Color { ActivityTone.accent(for: face, onDark: true, increasedContrast: contrast == .increased) }
+    private var matchesOriginalSession: Bool {
+        state.isOverride != true && state.resolvedSessionID(fallback: attributes.sessionID) == attributes.sessionID
+    }
     private var displayedTitle: String {
         let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines)
         if let title, !title.isEmpty { return title }
-        return state.isOverride == true ? String(localized: "Chat") : attributes.chatTitle
+        return matchesOriginalSession ? attributes.chatTitle : String(localized: "Chat")
     }
 
     var body: some View {
@@ -836,6 +905,7 @@ private struct IslandExpandedBody: View {
                 switch state.phase {
                 case .needsYou:
                     NeedsYouBody(
+                        activityID: activityID,
                         attributes: attributes,
                         state: state,
                         title: displayedTitle,

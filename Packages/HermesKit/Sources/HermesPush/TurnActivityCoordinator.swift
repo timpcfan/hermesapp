@@ -22,6 +22,23 @@ public struct TurnActivityTaskKey: Codable, Hashable, Sendable, Comparable {
     }
 }
 
+/// Uniquely identifies a pending request within a single gateway: `(taskKey, requestID)` ensures
+/// identical request ids in different profiles or sessions never collide or clear each other.
+public struct TurnActivityRequestKey: Codable, Hashable, Sendable, Comparable {
+    public var taskKey: TurnActivityTaskKey
+    public var requestID: String
+
+    public init(taskKey: TurnActivityTaskKey, requestID: String) {
+        self.taskKey = taskKey
+        self.requestID = requestID.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func < (lhs: TurnActivityRequestKey, rhs: TurnActivityRequestKey) -> Bool {
+        if lhs.taskKey != rhs.taskKey { return lhs.taskKey < rhs.taskKey }
+        return lhs.requestID < rhs.requestID
+    }
+}
+
 /// One active turn running on a gateway.
 public struct TurnActivityTask: Hashable, Sendable {
     public var key: TurnActivityTaskKey
@@ -158,8 +175,9 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
     public var gatewayName: String
     public private(set) var tasks: [TurnActivityTaskKey: TurnActivityTask] = [:]
     public private(set) var focus: TurnActivityTaskKey?
-    public private(set) var pending: [String: TurnActivityPendingRequest] = [:]
-    private var resolvedAt: [String: Date] = [:]
+    public private(set) var pending: [TurnActivityRequestKey: TurnActivityPendingRequest] = [:]
+    private var resolvedAt: [TurnActivityRequestKey: Date] = [:]
+    private var unscopedResolvedAt: [String: Date] = [:]
     private var endedAt: [TurnActivityTaskKey: Date] = [:]
     public private(set) var lastTerminal: TerminalSummary?
     public private(set) var revision = 0
@@ -214,27 +232,47 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
     public mutating func upsertRequest(_ request: TurnActivityPendingRequest, now: Date = .now) -> Bool {
         guard !request.requestID.isEmpty, !request.key.sessionID.isEmpty else { return false }
         if request.isExpired(at: now) { return false }
-        if let resolved = resolvedAt[request.requestID], request.openedAt <= resolved {
+        let rkey = TurnActivityRequestKey(taskKey: request.key, requestID: request.requestID)
+        if let resolved = resolvedAt[rkey], request.openedAt <= resolved {
             return false
         }
-        if let existing = pending[request.requestID], request.openedAt < existing.openedAt {
+        if let resolved = unscopedResolvedAt[request.requestID], request.openedAt <= resolved {
             return false
         }
-        pending[request.requestID] = request
+        if let existing = pending[rkey], request.openedAt < existing.openedAt {
+            return false
+        }
+        pending[rkey] = request
         revision += 1
         return true
     }
 
-    /// Removes only the resolved request ids and records tombstones to prevent stale replays.
-    /// Never alters `focus` (unless `focus` already ended earlier, in which case `snapshot` falls back).
+    /// Removes only the resolved request ids (optionally scoped to one `(profile, sessionID)` task
+    /// so answering in one profile never clears an identical request id in another) and records
+    /// tombstones to prevent stale replays. Never alters `focus` while it remains active.
     @discardableResult
-    public mutating func resolveRequests(_ ids: Set<String>, now: Date = .now) -> Bool {
+    public mutating func resolveRequests(
+        _ ids: Set<String>,
+        for key: TurnActivityTaskKey? = nil,
+        now: Date = .now
+    ) -> Bool {
         guard !ids.isEmpty else { return false }
         var changed = false
         for id in ids where !id.isEmpty {
-            resolvedAt[id] = now
-            if pending.removeValue(forKey: id) != nil {
-                changed = true
+            if let key {
+                let rkey = TurnActivityRequestKey(taskKey: key, requestID: id)
+                resolvedAt[rkey] = now
+                if pending.removeValue(forKey: rkey) != nil {
+                    changed = true
+                }
+            } else {
+                unscopedResolvedAt[id] = now
+                let matching = pending.keys.filter { $0.requestID == id }
+                for rkey in matching {
+                    resolvedAt[rkey] = now
+                    pending.removeValue(forKey: rkey)
+                    changed = true
+                }
             }
         }
         // If focus already ended while overridden, fall back now that a request settled.
@@ -258,10 +296,10 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
         now: Date = .now
     ) -> FinishOutcome {
         let removedTask = tasks.removeValue(forKey: key)
-        let matchingRequests = pending.values.filter { $0.key == key }.map(\.requestID)
-        for rid in matchingRequests {
-            pending.removeValue(forKey: rid)
-            resolvedAt[rid] = now
+        let matchingRequests = pending.keys.filter { $0.taskKey == key }
+        for rkey in matchingRequests {
+            pending.removeValue(forKey: rkey)
+            resolvedAt[rkey] = now
         }
         endedAt[key] = now
 
@@ -323,9 +361,9 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
         resolvedTTL: TimeInterval = defaultResolvedTTL
     ) -> Bool {
         var changed = false
-        for (rid, req) in pending where req.isExpired(at: now) {
-            pending.removeValue(forKey: rid)
-            resolvedAt[rid] = now
+        for (rkey, req) in pending where req.isExpired(at: now) {
+            pending.removeValue(forKey: rkey)
+            resolvedAt[rkey] = now
             changed = true
         }
         for (key, task) in tasks where now.timeIntervalSince(task.updatedAt) > taskTTL {
@@ -333,6 +371,7 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
             changed = true
         }
         resolvedAt = resolvedAt.filter { now.timeIntervalSince($0.value) <= resolvedTTL }
+        unscopedResolvedAt = unscopedResolvedAt.filter { now.timeIntervalSince($0.value) <= resolvedTTL }
         endedAt = endedAt.filter { now.timeIntervalSince($0.value) <= resolvedTTL }
         if let currentFocus = focus, tasks[currentFocus] == nil {
             let next = fallbackFocusKey()
@@ -359,9 +398,9 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
             changed = true
         }
         if let openRequestIDs {
-            for rid in Array(pending.keys) where !openRequestIDs.contains(rid) {
-                pending.removeValue(forKey: rid)
-                resolvedAt[rid] = now
+            for rkey in Array(pending.keys) where !openRequestIDs.contains(rkey.requestID) {
+                pending.removeValue(forKey: rkey)
+                resolvedAt[rkey] = now
                 changed = true
             }
         }
@@ -484,10 +523,46 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
         )
     }
 
-    /// Looks up a pending request by id so intent handlers can verify its exact route & policy.
-    public func pendingRequest(id: String, at now: Date = .now) -> TurnActivityPendingRequest? {
-        guard let req = pending[id], !req.isExpired(at: now) else { return nil }
+    /// Reconciles local state with profile-scoped open request keys.
+    @discardableResult
+    public mutating func reconcile(
+        activeKeys: Set<TurnActivityTaskKey>,
+        openRequestKeys: Set<TurnActivityRequestKey>,
+        now: Date = .now
+    ) -> Bool {
+        var changed = false
+        for key in Array(tasks.keys) where !activeKeys.contains(key) {
+            tasks.removeValue(forKey: key)
+            endedAt[key] = now
+            changed = true
+        }
+        for rkey in Array(pending.keys) where !openRequestKeys.contains(rkey) {
+            pending.removeValue(forKey: rkey)
+            resolvedAt[rkey] = now
+            changed = true
+        }
+        if let currentFocus = focus, tasks[currentFocus] == nil {
+            focus = fallbackFocusKey()
+            changed = true
+        }
+        if prune(now: now) { changed = true }
+        if changed { revision += 1 }
+        return changed
+    }
+
+    /// Looks up a pending request by exact `(profile, sessionID, requestID)` scope.
+    public func pendingRequest(id: String, for key: TurnActivityTaskKey, at now: Date = .now) -> TurnActivityPendingRequest? {
+        let rkey = TurnActivityRequestKey(taskKey: key, requestID: id)
+        guard let req = pending[rkey], !req.isExpired(at: now) else { return nil }
         return req
+    }
+
+    /// Whether `(key, id)` already has a recent resolution tombstone.
+    public func isRequestResolved(id: String, for key: TurnActivityTaskKey, at now: Date = .now) -> Bool {
+        let rkey = TurnActivityRequestKey(taskKey: key, requestID: id)
+        if let at = resolvedAt[rkey], now.timeIntervalSince(at) <= Self.defaultResolvedTTL { return true }
+        if let at = unscopedResolvedAt[id], now.timeIntervalSince(at) <= Self.defaultResolvedTTL { return true }
+        return false
     }
 
     private func fallbackFocusKey() -> TurnActivityTaskKey? {

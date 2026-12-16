@@ -177,14 +177,24 @@ enum PushResponder {
     static func checkActivityApproval(_ notice: PushNotice, center: PushCenter) async throws {
         guard let requestID = notice.requestID else { throw Failure.expired }
         let (workspace, apiKey) = try gateway(for: notice, center: center)
-        if notice.answer?.via == "run", let runID = notice.answer?.runID {
+        if notice.answer?.via == "run", let runID = notice.answer?.runID, !runID.isEmpty {
             guard let apiKey, let baseURL = workspace.bot.baseURL else { throw Failure.unknownGateway }
             let approval = try await HermesClient(baseURL: baseURL, apiKey: apiKey).runStatus(runID: runID).approval
             guard let approval, approval.requestID == requestID || approval.gatewayRequestID == requestID else { throw Failure.expired }
-            if approval.smartDenied || approval.isPaymentFill { throw Failure.answerInApp }
+            let cmd = approval.command?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if approval.smartDenied || approval.isPaymentFill
+                || cmd.isEmpty
+                || cmd.hasSuffix("…")
+                || !VisibleText.fitsAtAGlance(cmd, limit: 50) {
+                throw Failure.answerInApp
+            }
             return
         }
-        let session = notice.answer?.sessionID ?? notice.chatID ?? ""
+        guard notice.answer?.via == "socket",
+              let session = notice.answer?.sessionID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !session.isEmpty else {
+            throw Failure.answerInApp
+        }
         let snapshot = try await withSocket(workspace) { request in
             try await request("session.resume", resumeParams(notice, session: session))
         }
@@ -413,55 +423,129 @@ enum PushResponder {
 }
 
 /// Answers from the Live Activity's buttons (`AnswerFromActivityIntent`).
+/// Fails closed whenever the active Live Activity cannot be verified: never guesses a route,
+/// never sends without trustworthy evidence, and never resolves another request on refusal.
 enum ActivityAnswering {
     @MainActor
-    static func answer(gatewayID: UUID?, sessionID: String, profile: String? = nil, requestID: String, allow: Bool) async {
+    static func answer(
+        gatewayID: UUID?,
+        activityID: String? = nil,
+        sessionID: String,
+        profile: String? = nil,
+        requestID: String,
+        allow: Bool
+    ) async {
         let center = PushCenter.shared
         guard let gatewayID, !sessionID.isEmpty, !requestID.isEmpty else { return }
         let installation = center.installationID(for: gatewayID) ?? ""
+        let gatewayName = center.shared.gateways[installation]?.name ?? ""
+        let intentRequest = TurnActivityIntentRequest(
+            gatewayID: gatewayID,
+            activityID: activityID,
+            sessionID: sessionID,
+            profile: profile,
+            requestID: requestID,
+            allow: allow
+        )
         #if os(iOS)
         let controller = center.activities as? TurnActivityController
-        let verification = controller?.verifyIntentAnswer(
-            gatewayID: gatewayID, sessionID: sessionID, profile: profile, requestID: requestID, allow: allow
-        )
-        let route = verification?.route ?? controller?.answerRoute(gatewayID: gatewayID, sessionID: sessionID, requestID: requestID)
-        let resolvedProfile = verification?.profile
-            ?? TurnActivityState.normalizeProfile(profile)
-            ?? center.shared.botChats(gateway: gatewayID)[sessionID]
-        #else
-        let verification: (refusal: PushResponder.Failure?, route: PushNotice.Answer?, profile: String?)? = nil
-        let route: PushNotice.Answer? = nil
-        let resolvedProfile = TurnActivityState.normalizeProfile(profile) ?? center.shared.botChats(gateway: gatewayID)[sessionID]
         #endif
-        var notice = PushNotice(
-            kind: .approval, id: requestID, thread: sessionID, sessionID: sessionID, requestID: requestID,
-            gateway: .init(id: installation, name: center.shared.gateways[installation]?.name ?? ""),
-            answer: route ?? .init(via: "socket", sessionID: sessionID)
-        )
-        // A Bot's or multi-profile chat's session is found by its profile; without it Hermes answers `not_found`.
-        notice.profile = resolvedProfile
-        do {
-            if let refusal = verification?.refusal { throw refusal }
-            // Deny needs no pre-check: it can only stop something.
-            if allow { try await PushResponder.checkActivityApproval(notice, center: center) }
-            try await PushResponder.approve(notice, choice: allow ? .once : .deny, center: center)
-            await center.removeDelivered(requests: [requestID])
-            await center.refreshBadge()
-            #if os(iOS)
-            controller?.requestsResolved([requestID], gatewayID: gatewayID)
-            #endif
-        } catch {
-            // Never mark the request resolved on transport/refusal failure; only clear when Hermes
-            // confirmed the request is already expired or stopped waiting.
-            #if os(iOS)
-            if case PushResponder.Failure.expired? = error as? PushResponder.Failure {
-                controller?.requestsResolved([requestID], gatewayID: gatewayID)
-            } else if case PushResponder.Failure.stoppedWaiting? = error as? PushResponder.Failure {
-                controller?.requestsResolved([requestID], gatewayID: gatewayID)
-            }
-            #endif
-            await PushResponder.reportFailure(notice, error: error, center: center)
+
+        func makeNotice(
+            session: String,
+            resolvedProfile: String?,
+            route: PushNotice.Answer?
+        ) -> PushNotice {
+            var notice = PushNotice(
+                kind: .approval,
+                id: requestID,
+                thread: session,
+                sessionID: session,
+                requestID: requestID,
+                gateway: .init(id: installation, name: gatewayName),
+                answer: route
+            )
+            // A Bot's or multi-profile chat's session is found by its profile; without it Hermes answers `not_found`.
+            notice.profile = resolvedProfile
+            return notice
         }
+
+        func mapError(_ error: any Error) -> TurnActivityAnswerError {
+            guard let failure = error as? PushResponder.Failure else { return .transportFailed }
+            switch failure {
+            case .expired: return .gatewayExpired
+            case .stoppedWaiting: return .gatewayStoppedWaiting
+            case .answerInApp: return .gatewayAnswerInApp
+            case .refused(let words): return .gatewayRefused(words)
+            case .unknownGateway, .noBackend: return .transportFailed
+            }
+        }
+
+        func mapToResponderFailure(_ error: TurnActivityAnswerError) -> PushResponder.Failure {
+            switch error {
+            case .verification(.expired), .gatewayExpired:
+                return .expired
+            case .verification(.unavailable), .verification(.answerInApp), .gatewayAnswerInApp:
+                return .answerInApp
+            case .gatewayStoppedWaiting:
+                return .stoppedWaiting
+            case .gatewayRefused(let words):
+                return .refused(words)
+            case .transportFailed:
+                return .noBackend
+            }
+        }
+
+        _ = await TurnActivityAnswerExecutor.execute(
+            request: intentRequest,
+            verify: { req in
+                #if os(iOS)
+                guard let controller else { return .failure(.unavailable) }
+                return controller.verifyIntentAnswer(req)
+                #else
+                return .failure(.unavailable)
+                #endif
+            },
+            checkApproval: { verified in
+                let notice = makeNotice(
+                    session: verified.key.sessionID,
+                    resolvedProfile: verified.key.optionalProfile,
+                    route: verified.route
+                )
+                do {
+                    try await PushResponder.checkActivityApproval(notice, center: center)
+                } catch {
+                    throw mapError(error)
+                }
+            },
+            approve: { verified in
+                let notice = makeNotice(
+                    session: verified.key.sessionID,
+                    resolvedProfile: verified.key.optionalProfile,
+                    route: verified.route
+                )
+                do {
+                    try await PushResponder.approve(notice, choice: verified.allow ? .once : .deny, center: center)
+                } catch {
+                    throw mapError(error)
+                }
+            },
+            onResolved: { verified in
+                await center.removeDelivered(requests: [verified.requestID])
+                await center.refreshBadge()
+                #if os(iOS)
+                controller?.requestsResolved([verified.requestID], gatewayID: verified.gatewayID, for: verified.key)
+                #endif
+            },
+            onFailure: { error in
+                let fallbackNotice = makeNotice(
+                    session: sessionID,
+                    resolvedProfile: TurnActivityState.normalizeProfile(profile),
+                    route: nil
+                )
+                await PushResponder.reportFailure(fallbackNotice, error: mapToResponderFailure(error), center: center)
+            }
+        )
     }
 }
 

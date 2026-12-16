@@ -12,6 +12,7 @@ struct AnswerFromActivityIntent: LiveActivityIntent {
     static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
 
     @Parameter(title: "Gateway") var gatewayID: String
+    @Parameter(title: "Activity") var activityID: String?
     @Parameter(title: "Chat") var sessionID: String
     @Parameter(title: "Profile") var profile: String?
     @Parameter(title: "Request") var requestID: String
@@ -19,8 +20,9 @@ struct AnswerFromActivityIntent: LiveActivityIntent {
 
     init() {}
 
-    init(gatewayID: UUID, sessionID: String, profile: String? = nil, requestID: String, allow: Bool) {
+    init(gatewayID: UUID, activityID: String, sessionID: String, profile: String? = nil, requestID: String, allow: Bool) {
         self.gatewayID = gatewayID.uuidString
+        self.activityID = activityID
         self.sessionID = sessionID
         self.profile = profile
         self.requestID = requestID
@@ -31,6 +33,7 @@ struct AnswerFromActivityIntent: LiveActivityIntent {
         #if !HERMES_WIDGET
         await ActivityAnswering.answer(
             gatewayID: UUID(uuidString: gatewayID),
+            activityID: activityID,
             sessionID: sessionID,
             profile: profile,
             requestID: requestID,

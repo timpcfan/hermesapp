@@ -332,8 +332,9 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
     }
 
     /// Whether quick Deny / Allow Once buttons may be shown on the Lock Screen or Dynamic Island.
-    /// Fails closed whenever details are hidden, the state is stale/expired, routing is uncertain,
-    /// the command is truncated/multiline/over-limit, or risk/payment rules forbid quick approval.
+    /// Fails closed whenever details are hidden, the state is stale/expired, routing is uncertain
+    /// or lacks an explicit valid answer route, the command is truncated/multiline/over-limit, or
+    /// risk/payment rules forbid quick approval.
     public func canQuickApprove(
         fallbackSessionID: String,
         hidesDetails: Bool,
@@ -343,7 +344,8 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
         guard phase == .needsYou, !hidesDetails, !isStale else { return false }
         guard effectiveRequestKind == .approval else { return false }
         guard let reqID = requestID?.trimmingCharacters(in: .whitespacesAndNewlines), !reqID.isEmpty else { return false }
-        guard resolvedSessionID(fallback: fallbackSessionID) != nil else { return false }
+        guard let resolvedSession = resolvedSessionID(fallback: fallbackSessionID) else { return false }
+        guard let route = answer, route.isValidActivityRoute(expectedSessionID: resolvedSession) else { return false }
         guard openOnly != true, smartDenied != true, surface != PaymentFill.surface, answerable != false else { return false }
         guard !isApprovalExpired(at: now) else { return false }
         guard let cmd = command?.trimmingCharacters(in: .whitespacesAndNewlines), !cmd.isEmpty else { return false }
@@ -417,16 +419,22 @@ public struct TurnActivityAttributes: ActivityAttributes {
             self.init(phase: state.phase, local: state, token: token)
         }
 
-        /// The readable state: the app's own (`local` with this installation's token), or opened
-        /// with the first of the gateway's keys that opens it (`PushShared.keys(for:)`).
-        public func state(keys: [PushDeviceKey], token expected: String?) -> TurnActivityState {
+        /// The readable state when verified: either the app's own (`local` with this installation's
+        /// token) or decrypted with one of the gateway's device keys. Returns `nil` if unverified.
+        public func verifiedState(keys: [PushDeviceKey], token expected: String?) -> TurnActivityState? {
             if let local, let token, let expected, token == expected { return local }
             if let sealed {
                 for key in keys {
                     if let opened = try? key.open(TurnActivityState.self, from: sealed) { return opened }
                 }
             }
-            return TurnActivityState(phase: phase)
+            return nil
+        }
+
+        /// The readable state: the app's own (`local` with this installation's token), or opened
+        /// with the first of the gateway's keys that opens it (`PushShared.keys(for:)`).
+        public func state(keys: [PushDeviceKey], token expected: String?) -> TurnActivityState {
+            verifiedState(keys: keys, token: expected) ?? TurnActivityState(phase: phase)
         }
     }
 

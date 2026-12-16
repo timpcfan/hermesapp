@@ -22,11 +22,16 @@ struct TurnActivityFusionTests {
         let v2Working = try JSONDecoder().decode(TurnActivityState.self, from: Data(v2WorkingJSON.utf8))
         #expect(v2Working.resolvedSessionID(fallback: "previous") == nil)
 
-        let v1ApprovalJSON = #"{"phase":"needsYou","command":"pwd","request_id":"a1","expires_at":1792000300}"#
+        let v1ApprovalJSON = #"{"phase":"needsYou","command":"pwd","request_id":"a1","expires_at":1792000300,"answer":{"via":"socket","session_id":"sess_v1"}}"#
         let v1Approval = try JSONDecoder().decode(TurnActivityState.self, from: Data(v1ApprovalJSON.utf8))
         #expect(v1Approval.version == nil)
         #expect(v1Approval.resolvedSessionID(fallback: "sess_v1") == "sess_v1")
         #expect(v1Approval.canQuickApprove(fallbackSessionID: "sess_v1", hidesDetails: false, isStale: false, at: base))
+
+        // Missing or mismatched answer route fails closed even on v1.
+        let v1NoRouteJSON = #"{"phase":"needsYou","command":"pwd","request_id":"a1","expires_at":1792000300}"#
+        let v1NoRoute = try JSONDecoder().decode(TurnActivityState.self, from: Data(v1NoRouteJSON.utf8))
+        #expect(!v1NoRoute.canQuickApprove(fallbackSessionID: "sess_v1", hidesDetails: false, isStale: false, at: base))
     }
 
     // MARK: - Legacy & Protocol Compatibility
@@ -317,13 +322,15 @@ struct TurnActivityFusionTests {
             surface: String? = nil,
             answerable: Bool? = true,
             routeUncertain: Bool? = nil,
-            requestKind: TurnActivityState.RequestKind? = .approval
+            requestKind: TurnActivityState.RequestKind? = .approval,
+            answer: PushNotice.Answer? = .init(via: "socket", sessionID: "sess_a")
         ) -> TurnActivityState {
             TurnActivityState(
                 phase: .needsYou,
                 command: command,
                 requestID: requestID,
                 expiresAt: expiresAt,
+                answer: answer,
                 sessionID: sessionID,
                 isOverride: isOverride,
                 requestKind: requestKind,
@@ -360,9 +367,310 @@ struct TurnActivityFusionTests {
         #expect(!makeApproval(sessionID: nil, isOverride: true).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
         // Question / password -> denied.
         #expect(!makeApproval(requestKind: .question).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
+        // Missing / malformed / mismatched answer route -> denied.
+        #expect(!makeApproval(answer: nil).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
+        #expect(!makeApproval(answer: .init(via: "socket", sessionID: "other_sess")).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
+        #expect(!makeApproval(answer: .init(via: "run", runID: "")).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
+        #expect(makeApproval(answer: .init(via: "run", runID: "run_42")).canQuickApprove(fallbackSessionID: "sess_b", hidesDetails: false, isStale: false, at: base))
         // Invisible bidi override characters are rendered visible on decode/init.
         let bidi = makeApproval(command: "echo \u{202E}txt")
         #expect(bidi.command?.contains("⟨U+202E⟩") == true)
+    }
+
+    // MARK: - Fail-Closed Intent Verification & Execution
+
+    @Test("Fail-closed intent execution blocks both Allow and Deny on every untrusted or mismatched condition without clearing any request")
+    func failClosedIntentVerificationAndExecution() async {
+        let gwID = UUID()
+        let opsKey = TurnActivityTaskKey(profile: "ops", sessionID: "sess_a")
+        let homeKey = TurnActivityTaskKey(profile: nil, sessionID: "sess_a")
+
+        func validState(
+            sessionID: String? = "sess_a",
+            profile: String? = "ops",
+            requestID: String? = "req_1",
+            command: String? = "git status",
+            expiresAt: Date? = base.addingTimeInterval(120),
+            route: PushNotice.Answer? = .init(via: "socket", sessionID: "sess_a"),
+            openOnly: Bool? = nil,
+            smartDenied: Bool? = nil,
+            surface: String? = nil,
+            answerable: Bool? = true
+        ) -> TurnActivityState {
+            TurnActivityState(
+                phase: .needsYou,
+                command: command,
+                requestID: requestID,
+                expiresAt: expiresAt,
+                answer: route,
+                version: 2,
+                sessionID: sessionID,
+                profile: profile,
+                focusSessionID: "sess_b",
+                focusProfile: nil,
+                isOverride: true,
+                requestKind: .approval,
+                openOnly: openOnly,
+                smartDenied: smartDenied,
+                surface: surface,
+                answerable: answerable,
+                routeUncertain: false
+            )
+        }
+
+        func snapshot(
+            id: String = "act-live",
+            gatewayID: UUID = gwID,
+            isActive: Bool = true,
+            isStale: Bool = false,
+            state: TurnActivityState? = validState()
+        ) -> TurnActivityActiveSnapshot {
+            TurnActivityActiveSnapshot(
+                id: id,
+                gatewayID: gatewayID,
+                fallbackSessionID: "sess_b",
+                isActive: isActive,
+                isStale: isStale,
+                verifiedState: state
+            )
+        }
+
+        func request(
+            activityID: String? = "act-live",
+            sessionID: String = "sess_a",
+            profile: String? = "ops",
+            requestID: String = "req_1",
+            allow: Bool
+        ) -> TurnActivityIntentRequest {
+            TurnActivityIntentRequest(
+                gatewayID: gwID,
+                activityID: activityID,
+                sessionID: sessionID,
+                profile: profile,
+                requestID: requestID,
+                allow: allow
+            )
+        }
+
+        // Coordinator holds BOTH ("ops", "sess_a", "req_1") and ("", "sess_a", "req_1")!
+        var coordinator = TurnActivityGatewayState(gatewayName: "Studio Mac")
+        coordinator.upsertTask(.init(key: opsKey, title: "Ops A", startedAt: base), now: base)
+        coordinator.upsertTask(.init(key: homeKey, title: "Home A", startedAt: base), now: base)
+        coordinator.upsertRequest(.init(
+            requestID: "req_1", key: opsKey, kind: .approval, title: "Ops A",
+            command: "git status", expiresAt: base.addingTimeInterval(120), openedAt: base,
+            answer: .init(via: "socket", sessionID: "sess_a")
+        ), now: base)
+        coordinator.upsertRequest(.init(
+            requestID: "req_1", key: homeKey, kind: .approval, title: "Home A",
+            command: "pwd", expiresAt: base.addingTimeInterval(120), openedAt: base.addingTimeInterval(1),
+            answer: .init(via: "socket", sessionID: "sess_a")
+        ), now: base)
+
+        actor Recorder {
+            var checked = 0
+            var approved: [TurnActivityVerifiedAnswer] = []
+            var resolved: [TurnActivityVerifiedAnswer] = []
+            var failures: [TurnActivityAnswerError] = []
+            func noteCheck() { checked += 1 }
+            func noteApprove(_ v: TurnActivityVerifiedAnswer) { approved.append(v) }
+            func noteResolve(_ v: TurnActivityVerifiedAnswer) { resolved.append(v) }
+            func noteFailure(_ e: TurnActivityAnswerError) { failures.append(e) }
+        }
+
+        // Every one of these failure cases must block BOTH allow=true AND allow=false, send nothing,
+        // and never call onResolved!
+        let badCases: [(String, TurnActivityIntentRequest, TurnActivityActiveSnapshot?, PushPreferences.ShowDetails)] = [
+            // Controller / active activity missing
+            ("no-active-allow", request(allow: true), nil, .always),
+            ("no-active-deny", request(allow: false), nil, .always),
+            // Old card (activityID mismatch / missing)
+            ("old-card-allow", request(activityID: "act-old", allow: true), snapshot(), .always),
+            ("old-card-deny", request(activityID: "act-old", allow: false), snapshot(), .always),
+            ("missing-act-id-deny", request(activityID: nil, allow: false), snapshot(), .always),
+            // Ended or stale card
+            ("inactive-deny", request(allow: false), snapshot(isActive: false), .always),
+            ("stale-allow", request(allow: true), snapshot(isStale: true), .always),
+            ("stale-deny", request(allow: false), snapshot(isStale: true), .always),
+            // Undecryptable / unverified payload
+            ("undecryptable-allow", request(allow: true), snapshot(state: nil), .always),
+            ("undecryptable-deny", request(allow: false), snapshot(state: nil), .always),
+            // Hidden details display policy
+            ("hidden-details-allow", request(allow: true), snapshot(), .never),
+            ("hidden-details-deny", request(allow: false), snapshot(), .never),
+            // Replaced request
+            ("replaced-allow", request(requestID: "req_old", allow: true), snapshot(), .always),
+            ("replaced-deny", request(requestID: "req_old", allow: false), snapshot(), .always),
+            // Expired request
+            ("expired-allow", request(allow: true), snapshot(state: validState(expiresAt: base.addingTimeInterval(-1))), .always),
+            ("expired-deny", request(allow: false), snapshot(state: validState(expiresAt: base.addingTimeInterval(-1))), .always),
+            // Long or truncated command
+            ("long-cmd-allow", request(allow: true), snapshot(state: validState(command: String(repeating: "x", count: 55))), .always),
+            ("long-cmd-deny", request(allow: false), snapshot(state: validState(command: String(repeating: "x", count: 55))), .always),
+            ("clipped-cmd-deny", request(allow: false), snapshot(state: validState(command: "git push…")), .always),
+            // Flagged / payment fill
+            ("smart-denied-deny", request(allow: false), snapshot(state: validState(smartDenied: true)), .always),
+            ("payment-deny", request(allow: false), snapshot(state: validState(surface: PaymentFill.surface)), .always),
+            // Profile mismatch (home vs ops)
+            ("profile-mismatch-allow", request(profile: nil, allow: true), snapshot(), .always),
+            ("profile-mismatch-deny", request(profile: nil, allow: false), snapshot(), .always),
+            ("other-profile-deny", request(profile: "writer", allow: false), snapshot(), .always),
+            // Missing or wrong route (never guesses socket!)
+            ("missing-route-allow", request(allow: true), snapshot(state: validState(route: nil)), .always),
+            ("missing-route-deny", request(allow: false), snapshot(state: validState(route: nil)), .always),
+            ("wrong-socket-session-deny", request(allow: false), snapshot(state: validState(route: .init(via: "socket", sessionID: "sess_other"))), .always),
+            ("empty-run-id-allow", request(allow: true), snapshot(state: validState(route: .init(via: "run", runID: ""))), .always),
+            // Missing v2 session_id
+            ("missing-v2-session-deny", request(allow: false), snapshot(state: validState(sessionID: nil)), .always),
+        ]
+
+        for (label, req, snap, details) in badCases {
+            let rec = Recorder()
+            let outcome = await TurnActivityAnswerExecutor.execute(
+                request: req,
+                verify: { r in
+                    TurnActivityIntentVerifier.verify(
+                        request: r, activeActivity: snap, coordinator: coordinator, showDetails: details, now: base
+                    )
+                },
+                checkApproval: { _ in await rec.noteCheck() },
+                approve: { v in await rec.noteApprove(v) },
+                onResolved: { v in await rec.noteResolve(v) },
+                onFailure: { e in await rec.noteFailure(e) }
+            )
+            if case .answered = outcome {
+                Issue.record("Case \(label) unexpectedly succeeded")
+            }
+            #expect(await rec.checked == 0, "Case \(label) must not call checkApproval")
+            #expect(await rec.approved.isEmpty, "Case \(label) must not call approve")
+            #expect(await rec.resolved.isEmpty, "Case \(label) must not resolve or clear any request")
+            #expect(await rec.failures.count == 1, "Case \(label) must report refusal")
+        }
+
+        // Neither profile's pending request was touched by any refusal!
+        #expect(coordinator.pendingRequest(id: "req_1", for: opsKey, at: base) != nil)
+        #expect(coordinator.pendingRequest(id: "req_1", for: homeKey, at: base) != nil)
+    }
+
+    @Test("Verified run and socket routes execute correctly, enforce network re-check, never fake success, and isolate same-ID cross-profile requests")
+    func verifiedExecutionAndCrossProfileRequestIsolation() async {
+        let gwID = UUID()
+        let opsKey = TurnActivityTaskKey(profile: "ops", sessionID: "sess_a")
+        let homeKey = TurnActivityTaskKey(profile: nil, sessionID: "sess_a")
+
+        var coordinator = TurnActivityGatewayState(gatewayName: "Studio Mac")
+        coordinator.upsertTask(.init(key: opsKey, title: "Ops A", startedAt: base), now: base)
+        coordinator.upsertTask(.init(key: homeKey, title: "Home A", startedAt: base), now: base)
+        coordinator.upsertRequest(.init(
+            requestID: "req_dup", key: opsKey, kind: .approval, title: "Ops A",
+            command: "git status", expiresAt: base.addingTimeInterval(120), openedAt: base,
+            answer: .init(via: "run", runID: "run_99")
+        ), now: base)
+        coordinator.upsertRequest(.init(
+            requestID: "req_dup", key: homeKey, kind: .approval, title: "Home A",
+            command: "pwd", expiresAt: base.addingTimeInterval(120), openedAt: base.addingTimeInterval(1),
+            answer: .init(via: "socket", sessionID: "sess_a")
+        ), now: base)
+
+        let opsState = TurnActivityState(
+            phase: .needsYou, command: "git status", requestID: "req_dup",
+            expiresAt: base.addingTimeInterval(120), answer: .init(via: "run", runID: "run_99"),
+            version: 2, sessionID: "sess_a", profile: "ops", requestKind: .approval, answerable: true
+        )
+        let opsSnap = TurnActivityActiveSnapshot(
+            id: "act-1", gatewayID: gwID, fallbackSessionID: "sess_b",
+            isActive: true, isStale: false, verifiedState: opsState
+        )
+        let allowOps = TurnActivityIntentRequest(
+            gatewayID: gwID, activityID: "act-1", sessionID: "sess_a", profile: "ops", requestID: "req_dup", allow: true
+        )
+
+        // 1. Network re-check fails with gatewayAnswerInApp -> approve and onResolved MUST NOT run!
+        var approved = 0
+        var resolved = 0
+        let blockedByNetwork = await TurnActivityAnswerExecutor.execute(
+            request: allowOps,
+            verify: { TurnActivityIntentVerifier.verify(request: $0, activeActivity: opsSnap, coordinator: coordinator, showDetails: .always, now: base) },
+            checkApproval: { _ in throw TurnActivityAnswerError.gatewayAnswerInApp },
+            approve: { _ in approved += 1 },
+            onResolved: { _ in resolved += 1 },
+            onFailure: { _ in }
+        )
+        #expect(blockedByNetwork == .refused(.gatewayAnswerInApp))
+        #expect(approved == 0 && resolved == 0)
+
+        // 2. Transport failure on approve -> NEVER marks resolved (no fake success)!
+        let transportFailed = await TurnActivityAnswerExecutor.execute(
+            request: allowOps,
+            verify: { TurnActivityIntentVerifier.verify(request: $0, activeActivity: opsSnap, coordinator: coordinator, showDetails: .always, now: base) },
+            checkApproval: { _ in },
+            approve: { _ in throw TurnActivityAnswerError.transportFailed },
+            onResolved: { _ in resolved += 1 },
+            onFailure: { _ in }
+        )
+        #expect(transportFailed == .refused(.transportFailed))
+        #expect(resolved == 0)
+
+        // 3. Successful Allow on ops ("run_99") -> checks network, sends run route, resolves ONLY ops's req_dup!
+        var seenRoute: PushNotice.Answer?
+        var checkedCount = 0
+        let succeeded = await TurnActivityAnswerExecutor.execute(
+            request: allowOps,
+            verify: { TurnActivityIntentVerifier.verify(request: $0, activeActivity: opsSnap, coordinator: coordinator, showDetails: .always, now: base) },
+            checkApproval: { v in
+                checkedCount += 1
+                #expect(v.route == .init(via: "run", runID: "run_99"))
+            },
+            approve: { v in seenRoute = v.route },
+            onResolved: { v in
+                coordinator.resolveRequests([v.requestID], for: v.key, now: base.addingTimeInterval(5))
+            },
+            onFailure: { _ in Issue.record("Unexpected failure") }
+        )
+        #expect(checkedCount == 1)
+        #expect(seenRoute == .init(via: "run", runID: "run_99"))
+        if case .answered(let ans) = succeeded {
+            #expect(ans.key == opsKey && ans.requestID == "req_dup")
+        } else {
+            Issue.record("Expected answered outcome")
+        }
+        // Ops request is resolved, while Home's identical requestID ("req_dup") stays untouched!
+        #expect(coordinator.pendingRequest(id: "req_dup", for: opsKey, at: base.addingTimeInterval(5)) == nil)
+        #expect(coordinator.pendingRequest(id: "req_dup", for: homeKey, at: base.addingTimeInterval(5)) != nil)
+
+        // 4. Valid Deny on Home ("socket", "sess_a") passes all verification and resolves Home's req_dup.
+        let homeState = TurnActivityState(
+            phase: .needsYou, command: "pwd", requestID: "req_dup",
+            expiresAt: base.addingTimeInterval(120), answer: .init(via: "socket", sessionID: "sess_a"),
+            version: 2, sessionID: "sess_a", profile: nil, requestKind: .approval, answerable: true
+        )
+        let homeSnap = TurnActivityActiveSnapshot(
+            id: "act-1", gatewayID: gwID, fallbackSessionID: "sess_b",
+            isActive: true, isStale: false, verifiedState: homeState
+        )
+        let denyHome = TurnActivityIntentRequest(
+            gatewayID: gwID, activityID: "act-1", sessionID: "sess_a", profile: nil, requestID: "req_dup", allow: false
+        )
+        var denyChecked = 0
+        var denySent: TurnActivityVerifiedAnswer?
+        let denied = await TurnActivityAnswerExecutor.execute(
+            request: denyHome,
+            verify: { TurnActivityIntentVerifier.verify(request: $0, activeActivity: homeSnap, coordinator: coordinator, showDetails: .always, now: base) },
+            checkApproval: { _ in denyChecked += 1 },
+            approve: { v in denySent = v },
+            onResolved: { v in
+                coordinator.resolveRequests([v.requestID], for: v.key, now: base.addingTimeInterval(6))
+            },
+            onFailure: { _ in Issue.record("Unexpected failure") }
+        )
+        if case .answered(let ans) = denied {
+            #expect(!ans.allow && ans.key == homeKey && ans.route == .init(via: "socket", sessionID: "sess_a"))
+        } else {
+            Issue.record("Expected verified deny to succeed")
+        }
+        #expect(denyChecked == 0)
+        #expect(denySent?.allow == false)
+        #expect(coordinator.pendingRequest(id: "req_dup", for: homeKey, at: base.addingTimeInterval(6)) == nil)
     }
 
     // MARK: - Sanitization
