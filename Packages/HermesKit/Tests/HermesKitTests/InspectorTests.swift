@@ -288,7 +288,7 @@ struct InspectorTests {
         #expect(InspectorPresentationMode.panel.rawValue == "panel")
         #expect(InspectorPresentationMode.window.rawValue == "window")
 
-        // Default docked panel mode preserves existing panel routes and sidebar crowding.
+        // The main window keeps the same toolbar, keyboard and Hermes routes.
         #expect(InspectorWindowRouting.route(.toggle, mode: .panel) == .togglePanel)
         #expect(InspectorWindowRouting.route(.toolbarTap, mode: .panel) == .togglePanel)
         #expect(InspectorWindowRouting.route(.openAddress, mode: .panel) == .presentPanel)
@@ -297,6 +297,8 @@ struct InspectorTests {
         #expect(InspectorWindowRouting.route(.hermesAutoOpen, mode: .panel) == .presentPanel)
         #expect(InspectorWindowRouting.docksInspectorInMainWindow(usesPanel: true, mode: .panel))
         #expect(InspectorWindowRouting.mainWindowReportsInspectorOpen(usesPanel: true, isPresented: true, mode: .panel))
+        #expect(!InspectorWindowRouting.mainWindowReportsInspectorOpen(usesPanel: true, isPresented: false, mode: .panel))
+        #expect(!InspectorWindowRouting.mainWindowReportsInspectorOpen(usesPanel: false, isPresented: true, mode: .panel))
 
         // Separate window mode routes to the independent window and never collapses the sidebar.
         #expect(InspectorWindowRouting.route(.toggle, mode: .window) == .openOrCloseWindow)
@@ -317,6 +319,16 @@ struct InspectorTests {
         #expect(InspectorWindowRouting.minWindowWidth >= 480)
         // Default 860 pt popup exceeds the 760 pt auto file-tree threshold for two-column reading.
         #expect(InspectorCodeLayout.showsFileTree(panelWidth: InspectorWindowRouting.defaultWindowWidth, manualOverride: nil))
+    }
+
+    @Test func inspectorOverlayKeepsTheNarrowMacInsetsAndLimitsWidePanels() {
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 0, isMac: true) == 600)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 600, isMac: true) == .infinity)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 839, isMac: true) == .infinity)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 840, isMac: true) == 504)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 1440, isMac: true) == 600)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 800, isMac: false) == 480)
+        #expect(InspectorWindowRouting.overlayMaxWidth(windowWidth: 1366, isMac: false) == 600)
     }
 
     @Test("Switching chats is not a new Inspector request")

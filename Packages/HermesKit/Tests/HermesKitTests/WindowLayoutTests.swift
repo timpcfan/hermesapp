@@ -12,7 +12,7 @@ struct WindowLayoutTests {
     @Test func anUnmeasuredWindowCountsAsWide() {
         let layout = WindowLayout()
         #expect(!layout.isNarrow)
-        #expect(!layout.inspectorOverlays)
+        #expect(layout.inspectorOverlays)
         #expect(layout.docksSidebar)
     }
 
@@ -24,10 +24,18 @@ struct WindowLayoutTests {
         #expect(!layout(at: 480).showsSidebar)
     }
 
-    @Test func theInspectorOpensOverTheChatBelowEightFortyPoints() {
-        #expect(layout(at: 839).inspectorOverlays)
-        #expect(!layout(at: 840).inspectorOverlays)
-        #expect(layout(at: 480).inspectorOverlays)
+    @Test(arguments: [0.0, 480, 699, 700, 839, 840, 1000, 1399, 1400, 1600])
+    func openingAndClosingTheInspectorPreservesTheSidebar(width: Double) {
+        var layout = layout(at: width)
+        let before = layout
+        layout.inspectorChanged(open: true)
+        #expect(layout.inspectorOverlays)
+        #expect(layout.inspectorIsOpen)
+        #expect(layout.docksSidebar == before.docksSidebar)
+        #expect(layout.showsSidebar == before.showsSidebar)
+        #expect(layout.personHidSidebar == before.personHidSidebar)
+        layout.inspectorChanged(open: false)
+        #expect(layout == before)
     }
 
     @Test func theButtonShowsTheSidebarOverANarrowWindow() {
@@ -95,78 +103,44 @@ struct WindowLayoutTests {
         #expect(!layout.personHidSidebar)
     }
 
-    @Test func theInspectorBesideTheChatCollapsesTheSidebarUnderFourteenHundred() {
-        var layout = layout(at: 1000)
-        layout.inspectorChanged(open: true)
-        #expect(layout.inspectorHidSidebar)
-        #expect(!layout.docksSidebar)
-        layout.inspectorChanged(open: false)
-        #expect(layout.docksSidebar)
-    }
-
-    @Test func aWideWindowKeepsTheSidebarBesideTheInspector() {
-        var layout = layout(at: 1440)
-        layout.inspectorChanged(open: true)
-        #expect(layout.docksSidebar)
-    }
-
     @Test func closingTheInspectorLeavesASidebarThePersonHidHidden() {
         var layout = layout(at: 1000)
         layout.toggleSidebar()
         layout.inspectorChanged(open: true)
-        #expect(!layout.inspectorHidSidebar)
+        #expect(!layout.showsSidebar)
         layout.inspectorChanged(open: false)
         #expect(!layout.docksSidebar)
     }
 
-    @Test func theInspectorOverTheChatLeavesTheSidebarBeside() {
-        var layout = layout(at: 760)
-        layout.inspectorChanged(open: true)
-        #expect(!layout.inspectorHidSidebar)
-        #expect(layout.docksSidebar)
+    @Test(arguments: [true, false])
+    func resizingWithTheInspectorOpenKeepsTheSameSidebarAsChatAlone(hidden: Bool) {
+        var chat = WindowLayout()
+        if hidden { chat.toggleSidebar() }
+        var withInspector = chat
+        withInspector.inspectorChanged(open: true)
+        for width in [1440.0, 1399, 840, 839, 700, 600, 900, 1400] {
+            chat.resize(to: width)
+            withInspector.resize(to: width)
+            #expect(withInspector.inspectorOverlays)
+            #expect(withInspector.docksSidebar == chat.docksSidebar)
+            #expect(withInspector.showsSidebar == chat.showsSidebar)
+        }
+        withInspector.inspectorChanged(open: false)
+        #expect(withInspector == chat)
     }
 
-    @Test func narrowingWithTheInspectorOpenKeepsTheSidebarAwayUntilItCloses() {
-        var layout = layout(at: 1000)
-        layout.inspectorChanged(open: true)
-        layout.resize(to: 760)
-        #expect(layout.inspectorOverlays)
-        #expect(!layout.docksSidebar)
-        layout.inspectorChanged(open: false)
-        #expect(layout.docksSidebar)
-    }
-
-    @Test func showingTheSidebarBesideTheInspectorKeepsItThere() {
+    @Test func closingTheInspectorKeepsThePersonsLatestSidebarChoice() {
         var layout = layout(at: 1000)
         layout.inspectorChanged(open: true)
         layout.toggleSidebar()
-        #expect(layout.docksSidebar)
-        #expect(!layout.personHidSidebar)
-    }
-
-    @Test func narrowingUnderFourteenHundredWithTheInspectorBesideCollapsesTheSidebar() {
-        var layout = layout(at: 1440)
-        layout.inspectorChanged(open: true)
-        #expect(layout.docksSidebar)
-        layout.resize(to: 1000)
-        #expect(!layout.docksSidebar)
         layout.inspectorChanged(open: false)
-        #expect(layout.docksSidebar)
-    }
+        #expect(layout.personHidSidebar)
+        #expect(!layout.showsSidebar)
 
-    @Test func theInspectorMovingBesideTheChatCollapsesTheSidebar() {
-        var layout = layout(at: 600)
         layout.inspectorChanged(open: true)
+        layout.sidebarChanged(shown: true)
         layout.resize(to: 900)
-        #expect(!layout.inspectorOverlays)
-        #expect(!layout.docksSidebar)
-    }
-
-    @Test func aSidebarShownBesideTheInspectorStaysThroughAResize() {
-        var layout = layout(at: 1000)
-        layout.inspectorChanged(open: true)
-        layout.toggleSidebar()
-        layout.resize(to: 990)
+        layout.inspectorChanged(open: false)
         #expect(layout.docksSidebar)
     }
 

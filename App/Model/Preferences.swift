@@ -66,7 +66,7 @@ extension InspectorCodeSize {
 extension InspectorPresentationMode {
     var title: LocalizedStringKey {
         switch self {
-        case .panel: "Beside chat"
+        case .panel: "Floating panel"
         case .window: "Separate window"
         }
     }

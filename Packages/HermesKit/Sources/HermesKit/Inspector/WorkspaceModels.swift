@@ -224,8 +224,7 @@ public enum InspectorCodeSize: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Where the Mac Inspector opens (`docs/inspector.md` §1). Defaults to `.panel` (beside the chat)
-/// so existing users keep the docked side panel until they opt into a separate window.
+/// Where the Mac Inspector opens (`docs/inspector.md` §1). The default panel floats over the chat.
 public enum InspectorPresentationMode: String, CaseIterable, Identifiable, Sendable {
     case panel, window
 
@@ -234,8 +233,7 @@ public enum InspectorPresentationMode: String, CaseIterable, Identifiable, Senda
     public var id: String { rawValue }
 }
 
-/// Pure routing, sizing, and visibility decisions for the Mac Inspector's panel vs. separate window
-/// modes (`docs/inspector.md` §1).
+/// Routing, sizing and visibility for the Inspector (`docs/inspector.md` §1).
 public enum InspectorWindowRouting {
     public enum Command: Sendable, Equatable {
         case toggle
@@ -247,9 +245,9 @@ public enum InspectorWindowRouting {
     }
 
     public enum Route: Sendable, Equatable {
-        /// Docked side panel mode: flip `inspector.isPresented`.
+        /// Toggle the main window's panel.
         case togglePanel
-        /// Docked side panel mode: ensure `inspector.isPresented = true`.
+        /// Show the main window's panel.
         case presentPanel
         /// Separate window mode (⌥⌘I): close the window if open, else open and front it.
         case openOrCloseWindow
@@ -284,16 +282,22 @@ public enum InspectorWindowRouting {
         }
     }
 
-    /// Whether the main window should mount the docked `.inspector` / narrow overlay.
+    /// Whether the main window hosts the panel.
     public static func docksInspectorInMainWindow(usesPanel: Bool, mode: InspectorPresentationMode) -> Bool {
         usesPanel && mode == .panel
     }
 
-    /// Whether the main window's `WindowLayout` should treat the Inspector as occupying side-panel
-    /// width (and therefore collapse the sidebar below 1,400 pt). In `.window` mode the sidebar
-    /// never collapses because the Inspector lives in its own window.
+    /// Only an open overlay takes the chat's Escape shortcut. Sheets and separate windows don't.
     public static func mainWindowReportsInspectorOpen(usesPanel: Bool, isPresented: Bool, mode: InspectorPresentationMode) -> Bool {
-        usesPanel && mode == .panel && isPresented
+        isPresented && docksInspectorInMainWindow(usesPanel: usesPanel, mode: mode)
+    }
+
+    /// Narrow Mac panels fill the chat. Elsewhere the overlay keeps the panel's ideal width
+    /// and window-relative limit, shrinking further when the chat has less room.
+    public static func overlayMaxWidth(windowWidth: Double, isMac: Bool) -> Double {
+        guard windowWidth > 0 else { return 600 }
+        if isMac, windowWidth < WindowLayout.inspectorCutoff { return .infinity }
+        return min(600, max(380, windowWidth * 0.6))
     }
 
     /// Whether a separate Inspector window counts as on screen for `InspectorModel.placement`

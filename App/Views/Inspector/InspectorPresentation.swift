@@ -1,74 +1,61 @@
 import HermesKit
 import SwiftUI
 
-/// Where the Inspector shows (`docs/inspector.md` §1): beside the chat on the Mac and iPad in
+/// Where the Inspector shows (`docs/inspector.md` §1): over the chat on the Mac and iPad in
 /// landscape, a two-height sheet on iPhone and iPad in portrait. It also tells the model whether
 /// it's on screen, so Hermes's requests are answered only while the person can see them.
 struct InspectorPresentation: ViewModifier {
     let conversation: ConversationModel
     let workspace: BotWorkspace
-    /// Beside the chat (Mac, iPad landscape); otherwise a sheet.
+    /// A panel on Mac and wide iPad, a sheet on smaller screens.
     let usesPanel: Bool
 
-    @Environment(WindowRouter.self) private var router: WindowRouter?
     #if os(macOS)
+    @Environment(WindowRouter.self) private var router: WindowRouter?
     @Environment(AppModel.self) private var app
     @Environment(\.openWindow) private var openWindow
     @Environment(\.dismissWindow) private var dismissWindow
     @AppStorage(PreferenceKey.inspectorPresentationMode) private var inspectorMode = InspectorPresentationMode.defaultMode
+    #else
+    private let inspectorMode = InspectorPresentationMode.panel
     #endif
-    /// The window's width, for the panel's 60% limit. Never the chat's own: the panel's column
-    /// would then size itself from its own width, around and around.
-    @Environment(\.windowWidth) private var windowWidth
     @State private var shownInspector: InspectorModel?
-    /// Where the panel is: over the chat or beside it. It follows `opensOverChat` a turn later, so
-    /// the column never goes in the middle of the window's own resize: AppKit left it docked past
-    /// the window's edge, with the panel over the chat beside it.
-    @State private var overChat = false
+    @Environment(\.panelOverChat) private var panelOverChat
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var inspector: InspectorModel { conversation.inspector }
 
-    private var docksInMainWindow: Bool {
-        #if os(macOS)
-        InspectorWindowRouting.docksInspectorInMainWindow(usesPanel: usesPanel, mode: inspectorMode)
-        #else
-        usesPanel
-        #endif
-    }
-
-    private var maxPanelWidth: CGFloat {
-        max(380, windowWidth > 0 ? windowWidth * 0.6 : 720)
-    }
-
-    /// A Mac window under 840 pt has no room for the panel beside the chat, so it opens over the
-    /// chat, under the toolbar (`docs/inspector.md` §1, `macNarrowInspector600`).
-    private var opensOverChat: Bool {
-        #if os(macOS)
-        docksInMainWindow && (router?.layout.inspectorOverlays ?? false)
-        #else
-        false
-        #endif
+    private var showsOverlay: Bool {
+        InspectorWindowRouting.mainWindowReportsInspectorOpen(
+            usesPanel: usesPanel, isPresented: inspector.isPresented, mode: inspectorMode
+        )
     }
 
     func body(content: Content) -> some View {
         let inspector = inspector
-        let isOverChat = overChat
-        let docked = docksInMainWindow
+        let showsOverlay = showsOverlay
         content
-            #if os(macOS)
-            .environment(\.panelOverChat, docked && isOverChat && inspector.isPresented)
+            .environment(\.panelOverChat, panelOverChat || showsOverlay)
             .overlay {
-                if docked, isOverChat, inspector.isPresented {
-                    InspectorOverChat(inspector: inspector, conversation: conversation, workspace: workspace)
-                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                ZStack(alignment: .trailing) {
+                    if showsOverlay {
+                        // Consume the dismissing click before it can reach an approval in the chat.
+                        Color.clear
+                            .contentShape(Rectangle())
+                            .onTapGesture { inspector.isPresented = false }
+                            .accessibilityHidden(true)
+                            .transition(.identity)
+                        InspectorOverChat(inspector: inspector, conversation: conversation, workspace: workspace)
+                            .transition(reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+                    }
                 }
+                .animation(reduceMotion ? nil : Theme.snappy, value: showsOverlay)
             }
-            .animation(reduceMotion ? nil : Theme.snappy, value: docked && isOverChat && inspector.isPresented)
+            #if os(macOS)
             // One panel covers the chat at a time: the sidebar coming over it puts this one away
             // (`WindowLayout.inspectorChanged` does the reverse).
             .onChange(of: router?.layout.showsSidebarOver ?? false) { _, shows in
-                if shows, docked, overChat { inspector.isPresented = false }
+                if shows, showsOverlay { inspector.isPresented = false }
             }
             .onChange(of: inspectorMode) { oldMode, newMode in
                 handleModeSwitch(from: oldMode, to: newMode)
@@ -89,18 +76,7 @@ struct InspectorPresentation: ViewModifier {
                     closeSeparateWindow()
                 }
             }
-            #endif
-            .inspector(isPresented: Binding(
-                get: { docked && !isOverChat && inspector.isPresented },
-                // The column going because the window narrowed isn't the person closing it: the
-                // panel moves over the chat. The width is read now, not when the body ran.
-                set: { if !$0, docked, !opensOverChat { inspector.isPresented = false } }
-            )) {
-                InspectorPanel(inspector: inspector, conversation: conversation, workspace: workspace, style: .panel)
-                    .modifier(PanelChrome())
-                    .inspectorColumnWidth(min: 380, ideal: 600, max: maxPanelWidth)
-            }
-            #if os(iOS)
+            #elseif os(iOS)
             .sheet(isPresented: Binding(
                 get: { !usesPanel && inspector.isPresented },
                 set: { if !usesPanel { inspector.isPresented = $0 } }
@@ -108,20 +84,13 @@ struct InspectorPresentation: ViewModifier {
                 InspectorSheet(inspector: inspector, conversation: conversation, workspace: workspace)
             }
             #endif
-            .onChange(of: usesPanel, initial: true) { _, panel in inspector.prefersPanel = panel }
-            .onChange(of: inspector.isPresented, initial: true) { _, _ in syncPlacement() }
-            .onChange(of: opensOverChat, initial: true) { old, over in
-                // The first reading is taken at once (`old == over` only then).
-                if old == over {
-                    overChat = over
-                } else {
-                    Task { overChat = over }
-                }
-            }
+            .onChange(of: usesPanel) { _, panel in inspector.prefersPanel = panel }
+            .onChange(of: inspector.isPresented) { _, _ in syncPlacement() }
             .onChange(of: ObjectIdentifier(conversation), initial: true) { _, _ in
                 // Another chat in the same screen: the last one's Inspector is off screen now.
                 if let shownInspector, shownInspector !== inspector { shownInspector.placement = .hidden }
                 shownInspector = inspector
+                inspector.prefersPanel = usesPanel
                 syncPlacement()
             }
             .onDisappear {
@@ -129,10 +98,10 @@ struct InspectorPresentation: ViewModifier {
                 if inspectorMode == .panel || !isPopupWindowOpen {
                     inspector.placement = .hidden
                 }
+                router?.inspectorIsOpen = false
                 #else
                 inspector.placement = .hidden
                 #endif
-                router?.inspectorIsOpen = false
             }
             // The Team opens as a tab (`docs/helpers.md`: the Team inspector became the Team tab).
             .onChange(of: conversation.helpers.shownTeam) { old, new in
@@ -167,7 +136,7 @@ struct InspectorPresentation: ViewModifier {
         app.closeInspectorWindow(for: windowID)
     }
 
-    /// Hot-switches between docked panel and separate window without restarting or losing tabs.
+    /// Switches between the overlay and separate window without restarting or losing tabs.
     private func handleModeSwitch(from oldMode: InspectorPresentationMode, to newMode: InspectorPresentationMode) {
         guard oldMode != newMode else { return }
         switch newMode {
@@ -190,18 +159,17 @@ struct InspectorPresentation: ViewModifier {
 
     private func syncPlacement() {
         #if os(macOS)
-        router?.inspectorIsOpen = InspectorWindowRouting.mainWindowReportsInspectorOpen(
-            usesPanel: usesPanel, isPresented: inspector.isPresented, mode: inspectorMode
-        )
+        router?.inspectorIsOpen = showsOverlay
         if inspectorMode == .panel {
-            inspector.placement = inspector.isPresented ? .visible : .hidden
+            inspector.placement = showsOverlay ? .visible : .hidden
         } else if !isPopupWindowOpen {
             // While the separate window is open, `InspectorPanelWindow` owns `placement`.
             inspector.placement = .hidden
         }
         #else
+        // On iPad the split view uses inspectorIsOpen to give up the sidebar's space.
+        // Neither the overlay nor the sheet needs that space.
         inspector.placement = inspector.isPresented ? .visible : .hidden
-        router?.inspectorIsOpen = usesPanel && inspector.isPresented
         #endif
     }
 }
@@ -209,24 +177,24 @@ struct InspectorPresentation: ViewModifier {
 extension EnvironmentValues {
     /// The window's width, measured around the split view's columns (`MainView`); 0 where unknown.
     @Entry var windowWidth: CGFloat = 0
-    /// A panel shows over the chat (a narrow Mac window's sidebar or Inspector) and answers Esc,
+    /// A panel shows over the chat (the Inspector or a narrow Mac window's sidebar) and answers Esc,
     /// so the chat's own Esc (an approval's Deny) steps aside while it does.
     @Entry var panelOverChat = false
 }
 
-#if os(macOS)
-/// The Inspector over a narrow window's chat (`macNarrowInspector600`): the same panel as beside
-/// it, inset 8 pt under the toolbar with 18 pt corners and a shadow. The Inspector button, ⌥⌘I or
-/// Esc closes it, and the chat is where it was.
+/// The main window's panel uses the narrow Mac overlay's insets, corners and shadow.
 private struct InspectorOverChat: View {
     let inspector: InspectorModel
     let conversation: ConversationModel
     let workspace: BotWorkspace
 
+    @Environment(\.windowWidth) private var windowWidth
     @AccessibilityFocusState private var voiceOverInPanel: Bool
 
     var body: some View {
+        let width = InspectorWindowRouting.overlayMaxWidth(windowWidth: windowWidth, isMac: Device.isMac)
         InspectorPanel(inspector: inspector, conversation: conversation, workspace: workspace, style: .panel)
+            .frame(minWidth: 0, maxWidth: width, minHeight: 0, maxHeight: .infinity)
             .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
             .shadow(color: Theme.shadow, radius: 15, y: 8)
@@ -243,24 +211,9 @@ private struct InspectorOverChat: View {
                     .accessibilityHidden(true)
             }
             .padding([.horizontal, .bottom], 8)
-            .onAppear { voiceOverInPanel = true }
-    }
-}
-#endif
-
-/// The Mac's panel: inset 8 pt, radius 18, a hairline; content is solid.
-private struct PanelChrome: ViewModifier {
-    func body(content: Content) -> some View {
-        #if os(macOS)
-        content
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(Theme.hairline, lineWidth: 0.5))
-            .padding([.horizontal, .bottom], 8)
-            .background(Theme.canvas)
-        #else
-        content
-            .background(Theme.canvas)
-        #endif
+            .onAppear {
+                if inspector.presentRequest?.stealFocus != false { voiceOverInPanel = true }
+            }
     }
 }
 
