@@ -271,6 +271,12 @@ Rules:
   also deliver to a single Bot Chat (`local:<session>`) group under that session, collapse per job,
   and still follow the Scheduled tasks setting (`tasks=all`, via `origin: "routine"`), without the
   Replies turn-duration threshold.
+- **Bot Chat unread counts.** When a successful run has one local target and `apppush`, the plugin
+  checks the firing profile's canonical Bot Chat for a matching saved completion note. It uses the
+  note's timestamp to advance session activity without moving the read mark. The next roster refresh
+  can then count the result. A pending note is retried for up to 15 seconds in the gateway process.
+  The check covers the latest 16 active messages. Missing execution context, a longer queue, or a
+  changed message body can leave the badge unchanged. Local-only deliveries bypass this plugin.
 - **One per request.** `apns-collapse-id` is the request id, so a repeat replaces, never duplicates.
   Replies collapse per chat, task results per job, card news per card, tidies per profile.
 - **Size.** The relay and APNs take 4096 bytes. The plugin clips each text by UTF-8 bytes (a command

@@ -71,7 +71,7 @@ Scheduled tasks: `deliver: apppush`, and `failure_deliver: apppush:fail` to hear
 | `on_human_input_request` `sudo` | "needs a password" (what for, never the value) | `OPEN` | time-sensitive |
 | `pre_llm_call` → `on_session_end` | reply (its first three lines), when the turn ran ≥ the device's threshold or the device was watching the chat when the turn started and has left since | `REPLY` | active |
 | `pre_llm_call` → `on_session_end`, the reply asks with an `approval`, `choice` or `form` widget (hermes-app-widgets) | widget request, at once: "Hermes needs your OK" with the widget's title, or "Hermes sent a request" for a private one; answered on its card in the app | `OPEN` | time-sensitive (approval) / active |
-| cron delivery (`apppush`) | task result or failure (a succeeded task whose `deliver` also names one `local:<session>` goes as a `reply` for that Bot Chat so tapping opens it; failures stay `task_failed`) | `TASK` (`REPLY` for a Bot Chat task) | passive / active |
+| cron delivery (`apppush`) | task result or failure (a succeeded task whose `deliver` also names one `local:<session>` goes as a `reply` for that Bot Chat so tapping opens it and the list can count the saved result as unread. Failures stay `task_failed`.) | `TASK` (`REPLY` for a Bot Chat task) | passive / active |
 | `kanban_task_completed` / `kanban_task_blocked` | a Kanban card done, or stuck | `TASK` | passive / active |
 | `on_room_member_activity` | a Bot's group message (settled after 5 s) | `MESSAGE` | active |
 | none: the gateway reads each profile's new `logs/curator/<run>/run.json` every 30 s | "Hermes tidied its skills" when a tidy merged, archived or marked something (once per run; follows the tasks setting) | `OPEN` | passive |

@@ -629,6 +629,72 @@ def test_cron_delivery_reads_the_firing_job_snapshot(hermes, monkeypatch):
     assert content["profile"] == "paimon"
 
 
+def test_cron_unread_on_compressed_bot_chat(hermes, tmp_path, monkeypatch):
+    import asyncio
+    import time
+    from datetime import datetime, timezone
+    from cron import execution_identity as identity
+    import hermes_constants
+    from persistence_assembly import open_persistence, profile_scope
+    from persistence.conversation.sessions import NewSession
+    from persistence.core.identity import SessionId
+
+    _, handler = hermes
+    push = sys.modules[handler.__module__]._instance()
+    monkeypatch.setattr(hermes_constants, "get_default_hermes_root", lambda: tmp_path)
+    home = tmp_path / "profiles" / "scope_test"
+    home.mkdir(parents=True)
+    scope = profile_scope("scope_test")
+    assert scope.profile_dir == home.resolve()
+    job = {"id": "daily", "deliver": "local:local-lineage,apppush:all"}
+    started = datetime.now(timezone.utc).isoformat()
+    fire = identity.CronExecution("daily", "Test", "run", "builtin", None, started, "scope_test")
+    monkeypatch.setattr(identity, "current_cron_execution", lambda: fire)
+    monkeypatch.setattr(identity, "_current_cron_execution_job", lambda: job)
+    msg = "Cronjob Response: Test\n(job_id: daily)\n-------------\n\nRan."
+    with open_persistence(scope, eager=True) as store:
+        sessions = store.sessions
+        tip = SessionId("tip")
+        sessions.create(NewSession(session_id=tip, source="tui", chat_id="local-lineage"))
+        sessions.set_title(tip, "Bot Chat")
+
+        def roster():
+            return sessions.roster_sessions(owner_user_id=None, owner=None).canonical_session
+
+        before = roster()
+        time.sleep(0.6)
+        store.messages.append_completion_note(tip, "one", msg, "internal_notification",
+                                              {"completion_note": ['["cron","route","nonce"]']})
+        stamp = store.messages.read_transcript(tip)[-1].timestamp
+        assert asyncio.run(push.send_cron("all", msg))["success"]
+        assert roster().last_active == stamp > before.last_active + 0.5
+        assert asyncio.run(push.send_cron("all", msg))["success"]
+        assert roster().last_active == stamp and roster().message_count == 1
+        assert not (tmp_path / "state.db").exists()
+
+        # A later admission is still queued when apppush runs. Ignore unrelated notes.
+        next_msg = msg + " Again."
+        store.messages.append_completion_note(tip, "other", "unrelated", "internal_notification", {})
+        assert asyncio.run(push.send_cron("all", next_msg))["success"]
+        assert roster().last_active == stamp
+        store.messages.append_completion_note(tip, "two", next_msg + "\n", "internal_notification", {})
+        second = store.messages.read_transcript(tip)[-1].timestamp
+        deadline = time.monotonic() + 3
+        while roster().last_active != second and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert roster().last_active == second > stamp
+        assert roster().message_count == 3
+
+        # A storage failure must not turn a successful notification into a failed delivery.
+        import persistence_assembly
+
+        def unavailable(*args, **kwargs):
+            raise RuntimeError("storage unavailable")
+
+        monkeypatch.setattr(persistence_assembly, "open_persistence", unavailable)
+        assert asyncio.run(push.send_cron("all", msg))["success"]
+
+
 def test_relay_never_sees_content():
     """Every request the relay received: no command, prompt, reply or secret in the clear."""
     blob = "\n".join(FakeRelay.raw)

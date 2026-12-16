@@ -938,6 +938,7 @@ class Push:
         """``deliver: apppush`` (or ``apppush:fail`` as a job's ``failure_deliver``) lands here."""
         name, job_id, text = _parse_cron(message)
         profile = ""
+        execution = None
         with contextlib.suppress(Exception):
             from cron.execution_identity import current_cron_execution
             execution = current_cron_execution()
@@ -952,6 +953,11 @@ class Push:
         else:
             notice = notices.task(job_id=job_id, name=name or "Scheduled task", gateway_name=self.gateway_name(),
                                   text=text, failed=failed)
+        if local_session and profile and getattr(execution, "job_id", None) == job_id:
+            started = getattr(execution, "started_at", None)
+            if started:
+                with contextlib.suppress(Exception):
+                    await asyncio.to_thread(_sync_cron_activity, profile, local_session, message, started)
         state = self.store.read()
         sent = 0
         tracked = []  # devices sent this reply: a read elsewhere clears it there, like deliver()
@@ -1208,6 +1214,57 @@ def _parse_cron(message: str) -> tuple[str, str, str]:
     if match:
         return match["name"].strip(), match["id"].strip(), match["body"].strip()
     return "", "", str(message or "")
+
+
+def _sync_cron_activity(profile: str, target: str, message: str, started: str, attempt: int = 0) -> None:
+    """A local admission can still be queued. Only the matching durable note advances activity."""
+    from datetime import datetime
+
+    try:
+        from persistence_assembly import open_persistence, profile_scope
+        from persistence.conversation.messages import TranscriptRead
+
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", profile) or not message.strip():
+            return
+        scope = profile_scope(profile)
+        if scope.name != profile or not (scope.profile_dir / "state.db").is_file():
+            return
+        since = datetime.fromisoformat(started).timestamp()
+        with open_persistence(scope) as store:
+            sessions = store.sessions
+            chat = sessions.roster_sessions(owner_user_id=None, owner=None).canonical_session
+            if chat is None:
+                return
+            tip = sessions.get(chat.resolved_id)
+            if tip is None or tip.chat_id != target:
+                return
+            rows = store.messages.read_transcript(chat.resolved_id, TranscriptRead(latest=True, limit=16))
+            for row in reversed(rows):
+                meta = row.display_metadata or {}
+                if (row.role != "user" or row.display_kind != "internal_notification"
+                        or row.timestamp < since or not meta.get("completion_admission")
+                        or not isinstance(row.content, str) or row.content.strip() != message.strip()
+                        or meta.get("notification_category") == "diagnostic"):
+                    continue
+                if (tip.last_activity_at or 0) < row.timestamp:
+                    sessions.touch_activity(chat.resolved_id, at=row.timestamp,
+                                            description=tip.last_activity_description,
+                                            provenance=tip.last_activity_provenance)
+                    logger.info("Bot Chat cron activity synced at %.3f", row.timestamp)
+                return
+    except Exception as exc:
+        logger.warning("Bot Chat cron activity unavailable: %s", type(exc).__name__)
+        return
+
+    # The sender's event loop may end before local delivery. Retry outside that loop.
+    delays = (0.25, 0.75, 2, 4, 8)
+    if attempt < len(delays):
+        timer = threading.Timer(delays[attempt], _sync_cron_activity,
+                                args=(profile, target, message, started, attempt + 1))
+        timer.daemon = True
+        timer.start()
+    else:
+        logger.info("Bot Chat cron activity skipped: no matching note within 15 seconds")
 
 
 def _cron_local_session(job_id: str) -> str | None:
