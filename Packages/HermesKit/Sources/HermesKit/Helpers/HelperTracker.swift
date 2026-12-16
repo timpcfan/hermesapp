@@ -7,6 +7,8 @@ public struct HelperTracker: Hashable, Sendable {
     public private(set) var teams: [String: HelperTeam] = [:]
     /// Teams in the order they appeared.
     public private(set) var teamOrder: [String] = []
+    /// Trees opened from history don't move the latest delegation or announce past results.
+    public private(set) var archivedTeamIDs: Set<String> = []
     /// `delegate_task` calls that started but haven't been matched to a team yet, oldest first.
     private var openCalls: [String] = []
     /// Which team each helper is in.
@@ -52,7 +54,22 @@ public struct HelperTracker: Hashable, Sendable {
         // returns): the ones not seen yet are waiting to start.
         if case .array(let goals)? = object?["goals"], case .array(let ids)? = object?["subagent_ids"], goals.count == ids.count {
             for (index, pair) in zip(goals, ids).enumerated() {
-                guard let id = pair.1.stringValue, let goal = pair.0.stringValue, team.helpers[id] == nil else { continue }
+                guard let id = pair.1.stringValue, !id.isEmpty, let goal = pair.0.stringValue, team.helpers[id] == nil else { continue }
+                if let owner = helperTeam[id] {
+                    // A start can beat the dispatch result. Move the provisional team, including
+                    // descendants, without replacing a known member with a waiting placeholder.
+                    if (owner == "call-\(callID)" || owner == "team-\(id)"), let early = teams[owner] {
+                        for member in early.order {
+                            guard let helper = early.helpers[member] else { continue }
+                            team.upsert(helper)
+                            helperTeam[member] = delegationID
+                        }
+                        team.startedAt = min(team.startedAt ?? now, early.startedAt ?? now)
+                        teams[owner] = nil
+                        teamOrder.removeAll { $0 == owner }
+                    }
+                    continue
+                }
                 team.upsert(Helper(id: id, goal: goal, taskIndex: index, taskCount: goals.count, delegationID: delegationID, status: .queued, startedAt: nil))
                 helperTeam[id] = delegationID
             }
@@ -230,6 +247,9 @@ public struct HelperTracker: Hashable, Sendable {
                 }
                 teams[teamID] = team
             }
+        } else {
+            // Only an actual list can establish that a helper disappeared.
+            return
         }
         for teamID in teamOrder {
             guard var team = teams[teamID] else { continue }
@@ -280,16 +300,33 @@ public struct HelperTracker: Hashable, Sendable {
     /// A team from a saved spawn tree (`spawn_tree.load`), for a run that is no longer live.
     /// It replaces a team known only in part (from `subagent.list`'s failures); a live one stays.
     public mutating func load(tree: HelperTeam) {
+        guard tree.isFinished else { return }
+        // A saved tree cannot take a running member's routing or tail away from its owner.
+        guard !tree.helpers.keys.contains(where: { id in
+            if let owner = helperTeam[id] { return owner != tree.id }
+            return false
+        }) else { return }
         if let existing = teams[tree.id] {
-            guard existing.isPartial else { return }
+            guard existing.needsArchive else { return }
             var merged = tree
             merged.callID = existing.callID ?? tree.callID
             merged.sessionID = existing.sessionID ?? tree.sessionID
-            for id in existing.helpers.keys where tree.helpers[id] == nil { helperTeam[id] = nil }
+            // Keep observed results when another device saved an incomplete run. A partial
+            // failure snapshot only knew the task index, so prefer the tree's real ID for it.
+            for id in existing.order {
+                guard let known = existing.helpers[id] else { continue }
+                if existing.isPartial, let member = tree.topLevel.first(where: { $0.taskIndex == known.taskIndex }) {
+                    if member.id != id { helperTeam[id] = nil }
+                    if member.status.isFailure, member.failureText == nil { merged.helpers[member.id]?.failureText = known.failureText }
+                } else if !known.endedUnseen || tree.helpers[id] == nil {
+                    merged.upsert(known)
+                }
+            }
             teams[tree.id] = merged
         } else {
             insert(tree)
         }
+        archivedTeamIDs.insert(tree.id)
         for id in tree.helpers.keys { helperTeam[id] = tree.id }
     }
 
@@ -368,5 +405,12 @@ public struct HelperTracker: Hashable, Sendable {
         let parts = id.split(separator: "-")
         guard parts.count >= 3, parts[0] == "sa" else { return nil }
         return Int(parts[1])
+    }
+}
+
+extension HelperTeam {
+    /// A device that missed the end may find a fuller run saved by another device.
+    public var needsArchive: Bool {
+        !isLive && (isPartial || helpers.isEmpty || (savedPath == nil && helpers.values.contains(where: \.endedUnseen)))
     }
 }

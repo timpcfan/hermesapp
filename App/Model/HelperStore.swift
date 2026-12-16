@@ -5,7 +5,7 @@ import SwiftUI
 
 /// A chat's helpers (`docs/helpers.md`): live teams from `subagent.*` events, reconciled with
 /// `subagent.list` on open and resume, saved to the spawn-tree archive when they finish, and
-/// loaded back from it for past turns. Owned by the chat's `ConversationModel`.
+/// loaded back from it on demand. Owned by the chat's `ConversationModel`.
 @MainActor
 @Observable
 final class HelperStore {
@@ -26,13 +26,13 @@ final class HelperStore {
     private(set) var notes: [String: [HelperNote]] = [:]
     /// Saved runs of this chat, by label (the delegation id).
     private(set) var savedTrees: [String: SpawnTreeEntry] = [:]
-    private(set) var loadingTree: String?
+    private(set) var headlines = HelperHeadlines()
+    @ObservationIgnored private var activityChanged = false
     /// "It had already finished" after a Stop that found nothing to stop.
     var message: String?
 
-    /// The teams by id and delegation call, changing only when a team comes or goes: the
-    /// transcript reads this, not `tracker`, so a busy team doesn't redraw every row.
-    private(set) var teamKeys: [TeamKey] = []
+    /// The transcript still asks for unclaimed IDs. Its rows no longer depend on them.
+    @ObservationIgnored private(set) var teamKeys: [TeamKey] = []
 
     struct TeamKey: Equatable {
         let id: String
@@ -49,6 +49,7 @@ final class HelperStore {
     var pushedHelper: String?
 
     @ObservationIgnored private weak var conversation: ConversationModel?
+    @ObservationIgnored private var tailReaders: [UUID: String] = [:]
     @ObservationIgnored private var tailTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var watchTask: Task<Void, Never>?
     @ObservationIgnored private var watchID = 0
@@ -57,7 +58,8 @@ final class HelperStore {
     @ObservationIgnored private var reconcileAgain = false
     @ObservationIgnored private var consecutiveReconcileFailures = 0
     @ObservationIgnored private var listUnsupported = false
-    @ObservationIgnored private var listedTrees = false
+    private(set) var listedSession: String?
+    @ObservationIgnored private var listingSession: String?
     @ObservationIgnored private var listing: Task<Void, Never>?
     @ObservationIgnored private var treeLoads: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var saving: Set<String> = []
@@ -116,8 +118,13 @@ final class HelperStore {
         teamKeys.filter { key in !claimed.contains(key.id) && !(key.callID.map(claimed.contains) ?? false) }.map(\.id)
     }
 
-    /// The latest team, for ⌥⌘T.
-    var latestTeamID: String? { teamKeys.last?.id }
+    /// Looking at a past run shouldn't change what ⌥⌘T opens.
+    private var latestEventTeamID: String?
+    var latestTeamID: String? {
+        if let latest = latestEventTeamID ?? conversation?.lastStoredDelegation?.delegationID { return latest }
+        guard let listedSession, listedSession == conversation?.sessionID else { return nil }
+        return savedTrees.values.max { ($0.finishedAt ?? .distantPast) < ($1.finishedAt ?? .distantPast) }?.label
+    }
 
     /// ⌥⌘T: the Team inspector (or page) for the latest team, or closes it.
     func toggleTeam() {
@@ -133,17 +140,26 @@ final class HelperStore {
 
     func receive(_ event: GatewayEvent) {
         let helperID = event.payload["subagent_id"]?.stringValue
+        let previous = helperID.flatMap { staged.helper($0) }
         guard staged.apply(type: event.type, payload: event.payload, sessionID: event.sessionID.isEmpty ? sessionID : event.sessionID) else { return }
         lastEventAt = .now
-        if let helperID { updateNotes(helperID: helperID, type: event.type) }
+        if let helperID {
+            let current = staged.helper(helperID)
+            if previous?.status != current?.status || previous?.taskCount != current?.taskCount
+                || previous?.parentID != current?.parentID || previous?.endedUnseen != current?.endedUnseen {
+                activityChanged = true
+            }
+            updateNotes(helperID: helperID, type: event.type)
+        }
         schedulePublish()
         if let team = staged.team(containing: helperID ?? ""), team.isFinished { save(team) }
         if staged.hasLiveHelpers { watchHelpers() }
     }
 
-    /// The parent turn's `delegate_task` call: where the team card goes.
+    /// Link a delegation to the work title in its parent turn.
     func delegationEvent(_ event: GatewayEvent) {
         guard let callID = event.payload["tool_id"]?.stringValue else { return }
+        activityChanged = true
         if event.type == "tool.start" {
             staged.delegationStarted(callID: callID)
         } else {
@@ -157,12 +173,12 @@ final class HelperStore {
         guard publishTask == nil else { return }
         publishTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard let self else { return }
+            guard !Task.isCancelled, let self else { return }
             self.publishTask = nil
             if self.tracker != self.staged {
+                let old = self.tracker
                 withAnimation(Theme.snappy) { self.tracker = self.staged }
-                self.updateKeys()
-                self.conversation?.helpersChanged()
+                if self.activityChanged { self.updateActivity(from: old) }
             }
         }
     }
@@ -171,15 +187,21 @@ final class HelperStore {
         publishTask?.cancel()
         publishTask = nil
         if tracker != staged {
+            let old = tracker
             tracker = staged
-            updateKeys()
-            conversation?.helpersChanged()
+            updateActivity(from: old)
         }
     }
 
-    private func updateKeys() {
-        let keys = tracker.orderedTeams.map { TeamKey(id: $0.id, callID: $0.callID) }
+    private func updateActivity(from old: HelperTracker) {
+        activityChanged = false
+        let teams = tracker.orderedTeams
+        let keys = teams.filter { !tracker.archivedTeamIDs.contains($0.id) }.map { TeamKey(id: $0.id, callID: $0.callID) }
         if keys != teamKeys { teamKeys = keys }
+        if latestEventTeamID != keys.last?.id { latestEventTeamID = keys.last?.id }
+        let titles = HelperHeadlines(teams: teams)
+        if titles != headlines { headlines = titles }
+        conversation?.helpersChanged(from: old, to: tracker)
     }
 
     /// Notes are read at the helper's next step; one it hadn't read when it finished is missed.
@@ -226,8 +248,11 @@ final class HelperStore {
 
     private func reconcileOnce(allowReattach: Bool) async {
         guard let client, let sessionID else { return }
+        let generation = reconcileGeneration
         do {
             let list = try await client.list(sessionID: sessionID, profile: profile)
+            guard generation == reconcileGeneration, conversation?.tasksConnected == true, self.sessionID == sessionID,
+                  case .array? = list["subagents"] else { return }
             consecutiveReconcileFailures = 0
             listUnsupported = false
             staged.reconcile(list: list, sessionID: sessionID)
@@ -238,6 +263,7 @@ final class HelperStore {
             // An older gateway has no `subagent.list` (-32601).
             listUnsupported = true
         } catch let error as GatewayRPCError where error.isStaleSessionProjection {
+            guard generation == reconcileGeneration, sessionID == self.sessionID, !Task.isCancelled else { return }
             // A gone or rotated runtime session: re-attach once and retry against the new runtime
             // id. If the gateway is connected and still reports it gone, settle locally live rows.
             if allowReattach, isConnected, await conversation?.reattachForAncillary() == true {
@@ -271,6 +297,11 @@ final class HelperStore {
         watchTask?.cancel()
         watchTask = nil
         reconcileGeneration += 1
+        publishTask?.cancel()
+        publishTask = nil
+        listing?.cancel()
+        treeLoads.values.forEach { $0.cancel() }
+        pause()
         consecutiveReconcileFailures = 0
         listUnsupported = false
     }
@@ -390,22 +421,25 @@ final class HelperStore {
     // MARK: Live transcript
 
     /// Polls `subagent.tail` every 2 s while a helper's detail is on screen.
-    func startTail(_ helperID: String) {
-        guard tailTasks[helperID] == nil else { return }
+    func followTail(_ helperID: String?, reader: UUID) {
+        guard tailReaders[reader] != helperID else { return }
+        let previous = tailReaders[reader]
+        tailReaders[reader] = helperID
+        if let previous, !tailReaders.values.contains(previous) {
+            tailTasks.removeValue(forKey: previous)?.cancel()
+        }
+        guard let helperID, tailTasks[helperID] == nil, helper(helperID)?.status == .running else { return }
         tailTasks[helperID] = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
-                if let client = self.client, let sessionID = self.sessionID, self.helper(helperID)?.status.isLive == true,
-                   let tail = try? await client.tail(sessionID: sessionID, helperID: helperID, profile: self.profile) {
+                guard self?.helper(helperID)?.status == .running else { break }
+                if let client = self?.client, let sessionID = self?.sessionID,
+                   let tail = try? await client.tail(sessionID: sessionID, helperID: helperID, profile: self?.profile),
+                   let self, !Task.isCancelled, self.sessionID == sessionID {
                     if tail.available || self.tails[helperID] == nil { self.tails[helperID] = tail }
                 }
                 try? await Task.sleep(for: .seconds(2))
             }
         }
-    }
-
-    func stopTail(_ helperID: String) {
-        tailTasks.removeValue(forKey: helperID)?.cancel()
     }
 
     // MARK: Spawn trees
@@ -419,7 +453,7 @@ final class HelperStore {
         Task {
             if team.all.contains(where: \.endedUnseen) {
                 await listSavedTrees()
-                if savedTrees[team.id] != nil {
+                if listedSession != key || savedTrees[team.id] != nil {
                     saving.remove(team.id)
                     return
                 }
@@ -432,78 +466,61 @@ final class HelperStore {
         }
     }
 
-    /// The saved runs of this chat (once), for past turns' summaries. Callers share one request,
-    /// which outlives a row that scrolls away or turns into a team while it runs.
-    func listSavedTrees() async {
-        if listedTrees { return }
-        if let listing {
+    /// Share the index request between history, restored Team tabs and the save safeguard.
+    /// Session rotation invalidates the index and any in-flight lookup.
+    func listSavedTrees(refresh: Bool = false) async {
+        guard let key = conversation?.sessionID else { return }
+        if listedSession == key, !refresh { return }
+        if let listing, listingSession == key {
             await listing.value
             return
         }
-        guard let client, let key = conversation?.sessionID else { return }
+        guard let client else { return }
+        listing?.cancel()
+        listingSession = key
         let task = Task { [weak self] in
-            guard let entries = try? await client.savedTrees(sessionKey: key) else { return }
-            // One run per label: the fullest record, then the newest.
-            var byLabel: [String: SpawnTreeEntry] = [:]
-            for entry in entries {
-                guard let label = entry.label, !label.isEmpty else { continue }
-                if let kept = byLabel[label], kept.count > entry.count || (kept.count == entry.count && (kept.finishedAt ?? .distantPast) >= (entry.finishedAt ?? .distantPast)) {
-                    continue
-                }
-                byLabel[label] = entry
-            }
-            self?.savedTrees = byLabel
-            self?.listedTrees = true
+            guard let entries = try? await client.savedTrees(sessionKey: key),
+                  !Task.isCancelled, let self, self.conversation?.sessionID == key else { return }
+            self.savedTrees = ChatTaskHistory.index(entries, sessionID: key)
+            self.listedSession = key
         }
         listing = task
         await task.value
-        listing = nil
+        if listingSession == key { listing = nil }
     }
 
-    /// Loads a past run's team from the archive, or fills in one known only from its failures.
+    /// Only the selected Team loads its tree. Keep any known failures if the archive is absent.
     func loadTree(delegationID: String) async {
-        if let running = treeLoads[delegationID] {
+        guard let key = conversation?.sessionID, staged.team(id: delegationID)?.needsArchive ?? true else { return }
+        await listSavedTrees()
+        guard !Task.isCancelled, key == conversation?.sessionID, listedSession == key,
+              let entry = savedTrees[delegationID], let client else { return }
+        if let running = treeLoads[entry.path] {
             await running.value
             return
         }
-        guard staged.team(id: delegationID).map(\.isPartial) ?? true, let entry = savedTrees[delegationID], let client else { return }
-        loadingTree = delegationID
         let task = Task { [weak self] in
-            guard let team = try? await client.loadTree(path: entry.path, teamID: delegationID) else { return }
-            self?.staged.load(tree: team)
-            self?.publishNow()
+            guard let team = try? await client.loadTree(path: entry.path, teamID: delegationID),
+                  !Task.isCancelled, let self, self.conversation?.sessionID == key,
+                  self.savedTrees[delegationID]?.path == entry.path else { return }
+            self.staged.load(tree: team)
+            self.publishNow()
         }
-        treeLoads[delegationID] = task
+        treeLoads[entry.path] = task
         await task.value
-        treeLoads[delegationID] = nil
-        if loadingTree == delegationID { loadingTree = nil }
+        treeLoads[entry.path] = nil
     }
 
     /// Called when the person leaves the chat.
     func pause() {
         tailTasks.values.forEach { $0.cancel() }
         tailTasks = [:]
-    }
-}
-
-/// A past turn's delegation, from its stored `delegate_task` result.
-struct StoredDelegation: Equatable {
-    var delegationID: String
-    var count: Int
-    var goals: [String]
-
-    init?(tool: ToolActivity) {
-        guard tool.name == "delegate_task", let object = HelperTracker.object(tool.result.map(JSONValue.string)),
-              let id = object["delegation_id"]?.stringValue else { return nil }
-        delegationID = id
-        let goals: [String] = if case .array(let rows)? = object["goals"] { rows.compactMap(\.stringValue) } else { [] }
-        self.goals = goals
-        count = object["count"]?.truncatedIntValue ?? goals.count
+        tailReaders = [:]
     }
 }
 
 extension EnvironmentValues {
-    /// The chat's helpers, for the transcript's team cards.
+    /// The chat's helpers, for work titles in the transcript.
     @Entry var helperStore: HelperStore?
 }
 

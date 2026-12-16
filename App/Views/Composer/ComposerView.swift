@@ -615,7 +615,7 @@ struct ComposerView: View {
         guard sizing.usesChipRow(isCompactWidth: false) else { return false }
         #endif
         guard !isHoldingToRecord, !dictation.isActive, dictation.failure == nil else { return false }
-        return !collapsesChipSlot || conversation.processChip != .hidden
+        return !collapsesChipSlot || conversation.showsTaskChip
     }
 
     /// The finger is on the microphone and a voice message is recording.
@@ -671,9 +671,9 @@ struct ComposerView: View {
         .animation(.smooth(duration: 0.2), value: collapsesChipSlot)
         .animation(.smooth(duration: 0.2), value: showsModeChip)
         .composerChip()
-        // What runs in the background (`processChip`): the first to shrink, so it never
-        // pushes the buttons at the end.
+        // This chat's tasks shrink first so the trailing buttons keep their space.
         ProcessChipView(conversation: conversation)
+            .id(conversation.id)
             .composerChip()
             .accessibilityShowsLargeContentViewer()
             .layoutPriority(-1)
@@ -715,7 +715,7 @@ struct ComposerView: View {
                 .opacity(isHoldingToRecord ? 0 : 1)
                 .allowsHitTesting(!isHoldingToRecord)
         }
-        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.3), value: conversation.processChip == .hidden)
+        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.3), value: conversation.showsTaskChip)
     }
 
     // MARK: Slash menu

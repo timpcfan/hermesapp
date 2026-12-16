@@ -539,9 +539,11 @@ final class InspectorModel {
         if let plan = latestPlan, !plan.isEmpty {
             offers.append(Offer(kind: .plan, detail: String(localized: "\(plan.filter { $0.status == .completed }.count) of \(plan.count) done")))
         }
-        if let team = conversation.helpers.teams.last {
-            let working = team.topLevel.filter { $0.status == .running }.count
-            offers.append(Offer(kind: .team, detail: working > 0 ? String(localized: "\(working) helpers working") : String(localized: "\(team.everyone) helpers")))
+        if let id = conversation.helpers.latestTeamID {
+            let team = conversation.helpers.team(id: id)
+            let working = team?.topLevel.filter { $0.status == .running }.count ?? 0
+            let count = team?.everyone ?? conversation.lastStoredDelegation?.count ?? conversation.helpers.savedTrees[id]?.count ?? 0
+            offers.append(Offer(kind: .team, detail: working > 0 ? String(localized: "\(working) helpers working") : String(localized: "\(count) helpers")))
         }
         let sources = latestSources
         if !sources.isEmpty {
@@ -584,8 +586,8 @@ final class InspectorModel {
         case .plan:
             open(.plan, key: "plan", title: String(localized: "Plan"), byHermes: byHermes)
         case .team:
-            guard let team = conversation?.helpers.teams.last else { return }
-            openTeam(team.id)
+            guard let id = conversation?.helpers.latestTeamID else { return }
+            openTeam(id)
         case .sources:
             open(.sources, key: "sources", title: String(localized: "Sources"), byHermes: byHermes)
         case .preview:

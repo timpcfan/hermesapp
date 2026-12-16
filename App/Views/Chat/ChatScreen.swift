@@ -150,7 +150,11 @@ struct ChatScreen: View {
     private var helperNavigator: HelperNavigator {
         let store = conversation.helpers
         let inspector = conversation.inspector
-        let helpersInInspector = isWide
+        #if os(iOS)
+        let helpersInInspector = UIDevice.current.userInterfaceIdiom != .phone
+        #else
+        let helpersInInspector = true
+        #endif
         return HelperNavigator(
             openTeam: { id in
                 store.pushedHelper = nil
@@ -158,10 +162,12 @@ struct ChatScreen: View {
                 inspector.openTeam(id)
             },
             openHelper: { helperID, teamID in
+                guard store.team(containing: helperID)?.id == teamID else { return }
                 if helpersInInspector {
                     store.shownHelper = helperID
                     inspector.openTeam(teamID)
                 } else {
+                    if inspector.isPresented { inspector.hide() }
                     store.pushedHelper = helperID
                 }
             }
@@ -1391,6 +1397,7 @@ private struct HelperPresentation: ViewModifier {
                 set: { store.pushedHelper = $0 }
             )) { helperID in
                 HelperDetailView(store: store, conversation: conversation, workspace: workspace, helperID: helperID, style: .page)
+                    .environment(\.helperNavigator, navigator)
             }
     }
 }

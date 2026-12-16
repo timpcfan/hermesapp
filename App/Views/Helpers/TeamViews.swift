@@ -1,8 +1,7 @@
 import HermesKit
 import SwiftUI
 
-/// Where helpers open, set by the chat for its layout (`docs/helpers.md` §3): pushed on iPhone
-/// and iPad portrait, in the inspector on Mac and iPad landscape.
+/// The chat pushes a helper on iPhone and opens it in the Inspector on iPad and Mac.
 struct HelperNavigator {
     var openTeam: (_ teamID: String) -> Void
     var openHelper: (_ helperID: String, _ teamID: String) -> Void
@@ -20,143 +19,6 @@ private extension View {
     }
 }
 
-// MARK: - In the turn
-
-/// One turn's helpers: the live team card where the delegation happened, folded into its
-/// summary once every helper is done and the turn has ended.
-struct TurnTeams: View {
-    let slots: [Slot]
-    let turnIsWorking: Bool
-    let store: HelperStore
-
-    @Environment(\.helperNavigator) private var navigator
-
-    enum Slot: Identifiable {
-        case team(HelperTeam)
-        /// A past run not loaded yet: from the turn's stored `delegate_task` result.
-        case stored(StoredDelegation)
-
-        var id: String {
-            switch self {
-            case .team(let team): team.id
-            case .stored(let stored): stored.delegationID
-            }
-        }
-    }
-
-    /// The turn's teams, by its `delegate_task` calls (live by call id, stored by delegation id),
-    /// then any `extra` ones.
-    static func slots(for turn: AssistantTurn, extra: [String], store: HelperStore) -> [Slot] {
-        var seen = Set<String>()
-        var slots: [Slot] = []
-        for step in turn.steps {
-            guard case .tool(let tool) = step, tool.name == "delegate_task" else { continue }
-            let stored = StoredDelegation(tool: tool)
-            let team = tool.callID.flatMap(store.team(forCall:)) ?? stored.flatMap { store.team(id: $0.delegationID) }
-            if let team {
-                if seen.insert(team.id).inserted { slots.append(.team(team)) }
-            } else if let stored, seen.insert(stored.delegationID).inserted {
-                slots.append(.stored(stored))
-            }
-        }
-        for id in extra where !seen.contains(id) {
-            if let team = store.team(id: id) {
-                seen.insert(id)
-                slots.append(.team(team))
-            }
-        }
-        return slots
-    }
-
-    var body: some View {
-        ForEach(slots) { slot in
-            switch slot {
-            case .team(let team):
-                if team.isFinished, !turnIsWorking {
-                    TeamSummaryRow(count: team.everyone, duration: team.duration, failed: team.failedCount) {
-                        navigator?.openTeam(team.id)
-                    }
-                    .transition(.opacity)
-                    // Known only from its failures: the saved tree has everyone.
-                    .task(id: team.isPartial ? "\(team.id)-\(store.isConnected)" : "") {
-                        guard team.isPartial else { return }
-                        await store.listSavedTrees()
-                        await store.loadTree(delegationID: team.id)
-                    }
-                } else {
-                    TeamCard(
-                        team: team,
-                        openTeam: { navigator?.openTeam(team.id) },
-                        openHelper: { navigator?.openHelper($0.id, team.id) }
-                    )
-                    .transition(.opacity)
-                }
-            case .stored(let stored):
-                StoredTeamRow(stored: stored, store: store)
-            }
-        }
-    }
-}
-
-/// What the turn header says about its helpers: how many, and whether any still work.
-struct HelperHeadline: Equatable {
-    let count: Int
-    let isWorking: Bool
-
-    init?(_ slots: [TurnTeams.Slot]) {
-        guard !slots.isEmpty else { return nil }
-        var count = 0
-        var working = false
-        for slot in slots {
-            switch slot {
-            case .team(let team):
-                count += team.everyone
-                working = working || team.isLive
-            case .stored(let stored):
-                count += stored.count
-            }
-        }
-        self.count = count
-        isWorking = working
-    }
-}
-
-/// A past turn's team before its saved tree is loaded: loads it on sight (`spawn_tree.list` once
-/// for the chat, then `spawn_tree.load`).
-private struct StoredTeamRow: View {
-    let stored: StoredDelegation
-    let store: HelperStore
-
-    @Environment(\.helperNavigator) private var navigator
-
-    private var entry: SpawnTreeEntry? { store.savedTrees[stored.delegationID] }
-
-    private var duration: TimeInterval? {
-        guard let start = entry?.startedAt, let end = entry?.finishedAt else { return nil }
-        return end.timeIntervalSince(start)
-    }
-
-    var body: some View {
-        TeamSummaryRow(
-            count: entry?.count ?? stored.count,
-            duration: duration,
-            failed: 0,
-            isLoading: store.loadingTree == stored.delegationID
-        ) {
-            Task {
-                await store.loadTree(delegationID: stored.delegationID)
-                if store.team(id: stored.delegationID) != nil { navigator?.openTeam(stored.delegationID) }
-            }
-        }
-        // Hermes keeps no record of a run the app wasn't open for.
-        .disabled(entry == nil)
-        .task(id: "\(stored.delegationID)-\(store.isConnected)") {
-            await store.listSavedTrees()
-            await store.loadTree(delegationID: stored.delegationID)
-        }
-    }
-}
-
 // MARK: - Team page and inspector
 
 /// Everyone on a team (`teamPage`, `macTeamInspector`): the switch that stops Hermes starting
@@ -171,6 +33,8 @@ struct TeamView: View {
     let style: Style
 
     private var team: HelperTeam? { store.team(id: teamID) }
+    @State private var checkedArchive = false
+    @State private var storedGoals: [String] = []
 
     private var cellFill: Color { style == .page ? Theme.groupedCell : Theme.sheetCell }
 
@@ -195,11 +59,13 @@ struct TeamView: View {
                         .accessibilityAddTraits(.isHeader)
                 }
                 pauseSwitch
-                if let team {
-                    sections(team)
-                } else {
-                    SkeletonRows()
-                        .frame(minHeight: 120, alignment: .top)
+                if let team { sections(team) }
+                if team?.needsArchive ?? true {
+                    if checkedArchive {
+                        archiveFallback
+                    } else {
+                        SkeletonRows().frame(minHeight: 120, alignment: .top)
+                    }
                 }
             }
             .padding(.horizontal, style == .page ? 16 : 12)
@@ -213,13 +79,35 @@ struct TeamView: View {
         #if os(iOS)
         .toolbarTitleDisplayMode(style == .page ? .large : .inline)
         #endif
-        .task {
+        .task(id: store.isConnected ? conversation.sessionID : nil) {
+            checkedArchive = false
+            await store.loadTree(delegationID: teamID)
+            guard !Task.isCancelled else { return }
+            if team == nil {
+                storedGoals = conversation.taskHistory.runs.first(where: { $0.id == teamID })?.goals ?? []
+            }
+            checkedArchive = true
             await store.loadStatus()
-            await store.reconcile()
+            if team?.isLive == true { await store.reconcile() }
         }
         .alert(store.message ?? "", isPresented: Binding(get: { store.message != nil }, set: { if !$0 { store.message = nil } })) {
             Button("OK", role: .cancel) {}
         }
+    }
+
+    private var archiveFallback: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(chatTaskString("The full team record is unavailable."))
+                .font(.subheadline)
+                .foregroundStyle(Theme.secondaryText)
+            if team == nil {
+                ForEach(Array(storedGoals.enumerated()), id: \.offset) { _, goal in
+                    Text(goal).font(.body)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
     }
 
     private var pauseSwitch: some View {
@@ -285,6 +173,9 @@ struct TeamView: View {
                         open: { store.shownHelper = helper.id },
                         steer: { steer(helper, in: team) }
                     )
+                    .onChange(of: helper.status, initial: true) { _, status in
+                        if status.isFailure { conversation.markHelperSeen(helper.id, in: team.id) }
+                    }
                 }
             }
         }
@@ -369,6 +260,7 @@ struct HelperDetailView: View {
     let style: Style
 
     @State private var composerFocused = false
+    @State private var tailReader = UUID()
     /// Where the top bar ends: the composer's menus stop there.
     @State private var ceiling: CGFloat?
     @State private var confirmingStop = false
@@ -392,9 +284,19 @@ struct HelperDetailView: View {
             }
         }
         .background(style == .page ? Theme.groupedBackground : Color.clear)
-        .onAppear { store.startTail(helperID) }
+        .onChange(of: helperID) {
+            position = ScrollPosition(edge: .top)
+            follows = true
+            confirmingStop = false
+        }
+        .onChange(of: helper?.status == .running && conversation.tasksConnected ? helperID : nil, initial: true) { _, current in
+            store.followTail(current, reader: tailReader)
+        }
+        .onChange(of: helper?.status.isFailure == true ? helperID : nil, initial: true) { _, failed in
+            if let failed, let team { conversation.markHelperSeen(failed, in: team.id) }
+        }
         .onDisappear {
-            store.stopTail(helperID)
+            store.followTail(nil, reader: tailReader)
             if style == .page, isSteering { conversation.helperSteerTarget = nil }
         }
     }

@@ -136,6 +136,7 @@ struct InspectorTabStrip: View {
         .buttonStyle(IconButtonStyle(size: 28))
         .accessibilityLabel("Open in Inspector")
         .help("Open in Inspector")
+        .onChange(of: inspector.conversation?.id) { showsMenu = false }
         .popover(isPresented: $showsMenu, arrowEdge: .bottom) {
             InspectorOpenMenu(inspector: inspector) { showsMenu = false }
                 .presentationCompactAdaptation(.popover)
@@ -279,8 +280,18 @@ struct InspectorTabChip: View {
 struct InspectorOpenMenu: View {
     let inspector: InspectorModel
     let dismiss: () -> Void
+    @State private var historyChat: UUID?
 
     var body: some View {
+        if let conversation = inspector.conversation, historyChat == conversation.id {
+            ChatTaskList(conversation: conversation, backToMenu: { historyChat = nil }, dismiss: dismiss)
+                .frame(width: 300)
+        } else {
+            offers
+        }
+    }
+
+    private var offers: some View {
         VStack(spacing: 0) {
             ForEach(inspector.offers) { offer in
                 row(symbol: offer.kind.symbol, title: offer.kind.name, detail: offer.detail) {
@@ -290,6 +301,9 @@ struct InspectorOpenMenu: View {
             }
             if !inspector.offers.isEmpty {
                 Divider().padding(.vertical, 4)
+            }
+            row(symbol: "clock.arrow.circlepath", title: chatTaskString("Task history"), detail: "") {
+                historyChat = inspector.conversation?.id
             }
             row(symbol: "globe", title: String(localized: "Open Address…"), detail: "⌘L") {
                 dismiss()
@@ -342,8 +356,21 @@ struct InspectorOpenGrid: View {
     let inspector: InspectorModel
 
     private let columns = [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)]
+    @State private var historyChat: UUID?
 
     var body: some View {
+        if let conversation = inspector.conversation, historyChat == conversation.id {
+            ChatTaskList(conversation: conversation, backToMenu: { historyChat = nil }) {
+                historyChat = nil
+                inspector.showsOpenGrid = false
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        } else {
+            grid.onAppear { historyChat = nil }
+        }
+    }
+
+    private var grid: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if inspector.offers.isEmpty {
@@ -358,6 +385,9 @@ struct InspectorOpenGrid: View {
                             inspector.showsOpenGrid = false
                             inspector.open(offer.kind)
                         }
+                    }
+                    tile(symbol: "clock.arrow.circlepath", title: chatTaskString("Task history"), detail: chatTaskString("Teams and processes")) {
+                        historyChat = inspector.conversation?.id
                     }
                     tile(symbol: "globe", title: String(localized: "Open Address…"), detail: String(localized: "A page or localhost")) {
                         inspector.showsAddressPrompt = true
@@ -434,6 +464,15 @@ struct InspectorTabContent: View {
 }
 
 #if os(macOS)
+extension InspectorModel {
+    /// Opening the same tab through `open` would reattach it while its window is still visible.
+    func frontDetached(_ tabID: String, using openWindow: OpenWindowAction) -> Bool {
+        guard detachedTabs.contains(tabID), let workspace, let conversation else { return false }
+        openWindow(value: InspectorWindowRef(workspaceID: workspace.id, conversationID: conversation.id, tabID: tabID))
+        return true
+    }
+}
+
 /// A tab dragged out of the strip.
 struct InspectorTabTransfer: Codable, Transferable {
     var tabID: String

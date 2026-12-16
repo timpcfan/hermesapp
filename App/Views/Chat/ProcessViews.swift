@@ -39,135 +39,406 @@ struct ProcessStateGlyph: View {
     }
 }
 
-/// The composer's chip for the chat's background processes (`processChip`, §5): what runs, what
-/// just finished (4 s), what failed (until the Terminal showed it). Part of the composer's glass,
-/// after the model chip. Tap: the Terminal. Long-press: Stop for each running process, and Show Terminal.
+nonisolated func chatTaskString(_ value: String.LocalizationValue) -> String {
+    String(localized: value, table: "ChatTasks")
+}
+
+/// The only task button in this chat's composer. Never observe output or run a timer here.
 struct ProcessChipView: View {
     let conversation: ConversationModel
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// The composer's sizes at the current text size (docs/composer.md §1).
     @Environment(\.composerChipSizing) private var composerSizing
-    /// A narrow Mac window keeps only the count, so Send keeps its place (`docs/composer.md` §5).
-    @Environment(\.windowIsNarrow) private var windowIsNarrow
+    @Environment(\.openWindow) private var openWindow
+    @State private var showsList = false
+    @State private var confirming: ConversationModel.StoppableProcess?
 
-    private var sizing: ComposerSizing { composerSizing ?? .large }
-
-    private var chip: ProcessChip { conversation.processChip }
+    private var activity: ChatTaskActivity { conversation.taskActivity }
+    private var syncing: Bool { !conversation.tasksConnected && (activity.runningHelpers + activity.runningProcesses + activity.waiting > 0) }
 
     var body: some View {
-        if chip != .hidden {
-            Menu {
-                let running = conversation.stoppableProcesses
-                ForEach(running) { process in
-                    Button(String(localized: "Stop \(process.name)"), systemImage: "stop.fill", role: .destructive) {
-                        conversation.stopProcess(process.id)
-                    }
-                    .disabled(process.isStopping)
+        if !activity.isEmpty || showsList || confirming != nil {
+            Button { showsList = true } label: {
+                ViewThatFits(in: .horizontal) {
+                    counts(compact: false)
+                    counts(compact: true)
                 }
-                if !running.isEmpty { Divider() }
-                Button("Show Terminal", systemImage: "apple.terminal") { showTerminal() }
-            } label: {
-                // Only "Docs site · 3 min" changes with time.
-                TimelineView(.periodic(from: .now, by: isOne ? 30 : 86_400)) { context in
-                    label(now: context.date)
-                }
-            } primaryAction: {
-                showTerminal()
+                .frame(minHeight: composerSizing?.chipMinHeight ?? ComposerSizing.large.chipMinHeight)
+                .overlay(Capsule().strokeBorder(Theme.hairline))
+                .contentShape(Capsule())
             }
-            .menuStyle(.button)
             .buttonStyle(.plain)
-            .menuIndicator(.hidden)
-            .help("Background processes")
+            .help(chatTaskString("Chat tasks"))
             .accessibilityLabel(Text(spoken))
-            .accessibilityHint(Text("Shows the Terminal"))
+            .accessibilityHint(Text(chatTaskString("Shows helpers and background processes")))
+            .accessibilityIdentifier("chatTasks")
+            .contextMenu { shortcuts }
+            .accessibilityActions { shortcuts }
+            .onChange(of: conversation.sessionID) {
+                showsList = false
+                confirming = nil
+            }
+            .popover(isPresented: $showsList, arrowEdge: .bottom) {
+                ChatTaskList(conversation: conversation, dismiss: { showsList = false })
+                    .presentationCompactAdaptation(.popover)
+            }
+            .confirmationDialog(
+                Text(chatTaskString("Stop \(confirming?.name ?? "")?")),
+                isPresented: Binding(get: { confirming != nil }, set: { if !$0 { confirming = nil } }),
+                titleVisibility: .visible, presenting: confirming
+            ) { process in
+                Button(chatTaskString("Stop"), role: .destructive) {
+                    guard conversation.tasksConnected,
+                          conversation.stoppableProcesses.contains(where: { $0.id == process.id && !$0.isStopping }) else { return }
+                    conversation.stopProcess(process.id)
+                }
+                Button(chatTaskString("Cancel"), role: .cancel) {}
+            } message: { process in
+                Text("\(process.id) · \(conversation.inspector.gatewayMachineName)")
+            }
             .transition(reduceMotion ? .opacity : .scale(scale: 0.6, anchor: .leading).combined(with: .opacity))
         }
     }
 
-    private func label(now: Date) -> some View {
-        HStack(spacing: 6) {
-            glyph
-            Text(title(now: now))
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(isFailure ? Theme.danger : Theme.primaryText)
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .contentTransition(reduceMotion ? .opacity : (isCount ? .numericText() : .interpolate))
+    @ViewBuilder private var shortcuts: some View {
+        let running = conversation.stoppableProcesses
+        ForEach(running) { process in
+            let name = running.contains { $0.id != process.id && $0.name == process.name } ? "\(process.name) · \(process.id)" : process.name
+            Button(chatTaskString("Stop \(name)"), systemImage: "stop.fill", role: .destructive) {
+                confirming = process
+            }
+            .disabled(process.isStopping || syncing)
         }
-        .padding(.leading, 9)
-        .padding(.trailing, 11)
-        .frame(minHeight: sizing.chipMinHeight)
-        .overlay(Capsule().strokeBorder(Theme.hairline))
-        .contentShape(Capsule())
-        .animation(reduceMotion ? .easeOut(duration: 0.2) : .spring(duration: 0.3), value: chip)
-    }
-
-    @ViewBuilder private var glyph: some View {
-        switch chip {
-        case .finished:
-            Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: sizing.chipGlyph(14)))
-                .foregroundStyle(Theme.success)
-                .transition(.opacity)
-        case .failed:
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: sizing.chipGlyph(14)))
-                .foregroundStyle(Theme.danger)
-                .symbolEffect(.wiggle, options: .nonRepeating, isActive: !reduceMotion)
-                .transition(.opacity)
-        default:
-            StatusDot(color: Theme.success)
-                .frame(width: sizing.processDotSize, height: sizing.processDotSize)
-                .transition(.opacity)
+        if !running.isEmpty { Divider() }
+        Button(chatTaskString("Show Terminal"), systemImage: "apple.terminal") {
+            let inspector = conversation.inspector
+            #if os(macOS)
+            if inspector.frontDetached(InspectorTab.terminal.id, using: openWindow) {
+                inspector.terminalPage = nil
+                return
+            }
+            #endif
+            inspector.openTerminal()
         }
     }
 
-    private var isFailure: Bool {
-        if case .failed = chip { return true }
-        return false
-    }
-
-    private var isOne: Bool {
-        if case .one = chip { return true }
-        return false
-    }
-
-    /// "2 running" and "1 failed" roll their count.
-    private var isCount: Bool {
-        switch chip {
-        case .several, .failed: true
-        default: false
+    private func badge(_ count: Int, symbol: String) -> some View {
+        HStack(spacing: 2) {
+            Image(systemName: symbol)
+            Text(count, format: .number)
         }
     }
 
-    /// "Docs site · 3 min", "2 running", "Release build", "1 failed"; in a narrow Mac window
-    /// "1", "2" and "1" beside the glyph.
-    private func title(now: Date) -> String {
-        switch chip {
-        case .hidden: ""
-        case .one where windowIsNarrow: "1"
-        case .several(let count) where windowIsNarrow, .failed(let count) where windowIsNarrow: "\(count)"
-        case .one(_, let name, let startedAt):
-            startedAt.map { "\(name) · \(BackgroundProcess.durationText(now.timeIntervalSince($0)))" } ?? name
-        case .several(let count): String(localized: "\(count) running")
-        case .finished(_, let name): name
-        case .failed(let count): String(localized: "\(count) failed")
+    private func counts(compact: Bool) -> some View {
+        HStack(spacing: compact ? 3 : 6) {
+            if activity.runningHelpers > 0 {
+                badge(activity.runningHelpers, symbol: "person.2")
+            }
+            if activity.runningHelpers > 0 && activity.runningProcesses > 0 {
+                Rectangle().fill(Theme.hairline).frame(width: 1, height: 12)
+            }
+            if activity.runningProcesses > 0 {
+                badge(activity.runningProcesses, symbol: "apple.terminal")
+            }
+            if activity.waiting > 0 {
+                badge(activity.waiting, symbol: "hourglass")
+            }
+            if activity.failures > 0 {
+                badge(activity.failures, symbol: "exclamationmark.triangle.fill")
+                    .foregroundStyle(Theme.danger)
+            }
+            if syncing {
+                Image(systemName: "arrow.triangle.2.circlepath")
+            } else if activity.nextExpiry != nil {
+                Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.success)
+            } else if activity.isEmpty {
+                Image(systemName: "clock.arrow.circlepath")
+            }
         }
+        .font(compact ? .caption2.weight(.semibold) : .footnote.weight(.semibold))
+        .monospacedDigit()
+        .foregroundStyle(Theme.primaryText)
+        .lineLimit(1)
+        .minimumScaleFactor(compact ? 0.7 : 1)
+        .padding(.horizontal, compact ? 5 : 9)
     }
 
-    /// "2 background processes running. Show Terminal." (§9)
     private var spoken: String {
-        switch chip {
-        case .hidden: ""
-        case .one(_, let name, _): String(localized: "\(name), running in the background")
-        case .several(let count): String(localized: "\(count) background processes running")
-        case .finished(_, let name): String(localized: "\(name) finished")
-        case .failed(let count): count == 1 ? String(localized: "1 background process failed") : String(localized: "\(count) background processes failed")
+        var parts = [chatTaskString("Chat tasks")]
+        if activity.runningHelpers > 0 {
+            parts.append(activity.runningHelpers == 1 ? chatTaskString("1 helper running") : chatTaskString("\(activity.runningHelpers) helpers running"))
+        }
+        if activity.runningProcesses > 0 {
+            parts.append(activity.runningProcesses == 1 ? chatTaskString("1 background process running") : chatTaskString("\(activity.runningProcesses) background processes running"))
+        }
+        if activity.waiting > 0 { parts.append(chatTaskString("\(activity.waiting) waiting")) }
+        if activity.failures > 0 { parts.append(chatTaskString("\(activity.failures) failed")) }
+        if syncing { parts.append(chatTaskString("Waiting to sync")) }
+        if activity.nextExpiry != nil { parts.append(chatTaskString("Just finished")) }
+        return parts.joined(separator: ", ")
+    }
+}
+
+/// A transient list in the composer popover or the Inspector's existing Open menu.
+struct ChatTaskList: View {
+    let conversation: ConversationModel
+    var backToMenu: (() -> Void)?
+    let dismiss: () -> Void
+
+    @Environment(\.helperNavigator) private var navigator
+    @Environment(\.openWindow) private var openWindow
+    @State private var showingHistory = false
+    @State private var contentHeight: CGFloat = 120
+    @State private var selection: ChatTaskActivity.Target?
+    @State private var selectedSession: String?
+
+    private var history: Bool { showingHistory || backToMenu != nil }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                if history {
+                    Button {
+                        if let backToMenu { backToMenu() } else { showingHistory = false }
+                    } label: { Image(systemName: "chevron.left") }
+                    .buttonStyle(IconButtonStyle(size: 32))
+                    .accessibilityLabel(chatTaskString("Back"))
+                }
+                Text(history ? chatTaskString("Task history") : chatTaskString("Chat tasks"))
+                    .font(.headline)
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: 4)
+                Button(action: dismiss) { Image(systemName: "xmark") }
+                    .buttonStyle(IconButtonStyle(size: 32))
+                    .accessibilityLabel(chatTaskString("Close"))
+            }
+            .padding(.leading, history ? 6 : 14)
+            .padding(.trailing, 6)
+            .padding(.top, 6)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    if history {
+                        TaskHistoryRows(conversation: conversation, select: select)
+                    } else {
+                        current
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .frame(idealHeight: min(contentHeight, 320), maxHeight: min(contentHeight, 320))
+            .id(history)
+            if !history {
+                Divider()
+                Button { showingHistory = true } label: {
+                    Label(chatTaskString("Task history"), systemImage: "clock.arrow.circlepath")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .foregroundStyle(Theme.primaryText)
+        .padding(.bottom, 6)
+        .frame(idealWidth: 300, maxWidth: 320)
+        .onDisappear {
+            guard let selection, selectedSession == conversation.sessionID else { return }
+            self.selection = nil
+            // A compact Inspector sheet and a pushed helper must wait for the popover to leave.
+            open(selection)
         }
     }
 
-    private func showTerminal() {
-        conversation.inspector.openTerminal()
+    @ViewBuilder private var current: some View {
+        let activity = conversation.taskActivity
+        if activity.isEmpty {
+            Text(chatTaskString("No active tasks")).font(.subheadline).padding(14)
+        } else {
+            if !conversation.tasksConnected, activity.waiting + activity.runningProcesses + activity.runningHelpers > 0 {
+                Label(chatTaskString("Waiting to sync"), systemImage: "arrow.triangle.2.circlepath")
+                    .font(.footnote)
+                    .padding(.horizontal, 14)
+            }
+            group(chatTaskString("Helpers"), entries: activity.helpers.filter { $0.state == .running })
+            group(chatTaskString("Waiting"), entries: activity.helpers.filter { $0.state == .waiting })
+            group(chatTaskString("Background processes"), entries: activity.processes.filter { $0.state == .running })
+            let entries = activity.helpers + activity.processes
+            group(chatTaskString("Failed"), entries: entries.filter { $0.state == .failed })
+            group(chatTaskString("Just finished"), entries: entries.filter {
+                if case .succeeded = $0.state { return true }
+                return false
+            })
+        }
+    }
+
+    @ViewBuilder private func group(_ title: String, entries: [ChatTaskActivity.Entry]) -> some View {
+        if !entries.isEmpty {
+            TaskSectionTitle(title: title)
+            ForEach(entries) { entry in
+                switch entry.id {
+                case .helper(let teamID, let id):
+                    if let team = conversation.helpers.team(id: teamID), let helper = team.helpers[id] {
+                        Button { select(team.isPartial ? .team(teamID) : entry.id) } label: {
+                            HelperRow(helper: helper, team: team)
+                                .padding(.horizontal, 14)
+                                .frame(minHeight: 44)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                case .process(let id):
+                    if let process = conversation.processes.first(where: { $0.id == id }) {
+                        TaskListRow(title: process.name, detail: process.latestLine(botName: conversation.botTitle) ?? process.shownCommand,
+                                    process: process) { select(entry.id) }
+                    }
+                case .team: EmptyView()
+                }
+            }
+        }
+    }
+
+    private func select(_ target: ChatTaskActivity.Target) {
+        selectedSession = conversation.sessionID
+        selection = target
+        dismiss()
+    }
+
+    private func open(_ target: ChatTaskActivity.Target) {
+        let inspector = conversation.inspector
+        let store = conversation.helpers
+        guard inspector.conversation === conversation,
+              conversation.isOnScreenForHelpers || conversation.workspace?.currentConversation === conversation else { return }
+        switch target {
+        case .helper(let team, let id):
+            guard store.team(containing: id)?.id == team else { return }
+            #if os(macOS)
+            if inspector.frontDetached("team:\(team)", using: openWindow) {
+                store.shownHelper = id
+                return
+            }
+            #endif
+            navigator?.openHelper(id, team)
+        case .process(let id):
+            #if os(macOS)
+            if inspector.frontDetached(InspectorTab.terminal.id, using: openWindow) {
+                inspector.terminalPage = id
+                conversation.markProcessSeen(id)
+                return
+            }
+            #endif
+            inspector.openTerminal(id)
+            conversation.markProcessSeen(id)
+        case .team(let id):
+            store.shownHelper = nil
+            #if os(macOS)
+            if inspector.frontDetached("team:\(id)", using: openWindow) { return }
+            #endif
+            if let navigator { navigator.openTeam(id) } else { inspector.openTeam(id) }
+        }
+    }
+}
+
+/// Fetch only the index while it is visible. TeamView loads the one tree that was chosen.
+private struct TaskHistoryRows: View {
+    let conversation: ConversationModel
+    let select: (ChatTaskActivity.Target) -> Void
+
+    @State private var history: ChatTaskHistory?
+    @State private var loading = true
+
+    var body: some View {
+        let store = conversation.helpers
+        let session = conversation.sessionID
+        LazyVStack(alignment: .leading, spacing: 0) {
+            if let history {
+                if !history.runs.isEmpty {
+                    TaskSectionTitle(title: chatTaskString("Teams"))
+                    ForEach(history.runs) { run in
+                        let title = run.goals.first(where: { !$0.isEmpty }) ?? chatTaskString("Team")
+                        let count = run.count == 1 ? chatTaskString("1 helper") : chatTaskString("\(run.count) helpers")
+                        TaskListRow(title: title, detail: "\(count) · \(dateOrID(run.date, run.id))") { select(.team(run.id)) }
+                    }
+                }
+                if !history.commands.isEmpty {
+                    TaskSectionTitle(title: chatTaskString("Background processes"))
+                    ForEach(history.commands) { command in
+                        TaskListRow(title: command.name, detail: dateOrID(command.date, command.id)) { select(.process(command.id)) }
+                    }
+                }
+                if history.runs.isEmpty && history.commands.isEmpty && !loading {
+                    Text(chatTaskString("No finished tasks")).font(.subheadline).padding(14)
+                }
+            }
+            if loading {
+                SkeletonRows().frame(height: 84).clipped()
+            } else if session != nil && store.listedSession != session {
+                Text(chatTaskString("Saved teams are unavailable."))
+                    .font(.footnote).foregroundStyle(Theme.secondaryText).padding(14)
+            }
+        }
+        .task(id: store.isConnected ? session : nil) {
+            let previous = store.savedTrees
+            history = conversation.taskHistory
+            loading = true
+            await store.listSavedTrees(refresh: true)
+            guard !Task.isCancelled, conversation.sessionID == session else { return }
+            if previous != store.savedTrees { history = conversation.taskHistory }
+            loading = false
+        }
+    }
+
+    private func dateOrID(_ date: Date?, _ id: String) -> String {
+        guard let date else { return id }
+        return "\(date.formatted(date: .abbreviated, time: .shortened)) · \(id)"
+    }
+}
+
+private struct TaskSectionTitle: View {
+    let title: String
+
+    var body: some View {
+        Text(title)
+            .font(.footnote.weight(.medium))
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.horizontal, 14)
+            .padding(.top, 8)
+            .padding(.bottom, 3)
+            .accessibilityAddTraits(.isHeader)
+    }
+}
+
+private struct TaskListRow: View {
+    let title: String
+    let detail: String
+    var process: BackgroundProcess?
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                if let process { ProcessStateGlyph(state: process.state, showsFailure: true) }
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.subheadline.weight(.medium)).lineLimit(2)
+                    if !detail.isEmpty {
+                        Text(detail).font(.footnote).foregroundStyle(Theme.secondaryText).lineLimit(1)
+                    }
+                }
+                Spacer(minLength: 4)
+                if let process, process.isRunning, let start = process.startedAt {
+                    Text(start, style: .timer).font(.caption.monospacedDigit()).fixedSize()
+                }
+                Image(systemName: "chevron.right").font(.caption).foregroundStyle(Theme.tertiaryText)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(Text(process?.stateLabel() ?? ""))
     }
 }

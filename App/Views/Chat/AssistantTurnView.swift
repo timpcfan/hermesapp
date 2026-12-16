@@ -3,7 +3,7 @@ import HermesMarkdown
 import SwiftUI
 
 /// Hermes' reply, top to bottom (`docs/chat.md` §1): the turn header and steps, the plan,
-/// models and helpers, the answer, its sources, the actions, then quiet notes.
+/// models, the answer, its sources, the actions, then quiet notes.
 struct AssistantTurnView: View, Equatable {
     let turn: AssistantTurn
     /// Steers sent into this turn that Hermes hasn't read yet (dashed until it does).
@@ -18,7 +18,7 @@ struct AssistantTurnView: View, Equatable {
     var isStopping = false
     var onBranch: BranchAction?
     var reconstructionConversation: ConversationModel?
-    /// Helper teams no call in the transcript claims: the latest reply shows them.
+    /// The transcript still passes unclaimed teams. Only this turn's own calls affect its title.
     var extraTeamIDs: [String] = []
     /// The chat the turn's notes act on: whose memory they open, which board Open Board shows.
     var memoryContext: MemoryNoteContext?
@@ -41,7 +41,7 @@ struct AssistantTurnView: View, Equatable {
         lhs.turn == rhs.turn && lhs.status == rhs.status && lhs.statusWaits == rhs.statusWaits && lhs.isStopping == rhs.isStopping
             && lhs.waitsForAnswer == rhs.waitsForAnswer
             && lhs.rowKey == rhs.rowKey && lhs.pendingSteers == rhs.pendingSteers
-            && lhs.extraTeamIDs == rhs.extraTeamIDs && lhs.onBranch == rhs.onBranch
+            && lhs.onBranch == rhs.onBranch
             && lhs.memoryContext == rhs.memoryContext && lhs.answersVoice == rhs.answersVoice
             && lhs.reconstructionConversation === rhs.reconstructionConversation
             && lhs.asker == rhs.asker
@@ -113,17 +113,16 @@ struct AssistantTurnView: View, Equatable {
         }
     }
 
-    /// The turn handed work to helpers (`delegate_task`), or shows a team nothing else claims.
-    /// Only then does it read the helpers, so a busy team redraws just its own turn.
-    private var delegates: Bool {
-        !extraTeamIDs.isEmpty || turn.steps.contains { step in
+    private var helperHeadline: HelperHeadlines.Headline? {
+        guard turn.steps.contains(where: { step in
             if case .tool(let tool) = step { return tool.name == "delegate_task" }
             return false
-        }
+        }) else { return nil }
+        let store = helperStore ?? inspector?.conversation?.helpers
+        return (store?.headlines ?? HelperHeadlines()).headline(for: turn)
     }
 
     var body: some View {
-        let teams = delegates ? helperStore.map { TurnTeams.slots(for: turn, extra: extraTeamIDs, store: $0) } ?? [] : []
         // Worked out once here: the two lists below and the animation each asked for them.
         let steers = steerBubbles
         VStack(alignment: .leading, spacing: 12) {
@@ -134,7 +133,7 @@ struct AssistantTurnView: View, Equatable {
                     .transition(.opacity.combined(with: .offset(y: -6)).animation(.smooth(duration: 0.32)))
             }
             if showsWork {
-                WorkSummaryView(turn: turn, status: status, statusWaits: statusWaits, waitsForAnswer: waitsForAnswer, isStopping: isStopping, helpers: HelperHeadline(teams), isExpanded: isExpanded) {
+                WorkSummaryView(turn: turn, status: status, statusWaits: statusWaits, waitsForAnswer: waitsForAnswer, isStopping: isStopping, helpers: helperHeadline, isExpanded: isExpanded) {
                     setExpanded(!isExpanded)
                     if turn.usage != nil { withAnimation(Theme.spring) { showsUsage.toggle() } }
                 }
@@ -149,10 +148,6 @@ struct AssistantTurnView: View, Equatable {
             }
             if let models = turn.models {
                 ModelsCard(progress: models, isWorking: turn.isWorking)
-            }
-            // The team where the delegation happened, after what Hermes said before it.
-            if let helperStore, !teams.isEmpty {
-                TurnTeams(slots: teams, turnIsWorking: turn.isWorking, store: helperStore)
             }
             // Steers Hermes read come before what it went on to say. With the steps folded, the
             // risk notes from after each steer show after it, where the page was read.
@@ -569,7 +564,7 @@ struct WorkSummaryView: View, Equatable {
     var waitsForAnswer = false
     var isStopping = false
     /// The turn's helpers: they keep it working after its reply (background delegation).
-    var helpers: HelperHeadline?
+    var helpers: HelperHeadlines.Headline?
     /// Whether the steps show; the reply owns it, as what it shows below depends on it.
     let isExpanded: Bool
     /// The header was tapped: open or close the steps.
@@ -655,14 +650,6 @@ struct WorkSummaryView: View, Equatable {
 
     private var hasSteps: Bool { turn.hasFoldableWork }
 
-    /// The `terminal` and `message_agent` calls that started background processes.
-    private var processSteps: [(tool: ToolActivity, id: String)] {
-        turn.steps.compactMap { step in
-            guard case .tool(let tool) = step, let id = tool.startedProcessID else { return nil }
-            return (tool, id)
-        }
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
@@ -679,16 +666,6 @@ struct WorkSummaryView: View, Equatable {
                 // Risk notes from after a steer show after it, in the reply (`foldedAttachmentGroups`).
                 ForEach(turn.foldedAttachmentGroups[0]) { tool in
                     ToolAttachments(tool: tool)
-                }
-                // The processes it started stay on their rail, folded or not (`processStep`).
-                let started = processSteps
-                if !started.isEmpty {
-                    VStack(alignment: .leading, spacing: 0) {
-                        // The rail runs down every step, the last one's too (`processStep`).
-                        ForEach(started, id: \.tool.id) { step in
-                            ProcessStepLine(tool: step.tool, processID: step.id, isLast: false)
-                        }
-                    }
                 }
             }
         }

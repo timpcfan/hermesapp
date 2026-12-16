@@ -200,6 +200,8 @@ final class ConversationModel: Identifiable {
     /// starts, not on every redraw of the transcript.
     @ObservationIgnored private(set) var teamClaims: Set<String> = []
     @ObservationIgnored private var teamClaimIndex = TeamClaims()
+    /// ⌥⌘T can reopen the latest delegation after a relaunch without fetching any trees.
+    private(set) var lastStoredDelegation: StoredDelegation?
     /// Receipts from the running turn: shown between its message and its reply.
     private var turnReceipts: [TranscriptItem] = []
     /// Receipts from a turn held on screen (`heldOver`) before Hermes stored its message: they
@@ -262,10 +264,16 @@ final class ConversationModel: Identifiable {
     /// What the steps and the composer chip show of them: the tracker, with output caught up at
     /// most twice a second (§4).
     private(set) var processes: [BackgroundProcess] = []
-    /// A process that finished in the last 4 s: the chip shows its check (§5).
-    @ObservationIgnored private var justFinishedProcess: String?
-    /// The composer's chip (`processChip`), set when what it says changes.
-    private(set) var processChip = ProcessChip.hidden
+    /// Only changes to the rows or counts reach the composer. Output stays in the tracker.
+    private(set) var taskActivity = ChatTaskActivity()
+    private(set) var showsTaskChip = false
+    private var taskSessionAttached = false
+
+    var tasksConnected: Bool {
+        taskSessionAttached && gatewayRoster?.isConnected == true && gatewayRoster?.isPaused == false
+    }
+
+    @ObservationIgnored private var taskExpiry: Task<Void, Never>?
     /// What the chip's long-press offers to stop, set when it changes.
     private(set) var stoppableProcesses: [StoppableProcess] = []
 
@@ -274,7 +282,6 @@ final class ConversationModel: Identifiable {
         let name: String
         let isStopping: Bool
     }
-    @ObservationIgnored private var justFinishedReset: Task<Void, Never>?
     @ObservationIgnored private var processesPublishedAt = Date.distantPast
     @ObservationIgnored private var processesPublish: Task<Void, Never>?
     /// Looks for exits while something runs: every 5 s with the chat on screen, every 30 s
@@ -794,7 +801,11 @@ final class ConversationModel: Identifiable {
     let botName: String?
     @ObservationIgnored private(set) weak var roster: BotRoster?
     /// The Bot Chat's id on the backend socket; a new one comes with every resume.
-    @ObservationIgnored private(set) var runtimeSessionID: String?
+    @ObservationIgnored private(set) var runtimeSessionID: String? {
+        didSet {
+            if (oldValue == nil) != (runtimeSessionID == nil) { taskSessionAttached = runtimeSessionID != nil }
+        }
+    }
     @ObservationIgnored private var botTurnDone: CheckedContinuation<Void, Never>?
     @ObservationIgnored private var settleFallback: Task<Void, Never>?
     /// Settling only counts once Hermes has taken our prompt (creating a chat settles too, and so
@@ -977,7 +988,16 @@ final class ConversationModel: Identifiable {
     /// The helper store only when already created, so idle rows never allocate one.
     var helpersIfLoaded: HelperStore? { helperStore }
 
-    func helpersChanged() {
+    /// Only the open history list needs to scan loaded messages for missing archives and logs.
+    var taskHistory: ChatTaskHistory {
+        ChatTaskHistory(items: items, teams: helpers.teams,
+                        trees: helpers.listedSession == sessionID ? helpers.savedTrees : [:], processes: processes)
+    }
+
+    func helpersChanged(from old: HelperTracker, to tracker: HelperTracker) {
+        var activity = taskActivity
+        activity.updateHelpers(from: old, to: tracker)
+        publishTaskActivity(activity)
         workspace?.activity.helpersChanged()
     }
 
@@ -1848,7 +1868,7 @@ final class ConversationModel: Identifiable {
             LoadTrace.mark(stableKey ?? "?", "held turn: \(stored.shown.filter { id in items.contains { displayID(for: $0) == id.id } }.count)/\(stored.shown.count) rows kept their identity")
         }
         matchCaptions()
-        linkStoredProcesses()
+        linkStoredWork()
     }
 
     /// The stored rows stop mid-turn: Hermes is on it somewhere this app hears nothing from (a
@@ -3076,11 +3096,13 @@ final class ConversationModel: Identifiable {
     private func listProcesses(allowReattach: Bool = true) async {
         guard let roster = gatewayRoster, let runtime = runtimeSessionID else { return }
         let profile = gatewayProfile
+        let generation = processGeneration
         do {
             let result = try await ProcessRPC.list(sessionID: runtime, profile: profile) { method, params in
                 try await roster.request(method, params)
             }
-            guard case .array(let rows)? = result["processes"] else { return }
+            guard generation == processGeneration, runtime == runtimeSessionID, tasksConnected,
+                  case .array(let rows)? = result["processes"] else { return }
             processListFailures = 0
             processListUnsupported = false
             flushOutput()
@@ -3089,10 +3111,13 @@ final class ConversationModel: Identifiable {
             // Names again once the Bots' names are in ("Message to Ada").
             tracker.rename(botName: { self.botTitle($0) })
             let endings = tracker.apply(list: rows, ignoring: clearedProcesses, botName: { self.botTitle($0) })
+            if let inspector = inspectorStore, inspector.placement == .visible, !inspector.showsOpenGrid,
+               inspector.selected?.kind == .terminal, let id = inspector.terminalPage {
+                tracker.markSeen(id)
+            }
             processTracker = tracker
             lastProcessListAt = .now
             workspace?.noteDeliveries(tracker.processes)
-            for ending in endings where ending.state == .finished { showJustFinished(ending.id) }
             if endings.contains(where: { $0.state == .failed }) { failureFeedback() }
             publishProcesses(force: true)
             scheduleUnconfirmedProcessCheckIfNeeded()
@@ -3101,6 +3126,7 @@ final class ConversationModel: Identifiable {
             processConfirmTask?.cancel()
             processConfirmTask = nil
         } catch let error as GatewayRPCError where error.isStaleSessionProjection {
+            guard generation == processGeneration, runtime == runtimeSessionID else { return }
             // The runtime id is stale (e.g. reaped, rotated, or moved on): re-attach once and retry
             // on the fresh runtime id. If the gateway is connected and still authoritatively says
             // the session isn't live, settle any locally running rows instead of sticking in Running.
@@ -3244,7 +3270,7 @@ final class ConversationModel: Identifiable {
             processesPublish = nil
             processesPublishedAt = .now
             if processes != processTracker.processes { processes = processTracker.processes }
-            updateProcessChip()
+            updateProcessActivity()
             let running = runningProcessCount
             if running != lastNotifiedProcessCount {
                 lastNotifiedProcessCount = running
@@ -3261,23 +3287,36 @@ final class ConversationModel: Identifiable {
         }
     }
 
-    /// A finished process holds its check in the chip for 4 s (§5).
-    private func showJustFinished(_ id: String) {
-        justFinishedProcess = id
-        updateProcessChip()
-        justFinishedReset?.cancel()
-        justFinishedReset = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(ProcessChip.finishedHold))
-            guard !Task.isCancelled else { return }
-            self?.justFinishedProcess = nil
-            self?.updateProcessChip()
+    /// One wakeup for the nearest four-second deadline, even if several tasks finish together.
+    private func publishTaskActivity(_ activity: ChatTaskActivity) {
+        guard taskActivity != activity else { return }
+        let previous = taskActivity.nextExpiry
+        taskActivity = activity
+        let visible = !activity.isEmpty
+        if visible != showsTaskChip { showsTaskChip = visible }
+        guard previous != activity.nextExpiry else { return }
+        taskExpiry?.cancel()
+        taskExpiry = nil
+        guard let deadline = activity.nextExpiry else { return }
+        taskExpiry = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self else { return }
+            var current = self.taskActivity
+            current.expire(at: max(deadline, .now))
+            self.publishTaskActivity(current)
         }
     }
 
-    /// The chip changes only when what it says does, so the composer doesn't redraw for output.
-    private func updateProcessChip() {
-        let chip = ProcessChip(processes: processes, justFinished: justFinishedProcess)
-        if chip != processChip { processChip = chip }
+    func markHelperSeen(_ id: String, in team: String) {
+        var activity = taskActivity
+        activity.viewedHelper(id, in: team)
+        publishTaskActivity(activity)
+    }
+
+    private func updateProcessActivity() {
+        var activity = taskActivity
+        activity.updateProcesses(processes)
+        publishTaskActivity(activity)
         let stoppable = processes.filter(\.isRunning).map { StoppableProcess(id: $0.id, name: $0.name, isStopping: $0.isStopping) }
         if stoppable != stoppableProcesses { stoppableProcesses = stoppable }
     }
@@ -3343,19 +3382,23 @@ final class ConversationModel: Identifiable {
         Task { await refreshProcesses() }
     }
 
-    /// Processes the stored chat started: linked to their steps, and how they are now (an old
-    /// chat's steps say "Ended" once the gateway no longer lists them).
-    private func linkStoredProcesses() {
+    /// Remember the last delegation while linking the stored chat's processes to their steps.
+    private func linkStoredWork() {
+        var lastDelegation: ToolActivity?
         var found = false
         for item in items {
             guard case .assistant(let turn) = item else { continue }
             for step in turn.steps {
-                guard case .tool(let tool) = step, let id = tool.startedProcessID else { continue }
+                guard case .tool(let tool) = step else { continue }
+                if tool.name == "delegate_task", tool.result != nil { lastDelegation = tool }
+                guard let id = tool.startedProcessID else { continue }
                 processTracker.link(id, turnID: turn.id, toolCallID: tool.callID, name: tool.startedProcessName,
                                     command: tool.startedCommand, botName: { self.botTitle($0) })
                 found = true
             }
         }
+        let stored = lastDelegation.flatMap(StoredDelegation.init(tool:))
+        if stored != lastStoredDelegation { lastStoredDelegation = stored }
         guard found else { return }
         publishProcesses(force: true)
         guard !processTracker.hasListed else { return }
@@ -5751,7 +5794,7 @@ final class ConversationModel: Identifiable {
         stopGiveBack?.cancel()
         droppedGiveBack?.cancel()
         processesPublish?.cancel()
-        justFinishedReset?.cancel()
+        taskExpiry?.cancel()
         outputFlush?.cancel()
         botTurnDone?.resume()
         botTurnDone = nil
@@ -6765,7 +6808,7 @@ extension ConversationModel {
     func receive(_ event: GatewayEvent) {
         heardAt = .now
         // Helpers report on this session, during the turn and after it (background delegation):
-        // their team card keeps its own state and never reopens the turn. Their events wait for a
+        // the helper store keeps its own state and never reopens the turn. Their events wait for a
         // catch-up and apply once like any other, so a replay after a reconnect can't repeat them.
         if event.type.hasPrefix("subagent.") {
             switch EventIntake.decide(catchingUp: catchUpBuffer != nil, event: event, cursor: &replayCursor) {
@@ -8198,7 +8241,7 @@ extension ConversationModel {
             connectionNote = nil
             guard live != nil else {
                 // Helper events never reach the stored transcript, so the ones held while
-                // re-attaching still go to the team card, once.
+                // re-attaching still go to the helper store, once.
                 for event in held where event.type.hasPrefix("subagent.") { receive(event) }
                 // A transcript fetched moments ago (the socket connecting as the app starts) is
                 // current: only a real outage needs catching up. Idle either way: Up Next goes, by

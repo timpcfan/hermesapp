@@ -353,6 +353,7 @@
 		DDFA020CF03FA21E789573F5 /* Palette.swift in Sources */ = {isa = PBXBuildFile; fileRef = F6A1CBED0AAD3FDE87A4E72B /* Palette.swift */; };
 		DF4AEC2AAF7424129F4B9C90 /* ChangesTabView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54EC38687FB699FA4F43E751 /* ChangesTabView.swift */; };
 		DF74C2DDE15F26E4DD6DFE46 /* AppPluginReviewView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 36DE8E578C725BE6DE2BF3DE /* AppPluginReviewView.swift */; };
+		E093D5C2049CE0A4C9888B47 /* ChatTasks.xcstrings in Resources */ = {isa = PBXBuildFile; fileRef = 77FC4172FE62B52FCACFE567 /* ChatTasks.xcstrings */; };
 		E0F261BA011122192DECBCA9 /* QuickOpenView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C525BD3D40E9B9708B9886AA /* QuickOpenView.swift */; };
 		E1F76FB7BE32BEE4EBBDD82A /* SetupFlow.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5F0A1D9EA4D45C85DCE5267 /* SetupFlow.swift */; };
 		E1FB61F088B0D428B68DA446 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F2C514DC77B1962F72DF7CEC /* RootView.swift */; };
@@ -614,6 +615,7 @@
 		7504D4A8A4CCF619C980BC64 /* TurnChangesTabView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TurnChangesTabView.swift; sourceTree = "<group>"; };
 		75ABE89599F11A943AC509DD /* MacMemoryPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacMemoryPane.swift; sourceTree = "<group>"; };
 		7670C4D879B1C88014035EE0 /* BotWorkspace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BotWorkspace.swift; sourceTree = "<group>"; };
+		77FC4172FE62B52FCACFE567 /* ChatTasks.xcstrings */ = {isa = PBXFileReference; lastKnownFileType = text.json.xcstrings; path = ChatTasks.xcstrings; sourceTree = "<group>"; };
 		7848810B51D87C981F281C08 /* ProcessViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProcessViews.swift; sourceTree = "<group>"; };
 		784E49783307A8E4CB7379B4 /* MemoryView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MemoryView.swift; sourceTree = "<group>"; };
 		79980A0B9CF4CE8153EC2AA6 /* HermesNotificationContent.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = HermesNotificationContent.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -1233,6 +1235,7 @@
 			children = (
 				5A3FF19CAEF241F189C1723F /* RenderKit */,
 				9C2FF410647CFB35DC1C92C2 /* Assets.xcassets */,
+				77FC4172FE62B52FCACFE567 /* ChatTasks.xcstrings */,
 				6CFB0BAE70770C4EBE4E8D13 /* Info.plist */,
 				297D336580815453ECE1FE1A /* PrivacyInfo.xcprivacy */,
 				731F65F03B8DE8E0D3CBF92E /* Stats.xcstrings */,
@@ -1936,6 +1939,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				B82D72EF221AE808B7799F94 /* Assets.xcassets in Resources */,
+				E093D5C2049CE0A4C9888B47 /* ChatTasks.xcstrings in Resources */,
 				C90446A84E23BDD98045DA0A /* PrivacyInfo.xcprivacy in Resources */,
 				4E93156E176D8A004CE340E9 /* Stats.xcstrings in Resources */,
 				01B3A58812EE2E5BF9CC3845 /* drawn-blocks.js in Resources */,
