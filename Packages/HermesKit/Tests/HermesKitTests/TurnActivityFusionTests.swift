@@ -7,6 +7,28 @@ import Testing
 struct TurnActivityFusionTests {
     private let base = Date(timeIntervalSince1970: 1_792_000_000)
 
+    @Test("A v2 approval missing the displayed session must never borrow the original activity session")
+    func v2ApprovalRequiresItsOwnSession() throws {
+        let json = #"{"v":2,"phase":"needsYou","command":"pwd","request_id":"a1","request_kind":"approval","answerable":true,"is_override":false}"#
+        let state = try JSONDecoder().decode(TurnActivityState.self, from: Data(json.utf8))
+        #expect(state.version == 2)
+        #expect(state.resolvedSessionID(fallback: "previous") == nil)
+        #expect(!state.canQuickApprove(fallbackSessionID: "previous", hidesDetails: false, isStale: false, at: base))
+    }
+
+    @Test("A v2 working state missing session_id never borrows fallback, while legacy v1 approval still works")
+    func v2WorkingNeverBorrowsAndV1RemainsCompatible() throws {
+        let v2WorkingJSON = #"{"v":2,"phase":"working","step":"Searching files","session_id":"  "}"#
+        let v2Working = try JSONDecoder().decode(TurnActivityState.self, from: Data(v2WorkingJSON.utf8))
+        #expect(v2Working.resolvedSessionID(fallback: "previous") == nil)
+
+        let v1ApprovalJSON = #"{"phase":"needsYou","command":"pwd","request_id":"a1","expires_at":1792000300}"#
+        let v1Approval = try JSONDecoder().decode(TurnActivityState.self, from: Data(v1ApprovalJSON.utf8))
+        #expect(v1Approval.version == nil)
+        #expect(v1Approval.resolvedSessionID(fallback: "sess_v1") == "sess_v1")
+        #expect(v1Approval.canQuickApprove(fallbackSessionID: "sess_v1", hidesDetails: false, isStale: false, at: base))
+    }
+
     // MARK: - Legacy & Protocol Compatibility
 
     @Test("Legacy v1 plugin payload decodes cleanly without fabricating plan or last step")

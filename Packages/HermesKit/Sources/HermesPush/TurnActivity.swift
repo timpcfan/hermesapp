@@ -281,14 +281,15 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
 
     // MARK: Routing & Approval Policy
 
-    /// The session this state actually represents. Never falls back to `attributes.sessionID`
-    /// when `routeUncertain` or an unattributed priority override would risk misrouting.
+    /// The session this state actually represents. Protocol v2 states carry their own explicit
+    /// `session_id` and never borrow `attributes.sessionID` when missing; legacy v1 states
+    /// (`version == nil` or `< 2`) legitimately fall back to the activity's pinned session.
     public func resolvedSessionID(fallback: String) -> String? {
         if routeUncertain == true { return nil }
         if let sessionID = sessionID?.trimmingCharacters(in: .whitespacesAndNewlines), !sessionID.isEmpty {
             return sessionID
         }
-        if isOverride == true { return nil }
+        if (version ?? 1) >= 2 || isOverride == true { return nil }
         let trimmed = fallback.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : trimmed
     }
