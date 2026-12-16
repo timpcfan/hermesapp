@@ -11,6 +11,31 @@ final class NewChatComposerUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    /// Run with --cross-profile. Ordinary chats have a profile but no Bot Chat name.
+    @MainActor
+    func testTalkFollowsOrdinaryChatProfile() throws {
+        let app = launch(["-AppleLanguages", "(en-US)", "-AppleLocale", "en_US"], checklist: false)
+        defer { app.terminate() }
+        for (profile, title) in [("researcher", "Research Buddy"), ("default", "Hermes")] {
+            let strip = app.buttons["profileStrip.\(profile)"].firstMatch
+            XCTAssertTrue(strip.waitForExistence(timeout: 30))
+            strip.tap()
+            let compose = app.buttons["New Chat in \(profile)"].firstMatch
+            XCTAssertTrue(compose.waitForExistence(timeout: 10))
+            compose.tap()
+            let talk = app.buttons["Talk"].firstMatch
+            XCTAssertTrue(talk.waitForExistence(timeout: 15))
+            talk.tap()
+            let end = app.buttons.matching(NSPredicate(format: "label IN {'End call', 'End'}")).firstMatch
+            XCTAssertTrue(end.waitForExistence(timeout: 15))
+            attach("talk-\(profile)")
+            XCTAssertTrue(app.staticTexts[title].firstMatch.waitForExistence(timeout: 5), "Expected \(title) in Talk")
+            end.tap()
+            XCTAssertTrue(end.waitForNonExistence(timeout: 10))
+            if !strip.exists { app.navigationBars.buttons.element(boundBy: 0).tap() }
+        }
+    }
+
     @MainActor
     func testReconstructionOverwritesTheNewChatDraft() throws {
         let app = launch(["-HERMES_SEND", "hello there"])

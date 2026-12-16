@@ -118,10 +118,15 @@ final class TalkSession: Identifiable, TalkDisplay {
 
     // MARK: What the screen shows
 
-    /// Who's talking: "Hermes", or the Bot in a Bot Chat.
+    /// Ordinary chats also route audio by profile. Only Bot Chats have a botName.
+    private var speaker: BotProfile? {
+        guard let roster = workspace.roster else { return nil }
+        if let profile = conversation.chatProfile { return roster.bot(named: profile) }
+        return roster.profiles.first(where: \.isDefault)
+    }
+
     var speakerName: String {
-        if let name = conversation.botName { return workspace.roster?.bot(named: name)?.title ?? name }
-        return "Hermes"
+        speaker?.title ?? conversation.chatProfile ?? "Hermes"
     }
 
     /// When the gateway can't speak, the call answers in this device's voice and says why; when
@@ -139,10 +144,9 @@ final class TalkSession: Identifiable, TalkDisplay {
     private(set) var transcribesOnDevice = false
 
     var botAppearance: BotAppearance? {
-        if let name = conversation.botName, let roster = workspace.roster, let bot = roster.bot(named: name) {
-            return roster.appearance(for: bot)
-        }
-        return nil
+        if let speaker { return workspace.roster?.appearance(for: speaker) }
+        // While the roster loads, never borrow another profile's face.
+        return conversation.chatProfile.map { BotAppearance(profile: $0) }
     }
 
     /// "Realtime" or the Bot's voice, for the header ("2:14 · Realtime").
@@ -298,11 +302,8 @@ final class TalkSession: Identifiable, TalkDisplay {
         return cards.last
     }
 
-    /// The face: the Bot's, or Hermes's (the main profile's violet squircle).
     var figureAppearance: BotAppearance {
-        if let botAppearance { return botAppearance }
-        if let roster = workspace.roster, let main = roster.visibleBots.first(where: \.isDefault) { return roster.appearance(for: main) }
-        return BotAppearance(profile: "hermes")
+        botAppearance ?? BotAppearance(profile: "hermes")
     }
 
     var pendingApproval: ApprovalRequest? { conversation.pendingApproval }
