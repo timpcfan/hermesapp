@@ -614,14 +614,17 @@ Rules:
     approval, question or password temporarily takes priority on the card without overwriting the
     underlying focus, with a system countdown when a deadline exists. Multiple pending requests
     queue FIFO. Deny and Allow Once (`AnswerFromActivityIntent`, a `LiveActivityIntent` requiring
-    Face ID or passcode, bound to the requesting task's dynamic `(gateway, profile, session,
-    request)` rather than initial `attributes.sessionID`) show only when details are visible, the
-    activity is not stale or expired, routing is unambiguous, the command fits whole on one line of
-    at most 50 characters (never truncated with `…`), and it is neither flagged nor a card fill.
-    Allow first verifies the decrypted activity state and reads the request back from Hermes; failed
-    answers never report fake success. Once genuinely resolved, the card advances to the next
-    pending request, restores the original focused task if still active, or falls back to a
-    remaining running task.
+    Face ID or passcode, bound to the requesting task's dynamic `(gateway, activity, profile,
+    session, request)` rather than initial `attributes.sessionID`) show only when details are
+    visible, the activity is not stale or expired, v2 carries its own explicit `session_id` and
+    valid `run`/`socket` answer route, the command fits whole in the actual rendered space
+    (`ViewThatFits`, single line, at most 50 characters, never truncated with `…`), and it is
+    neither flagged nor a card fill. Both Allow and Deny fail closed unless the active decrypted
+    Live Activity verifies every ownership, freshness, display, command and route check (never
+    guessing a socket route or clearing another profile's same-ID request on refusal), and Allow
+    additionally reads the request back from Hermes; failed answers never report fake success. Once
+    genuinely resolved, the card advances to the next pending request, restores the original focused
+    task if still active, or falls back to a remaining running task.
   - **Stale / Privacy:** when `staleDate` passes while working, the card indicates no recent updates
     and prompts to check status; under Lock Screen privacy redaction or Show Message Text off,
     details and quick buttons are hidden, showing only generic phase and active count.
