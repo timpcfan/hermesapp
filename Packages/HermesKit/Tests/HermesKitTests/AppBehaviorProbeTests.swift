@@ -66,6 +66,61 @@ private enum AppProbe {
 
 @Suite("App behavior probes")
 struct AppBehaviorProbeTests {
+    @Test func phonePickerUsesOnlyThisChatsAvailableRoutesAndEfforts() throws {
+        let picker = try AppProbe.source("App/Views/Chat/ModelPicker.swift")
+        let models = "Packages/HermesKit/Sources/HermesKit/Models/"
+        let program = #"""
+        enum HermesError: Error { case invalidResponse(String) }
+        \#(try AppProbe.source(models + "ServerModels.swift"))
+        \#(try AppProbe.source(models + "ModelNames.swift"))
+        \#(try AppProbe.source(models + "ComposerChipModel.swift"))
+        \#(try AppProbe.declaration(in: picker, signature: "struct PhonePickerModel {"))
+        \#(try AppProbe.declaration(in: picker, signature: "struct PhoneModelHistory {"))
+
+        var options = try ModelOptions.read(Data("""
+        {"providers":[
+          {"slug":"one","aliases":["alias"],"models":["a","lab/b","one/c"],"capabilities":{
+            "lab/b":{"can_disable_reasoning":false,"reasoning_efforts":["low","high"]},
+            "one/c":{"reasoning":false}}},
+          {"slug":"two","models":["a"]}]}
+        """.utf8))
+        func model(_ id: String, _ provider: String? = "one") -> PhonePickerModel {
+            PhonePickerModel(.init(id: id, provider: provider, name: id), options: options)
+        }
+        let a = model("a", "alias"), b = model("lab/b", nil), c = model("one/c")
+        precondition(a.route == "one/a" && b.route == "one/lab/b" && c.route == "one/c")
+        precondition(model("a", nil).selection == nil)
+        precondition(model("b", nil).selection == b.selection && model("b", nil).levels == b.levels)
+        precondition(a.levels == ReasoningEffort.allCases && a.effort(nil) == nil)
+        precondition(b.levels == [.low, .high] && b.effort(.off) == .low && b.effort(.medium) == .low)
+        precondition(c.levels.isEmpty && c.effort(.max) == nil)
+
+        let chat = UUID()
+        var history = PhoneModelHistory()
+        history.leave(a, chat: chat, profile: "work")
+        precondition(history.recent(for: b, chat: chat, profile: "work") == a.selection)
+        precondition(history.recent(for: model("a", "two"), chat: chat, profile: "work") == a.selection)
+        precondition(history.recent(for: model("one/a", nil), chat: chat, profile: "work") == nil)
+        precondition(history.recent(for: model("a", nil), chat: chat, profile: "work") == nil)
+        precondition(history.recent(for: b, chat: UUID(), profile: "work") == nil)
+        precondition(history.recent(for: b, chat: chat, profile: "home") == nil)
+        // A rejected switch returns to A. Its target B must never become the shortcut.
+        precondition(history.recent(for: a, chat: chat, profile: "work") == nil)
+        // A → B succeeded, then B → C was declined. Keep A available from B.
+        history.leave(b, chat: chat, profile: "work")
+        precondition(history.recent(for: b, chat: chat, profile: "work") == a.selection)
+        precondition(history.recent(for: c, chat: chat, profile: "work") == b.selection)
+        history.leave(a, chat: chat, profile: "work")
+        options.providers[0].unavailableModels = ["a"]
+        precondition(history.recent(for: model("lab/b"), chat: chat, profile: "work") == nil)
+        options.providers[0].unavailableModels = []
+        options.providers[0].authenticated = false
+        precondition(history.recent(for: model("a", "two"), chat: chat, profile: "work") == nil)
+        print("ok")
+        """#
+        #expect(try AppProbe.run(program) == "ok\n")
+    }
+
     @Test func rosterResetsStateWhenSwitchingLinkOrReauthenticating() async throws {
         let roster = try AppProbe.source("App/Model/BotRoster.swift")
         let update = try AppProbe.declaration(in: roster, signature: "    func update(link: BackendLink, stopped: BotModeStop? = nil) {")

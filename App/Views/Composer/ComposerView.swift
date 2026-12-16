@@ -158,6 +158,9 @@ struct ComposerView: View {
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .bottom)).animation(Theme.snappy))
             }
             panel
+                #if os(iOS)
+                .modifier(PhoneModelPickerAnchor(conversation: conversation, workspace: workspace, focused: focused))
+                #endif
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop.update($0) }
         }
         #if os(macOS)

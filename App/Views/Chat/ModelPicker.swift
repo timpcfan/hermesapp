@@ -78,16 +78,31 @@ struct ComposerModelChip: View {
 
     @State private var isPresented = false
     @Environment(\.composerChipSizing) private var composerSizing
+    #if os(iOS)
+    @Environment(PhoneModelPicker.self) private var phonePicker: PhoneModelPicker?
+    #endif
 
     private var model: ComposerChipModel.Model { conversation.chipModel }
     private var layout: ComposerChipModel.Layout { ComposerChipModel.layout(showsModeChip: isCondensed) }
     private var support: ModelReasoningSupport { conversation.chipReasoningSupport }
+    private var effort: ReasoningEffort? {
+        #if os(iOS)
+        if phonePicker != nil { return conversation.phonePickerModel.effort(conversation.reasoningEffort) }
+        #endif
+        return conversation.reasoningEffort
+    }
     private var signal: ReasoningSignal {
-        ReasoningSignal(effort: conversation.reasoningEffort, supported: support.isSupported)
+        ReasoningSignal(effort: effort, supported: support.isSupported)
     }
 
     var body: some View {
         Button {
+            #if os(iOS)
+            if let phonePicker {
+                phonePicker.quick = true
+                return
+            }
+            #endif
             isPresented = true
         } label: {
             ChipLabel(
@@ -95,16 +110,16 @@ struct ComposerModelChip: View {
                 // A model that doesn't reason shows no bars beside its name; with the name gone
                 // while a turn runs, the bars stay, unlit, so the chip is never an empty capsule.
                 icon: support.isSupported || layout == .iconOnly ? AnyView(reasoningIcon) : nil,
-                isActive: conversation.reasoningEffort != nil && support.isSupported
+                isActive: effort != nil && support.isSupported
             )
         }
         .buttonStyle(.plain)
         // After the process chip, the first to give up room so the microphone and Send stay put.
         .layoutPriority(-0.5)
-        .help("Model and reasoning")
-        .accessibilityLabel(Text("Model: \(model.name)"))
+        .help(pickerText("Model and reasoning"))
+        .accessibilityLabel(Text(pickerText("Model: \(model.name)")))
         .accessibilityValue(Text(reasoningValue))
-        .accessibilityHint(Text("Choose the model and how hard Hermes thinks"))
+        .accessibilityHint(Text(pickerText("Choose the model and how hard Hermes thinks")))
         // A stable handle for automation (AXUIElement/cua-driver) to find the chip by id even
         // when a snapshot is truncated or a transition is settling (docs/composer.md §1).
         .accessibilityIdentifier("composer.modelChip")
@@ -116,6 +131,7 @@ struct ComposerModelChip: View {
             ModelPickerView(conversation: conversation, workspace: workspace) { isPresented = false }
         }
         #else
+        .anchorPreference(key: ModelChipBounds.self, value: .bounds) { $0 }
         .sheet(isPresented: $isPresented) {
             ModelPickerView(conversation: conversation, workspace: workspace) { isPresented = false }
                 .presentationDetents([.medium, .large])
@@ -151,8 +167,11 @@ struct ComposerModelChip: View {
     }
 
     private var reasoningValue: String {
+        #if os(iOS)
+        if phonePicker != nil { return phoneEffortTitle(effort, available: support.isSupported) }
+        #endif
         guard support.isSupported else { return String(localized: "Not available") }
-        return conversation.reasoningEffort.map(ReasoningNames.title(for:)) ?? String(localized: "Auto")
+        return effort.map(ReasoningNames.title(for:)) ?? String(localized: "Auto")
     }
 }
 
@@ -175,11 +194,444 @@ extension ConversationModel {
     }
 }
 
+#if os(iOS)
+/// A session row may name only the model. Don't guess a provider for a shortcut when
+/// two providers list that id.
+private struct PhonePickerModel {
+    let options: ModelOptions?
+    let selection: ModelSelection?
+    let route: String?
+    let levels: [ReasoningEffort]
+    private let declared: [String]?
+
+    init(_ chip: ComposerChipModel.Model, options: ModelOptions?) {
+        self.options = options
+        let id = chip.id ?? ""
+        selection = Self.resolve(id, provider: chip.provider, in: options?.usableProviders ?? [])
+        route = selection.map(Self.route) ?? chip.id
+        let support = options?.reasoningSupport(for: selection?.model ?? chip.id, provider: selection?.provider) ?? .unknown
+        declared = selection.flatMap { options?.declaredEfforts(for: $0) }
+        levels = support.isSupported ? ReasoningEffort.offered(declared: declared).filter {
+            support.canDisable || $0 != .off
+        } : []
+    }
+
+    private static func resolve(_ id: String, provider: String?, in providers: [ModelProvider]) -> ModelSelection? {
+        guard !id.isEmpty else { return nil }
+        if let provider, !provider.isEmpty {
+            let slug = providers.first { $0.matches(provider: provider) }?.slug ?? provider
+            return ModelSelection(provider: slug, model: id)
+        }
+        let owners = providers.filter { $0.models.contains(id) }
+        if !owners.isEmpty {
+            return owners.count == 1 ? ModelSelection(provider: owners[0].slug, model: id) : nil
+        }
+        // Some session rows carry only the final path segment of a provider's model id.
+        guard !id.contains("/") else { return nil }
+        var match: ModelSelection?
+        for owner in providers {
+            for model in owner.models where model.hasSuffix("/" + id) {
+                guard match == nil else { return nil }
+                match = ModelSelection(provider: owner.slug, model: model)
+            }
+        }
+        return match
+    }
+
+    static func route(_ selection: ModelSelection) -> String {
+        let prefix = selection.provider + "/"
+        return selection.model.hasPrefix(prefix) ? selection.model : prefix + selection.model
+    }
+
+    func effort(_ requested: ReasoningEffort?) -> ReasoningEffort? {
+        guard let requested, let minimum = levels.first else { return nil }
+        return requested == .off ? minimum : requested.clamped(to: declared)
+    }
+}
+
+/// Only record routes we leave, never the requested destination. Keep one extra so a
+/// refusal that restores the current route also restores its previous shortcut.
+private struct PhoneModelHistory {
+    private var chat: UUID?
+    private var profile: String?
+    private var routes: [ModelSelection] = []
+
+    mutating func leave(_ model: PhonePickerModel, chat: UUID, profile: String?) {
+        if self.chat != chat || self.profile != profile { routes = [] }
+        self.chat = chat
+        self.profile = profile
+        guard let selection = model.selection, model.options?.offers(selection) == true else { return }
+        routes = [selection] + routes.filter { $0 != selection }.prefix(1)
+    }
+
+    func recent(for model: PhonePickerModel, chat: UUID, profile: String?) -> ModelSelection? {
+        guard self.chat == chat, self.profile == profile, let options = model.options else { return nil }
+        return routes.first { route in
+            guard options.offers(route), PhonePickerModel.route(route) != model.route else { return false }
+            // A row with an ambiguous short name might already be on this route.
+            return model.selection != nil || (model.route != route.model && model.route != route.shortName)
+        }
+    }
+}
+
+private extension ConversationModel {
+    var phonePickerModel: PhonePickerModel { PhonePickerModel(chipModel, options: modelOptions) }
+
+    var useProfileDefaults: String {
+        let profile = ChatHeader.profile(of: modelProfile, home: workspace?.bot.profileName)
+        return pickerText("Use defaults for \(profile)")
+    }
+}
+
+/// Both presentations share the last manual level and the same selection path. The chat
+/// still owns the pick, including confirmation and rollback at send time.
+@Observable private final class PhoneModelPicker {
+    var quick = false
+    var all = false
+    var openingList = false
+    var lastLevel: ReasoningEffort = .medium
+    private var history = PhoneModelHistory()
+
+    func showAll() {
+        openingList = true
+        quick = false
+    }
+
+    func recent(in chat: ConversationModel) -> ModelSelection? {
+        history.recent(for: chat.phonePickerModel, chat: chat.id, profile: chat.modelProfile)
+    }
+
+    func select(_ selection: ModelSelection?, in chat: ConversationModel, workspace: BotWorkspace) {
+        guard chat.modelConfirmation == nil else { return }
+        if let selection, chat.modelOptions?.offers(selection) != true { return }
+        let current = chat.phonePickerModel
+        if current.selection != selection {
+            history.leave(current, chat: chat.id, profile: chat.modelProfile)
+        }
+        chat.pickModel(selection)
+        if selection == nil {
+            lastLevel = .medium
+            chat.reasoningEffort = nil
+        } else {
+            chat.reasoningEffort = chat.phonePickerModel.effort(chat.reasoningEffort)
+        }
+        workspace.rememberModelChoice(selection, effort: chat.reasoningEffort, profile: chat.modelProfile)
+        quick = false
+        all = false
+    }
+}
+
+nonisolated private struct ModelChipBounds: SwiftUI.PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
+        value = nextValue() ?? value
+    }
+}
+
+/// The chip supplies the horizontal position, the whole panel supplies the top edge.
+/// Neither a multiline draft nor the accessibility chip row sits under the popover.
+struct PhoneModelPickerAnchor: ViewModifier {
+    let conversation: ConversationModel
+    let workspace: BotWorkspace
+    let focused: Binding<Bool>
+
+    @Environment(\.composerCeiling) private var ceiling
+    @State private var picker = PhoneModelPicker()
+    @State private var refocus = false
+    @State private var detent = PresentationDetent.large
+
+    func body(content: Content) -> some View {
+        if Device.isPhone {
+            @Bindable var picker = picker
+            content
+                .environment(picker)
+                .backgroundPreferenceValue(ModelChipBounds.self) { bounds in
+                    GeometryReader { panel in
+                        if let bounds {
+                            let width = max(1, panel.size.width)
+                            let x = min(1, max(0, panel[bounds].midX / width))
+                            let room = ComposerMenuRoom.height(
+                                ceiling: ceiling, panelTop: panel.frame(in: .global).minY, spacing: 14
+                            )
+                            Color.clear
+                                .allowsHitTesting(false)
+                                .popover(isPresented: $picker.quick,
+                                         attachmentAnchor: .point(UnitPoint(x: x, y: 0)), arrowEdge: .bottom) {
+                                    PhoneQuickPicker(conversation: conversation, workspace: workspace, picker: picker)
+                                        .frame(width: min(346, width))
+                                        .frame(maxHeight: max(100, room))
+                                        .presentationCompactAdaptation(.popover)
+                                        .onDisappear(perform: quickClosed)
+                                }
+                        }
+                    }
+                }
+                .sheet(isPresented: $picker.all, onDismiss: restoreFocus) {
+                    ModelPickerView(conversation: conversation, workspace: workspace) { picker.all = false }
+                        .environment(picker)
+                        .presentationDetents([.medium, .large], selection: $detent)
+                        .presentationDragIndicator(.visible)
+                }
+                .onChange(of: picker.quick) { _, open in
+                    guard open else { return }
+                    refocus = focused.wrappedValue
+                    if refocus { focused.wrappedValue = false }
+                }
+                .onChange(of: conversation.id) { reset() }
+                .onChange(of: conversation.modelProfile) { reset() }
+                .onChange(of: conversation.modelConfirmation) { _, confirmation in
+                    if confirmation != nil {
+                        picker.openingList = false
+                        picker.quick = false
+                        picker.all = false
+                    }
+                }
+        } else {
+            content
+        }
+    }
+
+    private func reset() {
+        refocus = false
+        picker = PhoneModelPicker()
+    }
+
+    private func quickClosed() {
+        // Wait for the popover to leave before presenting a sheet from the same panel.
+        if picker.openingList {
+            picker.openingList = false
+            detent = .large
+            picker.all = true
+        } else {
+            restoreFocus()
+        }
+    }
+
+    private func restoreFocus() {
+        guard refocus else { return }
+        refocus = false
+        focused.wrappedValue = true
+    }
+}
+
+private struct PhoneQuickPicker: View {
+    let conversation: ConversationModel
+    let workspace: BotWorkspace
+    let picker: PhoneModelPicker
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var contentHeight: CGFloat = 306
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 8) {
+                currentModel
+                shortcuts
+                Divider()
+                PhoneReasoningControls(conversation: conversation, picker: picker)
+                Divider().padding(.top, 4)
+                Button {
+                    picker.select(nil, in: conversation, workspace: workspace)
+                } label: {
+                    Label(conversation.useProfileDefaults, systemImage: "arrow.counterclockwise")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondaryText)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityIdentifier("modelPicker.reset")
+            }
+            .buttonStyle(.plain)
+            .multilineTextAlignment(.leading)
+            .padding(.horizontal, 18)
+            .padding(.top, 20)
+            .padding(.bottom, 4)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { contentHeight = $0 }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+        .frame(idealHeight: contentHeight, maxHeight: contentHeight)
+    }
+
+    private var currentModel: some View {
+        Button(action: picker.showAll) {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkle")
+                    .font(.title2)
+                    .foregroundStyle(Theme.warning)
+                    .frame(minWidth: 38, minHeight: 38)
+                    .background(Theme.warningTint, in: Circle())
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(conversation.chipModel.name).font(.title3.bold())
+                    if let route = conversation.phonePickerModel.route {
+                        Text(route).font(.footnote).foregroundStyle(Theme.secondaryText)
+                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.subheadline)
+                    .foregroundStyle(Theme.secondaryText)
+                    .accessibilityHidden(true)
+            }
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .accessibilityHint(pickerText("All models"))
+        .accessibilityIdentifier("modelPicker.current")
+    }
+
+    private var shortcuts: some View {
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
+            : AnyLayout(HStackLayout(spacing: 6))
+        return layout {
+            if let recent = picker.recent(in: conversation) {
+                Button {
+                    picker.select(recent, in: conversation, workspace: workspace)
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "arrow.left.arrow.right").font(.caption)
+                        Text(ModelNames.display(recent.model))
+                            .font(.subheadline.weight(.medium))
+                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
+                            .minimumScaleFactor(0.8)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 7)
+                    .frame(minHeight: 35)
+                    .background(Theme.controlFill, in: Capsule())
+                    .frame(minHeight: 44)
+                    .contentShape(Rectangle())
+                }
+                .accessibilityLabel(pickerText("Switch back to \(PhonePickerModel.route(recent))"))
+                .accessibilityIdentifier("modelPicker.recent")
+            }
+            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+            Button(action: picker.showAll) {
+                HStack(spacing: 2) {
+                    Text(pickerText("All models"))
+                    Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
+                }
+                .font(.subheadline)
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .layoutPriority(1)
+            .accessibilityIdentifier("modelPicker.all")
+        }
+    }
+}
+
+/// The same native controls in the popover and at the foot of the searchable sheet.
+private struct PhoneReasoningControls: View {
+    let conversation: ConversationModel
+    let picker: PhoneModelPicker
+    @Environment(\.dynamicTypeSize) private var typeSize
+
+    private var model: PhonePickerModel { conversation.phonePickerModel }
+
+    private var auto: Binding<Bool> {
+        Binding(get: { conversation.reasoningEffort == nil }, set: { enabled in
+            guard !model.levels.isEmpty else { return }
+            if let level = model.effort(conversation.reasoningEffort) { picker.lastLevel = level }
+            conversation.reasoningEffort = enabled ? nil : model.effort(picker.lastLevel)
+        })
+    }
+
+    private var index: Binding<Double> {
+        Binding(get: {
+            let level = model.effort(conversation.reasoningEffort ?? picker.lastLevel)
+            return Double(level.flatMap { model.levels.firstIndex(of: $0) } ?? 0)
+        }, set: { value in
+            let levels = model.levels
+            guard conversation.reasoningEffort != nil, !levels.isEmpty else { return }
+            let step = min(max(Int(value.rounded()), 0), levels.count - 1)
+            picker.lastLevel = levels[step]
+            conversation.reasoningEffort = levels[step]
+        })
+    }
+
+    var body: some View {
+        let levels = model.levels
+        let available = !levels.isEmpty
+        let title = pickerText("Reasoning effort")
+        let value = phoneEffortTitle(model.effort(conversation.reasoningEffort), available: available)
+        let stops = available ? levels.count : ReasoningEffort.allCases.count
+        let layout = typeSize.isAccessibilitySize
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 4))
+            : AnyLayout(HStackLayout(spacing: 8))
+        VStack(spacing: 1) {
+            layout {
+                HStack(spacing: 8) {
+                    Text(title).font(.body.weight(.medium))
+                    Text(value).font(.subheadline).foregroundStyle(Theme.secondaryText)
+                }
+                .accessibilityHidden(true)
+                if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                Toggle(isOn: auto) {
+                    Text(pickerText("Auto")).font(.subheadline).foregroundStyle(Theme.secondaryText)
+                }
+                .toggleStyle(.switch)
+                .fixedSize()
+                .disabled(!available)
+                .accessibilityIdentifier("modelPicker.auto")
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            Slider(value: index, in: 0...Double(max(1, stops - 1)), step: 1) {
+                Text(title)
+            }
+            .frame(minHeight: 44)
+            .disabled(!available || auto.wrappedValue || stops == 1)
+            .accessibilityLabel(Text(title))
+            .accessibilityValue(Text(value))
+            .accessibilityIdentifier("modelPicker.effort")
+            ReasoningTicks(count: stops)
+            HStack {
+                if let first = levels.first, let last = levels.last {
+                    Text(first == .off ? phoneEffortTitle(first) : pickerText("Minimum: \(phoneEffortTitle(first))"))
+                    Spacer()
+                    if first != last { Text(phoneEffortTitle(last)) }
+                } else {
+                    Text(pickerText("This model doesn't reason."))
+                    Spacer()
+                }
+            }
+            .font(.caption)
+            .foregroundStyle(Theme.secondaryText)
+            .padding(.top, 3)
+        }
+        .tint(Theme.warning)
+    }
+}
+
+private func phoneEffortTitle(_ effort: ReasoningEffort?, available: Bool = true) -> String {
+    guard available else { return pickerText("Not supported") }
+    switch effort {
+    case nil: return pickerText("Auto")
+    case .off: return String(localized: "modelPicker.off", defaultValue: "Off", table: "Stats")
+    case .minimal: return pickerText("Minimal")
+    case .low: return pickerText("Low")
+    case .medium: return pickerText("Medium")
+    case .high: return pickerText("High")
+    case .xhigh: return pickerText("Extra High")
+    case .max: return pickerText("Max")
+    }
+}
+#endif
+
+private func pickerText(_ value: String.LocalizationValue) -> String {
+    // Stats is the localized string catalog already bundled with the app.
+    String(localized: value, table: Device.isPhone ? "Stats" : nil)
+}
+
 struct ModelPickerView: View {
     @Bindable var conversation: ConversationModel
     let workspace: BotWorkspace
     let onDone: () -> Void
 
+    #if os(iOS)
+    @Environment(PhoneModelPicker.self) private var phonePicker: PhoneModelPicker?
+    #endif
     @State private var query = ""
     @State private var expandedProviders: Set<String> = []
 
@@ -189,7 +641,10 @@ struct ModelPickerView: View {
     private func refresh() async { await workspace.loadModelOptions(for: conversation.modelProfile, refresh: true) }
     /// "Gateway default", or "Profile default" in another profile, whose own default it is.
     private var defaultTitle: String {
-        conversation.runsInAnotherProfile ? String(localized: "Profile default") : String(localized: "Gateway default")
+        #if os(iOS)
+        if phonePicker != nil { return conversation.useProfileDefaults }
+        #endif
+        return conversation.runsInAnotherProfile ? String(localized: "Profile default") : String(localized: "Gateway default")
     }
 
     private var providers: [ModelProvider] {
@@ -436,13 +891,15 @@ struct ModelPickerView: View {
     private var listBody: some View {
         NavigationStack {
             List {
-                Section {
-                    row(
-                        title: defaultTitle,
-                        subtitle: defaultModelName,
-                        isSelected: conversation.model == nil
-                    ) {
-                        select(nil)
+                if !Device.isPhone || query.isEmpty {
+                    Section {
+                        row(
+                            title: defaultTitle,
+                            subtitle: defaultModelName,
+                            isSelected: conversation.model == nil && (!Device.isPhone || conversation.reasoningEffort == nil)
+                        ) {
+                            select(nil)
+                        }
                     }
                 }
                 ForEach(providers) { provider in
@@ -452,7 +909,7 @@ struct ModelPickerView: View {
                             ForEach(models, id: \.self) { model in
                                 row(
                                     title: ModelNames.display(model),
-                                    subtitle: model.contains("/") ? model : provider.pricing?[model].flatMap(priceLabel),
+                                    subtitle: subtitle(for: model, provider: provider),
                                     isSelected: conversation.model == ModelSelection(provider: provider.slug, model: model),
                                     isDisabled: provider.isUnavailable(model)
                                 ) {
@@ -469,7 +926,7 @@ struct ModelPickerView: View {
                             HStack {
                                 Text(provider.name)
                                 if provider.isCurrent {
-                                    Text("Default")
+                                    Text(pickerText("Default"))
                                         .font(.caption2.weight(.semibold))
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 2)
@@ -497,7 +954,7 @@ struct ModelPickerView: View {
                 if options == nil, let error = workspace.modelOptionsError(for: conversation.modelProfile) {
                     Section {
                         Text(error).foregroundStyle(Theme.secondaryText)
-                        Button("Try Again") { Task { await refresh() } }
+                        Button(pickerText("Try Again")) { Task { await refresh() } }
                     }
                 } else if options == nil {
                     Section { SkeletonRows(count: 3) }
@@ -516,21 +973,34 @@ struct ModelPickerView: View {
             #endif
             // The reasoning controls stay under the list while it scrolls (`docs/composer.md` §1).
             .safeAreaInset(edge: .bottom, spacing: 0) {
+                #if os(iOS)
+                if let phonePicker {
+                    PhoneReasoningControls(conversation: conversation, picker: phonePicker)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(.bar)
+                } else {
+                    ReasoningSheetBar(conversation: conversation)
+                }
+                #else
                 ReasoningSheetBar(conversation: conversation)
+                #endif
             }
             #if os(iOS)
             // Under the title, not at the bottom: the reasoning controls own the bottom edge.
-            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search models")
+            .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always),
+                        prompt: phonePicker == nil ? Text("Search models") : Text(pickerText("Search by name or model ID")))
+            .navigationTitle(phonePicker == nil ? Text("Model") : Text(pickerText("All models")))
             #else
             .searchable(text: $query, prompt: "Search models")
-            #endif
             .navigationTitle("Model")
+            #endif
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Done", action: onDone)
+                    Button(pickerText("Done"), action: onDone)
                 }
                 ToolbarItem(placement: Self.refreshPlacement) {
                     Button {
@@ -543,7 +1013,7 @@ struct ModelPickerView: View {
                         }
                     }
                     .help("Refresh models from all providers")
-                    .accessibilityLabel("Refresh models")
+                    .accessibilityLabel(pickerText("Refresh models"))
                     .disabled(workspace.isRefreshingModels)
                 }
             }
@@ -559,6 +1029,16 @@ struct ModelPickerView: View {
     }
 
     private func visibleModels(for provider: ModelProvider) -> [String] {
+        #if os(iOS)
+        if phonePicker != nil {
+            guard !query.isEmpty else { return provider.models }
+            return provider.models.filter { model in
+                provider.name.localizedCaseInsensitiveContains(query)
+                    || ModelNames.display(model).localizedCaseInsensitiveContains(query)
+                    || PhonePickerModel.route(.init(provider: provider.slug, model: model)).localizedCaseInsensitiveContains(query)
+            }
+        }
+        #endif
         if !query.isEmpty {
             return provider.models.filter {
                 $0.localizedCaseInsensitiveContains(query) || provider.name.localizedCaseInsensitiveContains(query)
@@ -575,13 +1055,30 @@ struct ModelPickerView: View {
         return shortlist
     }
 
+    private func subtitle(for model: String, provider: ModelProvider) -> String? {
+        let price = provider.pricing?[model].flatMap(priceLabel)
+        #if os(iOS)
+        if phonePicker != nil {
+            let route = PhonePickerModel.route(.init(provider: provider.slug, model: model))
+            return price.map { "\(route) · \($0)" } ?? route
+        }
+        #endif
+        return model.contains("/") ? model : price
+    }
+
     private func priceLabel(_ pricing: ModelProvider.Pricing) -> String? {
-        if pricing.free == true { return String(localized: "Free") }
+        if pricing.free == true { return pickerText("Free") }
         guard let input = pricing.input, let output = pricing.output else { return nil }
-        return String(localized: "\(input) in · \(output) out per 1M")
+        return pickerText("\(input) in · \(output) out per 1M")
     }
 
     private func select(_ selection: ModelSelection?) {
+        #if os(iOS)
+        if let phonePicker {
+            phonePicker.select(selection, in: conversation, workspace: workspace)
+            return
+        }
+        #endif
         conversation.pickModel(selection)
         workspace.rememberModelChoice(selection, effort: conversation.reasoningEffort, profile: conversation.modelProfile)
         onDone()
@@ -597,7 +1094,7 @@ struct ModelPickerView: View {
                         Text(subtitle)
                             .font(.caption)
                             .foregroundStyle(Theme.tertiaryText)
-                            .lineLimit(1)
+                            .lineLimit(Device.isPhone ? nil : 1)
                     }
                 }
                 Spacer()
@@ -607,6 +1104,7 @@ struct ModelPickerView: View {
                         .foregroundStyle(Theme.primaryText)
                 }
             }
+            .frame(maxWidth: .infinity, minHeight: Device.isPhone ? 44 : nil, alignment: .leading)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -615,7 +1113,34 @@ struct ModelPickerView: View {
     }
 }
 
-/// The iPhone's reasoning controls, pinned under the model list (`docs/composer.md` §1): Auto,
+private struct ReasoningTicks: View {
+    let count: Int
+    /// The slider's thumb is a capsule 35 pt wide (measured on iOS 26), so its centre travels
+    /// the track inset by half that at each end; the marks sit under those centres.
+    private static let thumbWidth: CGFloat = 35
+
+    /// Line up the stops with the thumb's centre at each end of the track.
+    var body: some View {
+        GeometryReader { proxy in
+            let inset = Self.thumbWidth / 2
+            let span = max(proxy.size.width - inset * 2, 1)
+            ForEach(0..<count, id: \.self) { step in
+                Capsule()
+                    .fill(Theme.tertiaryText)
+                    .frame(width: 2, height: 5)
+                    .position(
+                        x: inset + span * CGFloat(step) / CGFloat(max(1, count - 1)),
+                        y: 2.5
+                    )
+            }
+        }
+        .frame(height: 5)
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
+    }
+}
+
+/// The iPad's reasoning controls, pinned under the model list (`docs/composer.md` §1): Auto,
 /// and the seven-tick ladder for the next turn. Picking a level leaves the sheet open.
 private struct ReasoningSheetBar: View {
     @Bindable var conversation: ConversationModel
@@ -624,10 +1149,6 @@ private struct ReasoningSheetBar: View {
     @State private var lastLevel: ReasoningEffort = .medium
 
     private static let levels = ReasoningEffort.allCases
-    /// The slider's thumb is a capsule 35 pt wide (measured on iOS 26), so its centre travels
-    /// the track inset by half that at each end; the marks sit under those centres.
-    private static let thumbWidth: CGFloat = 35
-
     private var support: ModelReasoningSupport { conversation.chipReasoningSupport }
     private var isAuto: Bool { conversation.reasoningEffort == nil }
     private var currentLevel: ReasoningEffort { conversation.reasoningEffort ?? lastLevel }
@@ -652,27 +1173,6 @@ private struct ReasoningSheetBar: View {
                 conversation.reasoningEffort = level
             }
         )
-    }
-
-    /// The ladder's seven stops, under the track at the positions the thumb takes: its centre
-    /// stops half a thumb short of each end of the track.
-    private var tickMarks: some View {
-        GeometryReader { proxy in
-            let inset = Self.thumbWidth / 2
-            let span = max(proxy.size.width - inset * 2, 1)
-            ForEach(0..<Self.levels.count, id: \.self) { step in
-                Capsule()
-                    .fill(Theme.tertiaryText)
-                    .frame(width: 2, height: 5)
-                    .position(
-                        x: inset + span * CGFloat(step) / CGFloat(Self.levels.count - 1),
-                        y: 2.5
-                    )
-            }
-        }
-        .frame(height: 5)
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
     }
 
     var body: some View {
@@ -708,7 +1208,7 @@ private struct ReasoningSheetBar: View {
             .disabled(isAuto || !support.isSupported)
             .accessibilityLabel(Text("Reasoning effort"))
             .accessibilityValue(Text(reasoningValue))
-            tickMarks
+            ReasoningTicks(count: Self.levels.count)
             HStack {
                 Text("Off")
                 Spacer()
