@@ -551,21 +551,60 @@ def badge_request(device: dict, count: int) -> dict:
             "expiration": int(time.time() + 3600), "payload": {"aps": {"badge": max(0, min(int(count), 9999))}}}
 
 
+def _activity_payload_size(aps: dict, state: dict) -> int:
+    """Actual serialized byte size of ``{"aps": aps}`` when ``content-state.sealed`` wraps ``state``."""
+    plain = len(json.dumps(state, ensure_ascii=False, separators=(",", ":")).encode())
+    envelope = {"v": 1, "epk": "A" * 44, "box": "A" * (4 * -(-(plain + 28) // 3))}
+    probe = {**aps, "content-state": {"phase": state.get("phase", "working"), "sealed": envelope}}
+    return len(json.dumps({"aps": probe}, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+def fit_activity_state(aps: dict, state: dict) -> dict:
+    """Bounds a Live Activity state so the encrypted APNs payload never exceeds ``MAX_PAYLOAD`` (4096 B)."""
+    fitted = dict(state)
+    if _activity_payload_size(aps, fitted) <= MAX_PAYLOAD:
+        return fitted
+    # Drop optional multi-task preview list first (keeping `other_count`).
+    fitted.pop("others", None)
+    if _activity_payload_size(aps, fitted) <= MAX_PAYLOAD:
+        return fitted
+    # Drop optional recent completed step next.
+    fitted.pop("last_step", None)
+    fitted.pop("last_step_at", None)
+    if _activity_payload_size(aps, fitted) <= MAX_PAYLOAD:
+        return fitted
+    # Trim longest text fields (marked with "…", so a cut command never offers Allow).
+    trimmable = ("command", "question", "result", "step", "title")
+    while _activity_payload_size(aps, fitted) > MAX_PAYLOAD:
+        candidates = [(k, len(fitted[k].encode())) for k in trimmable if isinstance(fitted.get(k), str) and len(fitted[k].encode()) > MIN_TEXT]
+        if not candidates:
+            break
+        key, size = max(candidates, key=lambda item: item[1])
+        fitted[key] = cut(fitted[key], max(MIN_TEXT, size // 2))
+    return fitted
+
+
 def activity_request(device: dict, activity: dict, state: dict, *, event: str = "update", alert: bool = False,
                      dismiss_after: float | None = None) -> dict:
     """A Live Activity update. ``content-state`` carries only the phase in the clear; the rest is sealed
     and the widget opens it with the same device key as the extension."""
     now = int(time.time())
+    stale_date = now + 900
+    if state.get("phase") == "needsYou" and isinstance(state.get("expires_at"), (int, float)) and state["expires_at"] > now:
+        stale_date = min(stale_date, int(state["expires_at"]))
     aps: dict[str, Any] = {
         "timestamp": now, "event": event,
-        "content-state": {"phase": state.get("phase", "working"), "sealed": crypto.seal(device["public_key"], state)},
-        "stale-date": now + 900, "relevance-score": 100 if state.get("phase") == "needsYou" else 50,
+        "stale-date": stale_date, "relevance-score": 100 if state.get("phase") == "needsYou" else 50,
     }
     if alert:
-        aps["alert"] = {"title": KINDS["approval"][3], "body": "Open Hermes to answer."}
+        kind = state.get("request_kind")
+        alert_title = KINDS["question"][3] if kind == "question" else (KINDS["password"][3] if kind == "password" else KINDS["approval"][3])
+        aps["alert"] = {"title": alert_title, "body": "Open Hermes to answer."}
         aps["sound"] = "default"
     if event == "end":
         aps["dismissal-date"] = int(now + (dismiss_after if dismiss_after is not None else 240))
+    fitted = fit_activity_state(aps, state)
+    aps["content-state"] = {"phase": fitted.get("phase", "working"), "sealed": crypto.seal(device["public_key"], fitted)}
     return {"token": activity["token"], "environment": device.get("environment", "production"),
             "topic": f"{device['topic']}.push-type.liveactivity", "push_type": "liveactivity",
             "priority": 10 if alert or event == "end" else 5, "payload": {"aps": aps}}

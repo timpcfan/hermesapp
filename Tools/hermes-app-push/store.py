@@ -94,6 +94,7 @@ def data_dir() -> Path:
 
 def _empty() -> dict:
     return {"version": 1, "devices": {}, "requests": {}, "resolved": [], "presence": {}, "activities": {},
+            "live_tasks": {}, "live_requests": {},
             "installation": {}, "sync": {}, "reads": {"chats": {}, "rooms": {}}, "delivered": {}, "cleared": {},
             "badges": {}, "read_pushes": {}}
 
@@ -336,16 +337,58 @@ class Store:
             return held
         return self.update(change)
 
-    def set_activity(self, device_id: str, record: dict | None) -> None:
-        def change(state: dict) -> None:
+    def set_activity(self, device_id: str, record: dict | None, *, expected_activity_id: str | None = None) -> bool:
+        def change(state: dict) -> bool:
             if record is None:
+                existing = state["activities"].get(device_id)
+                if existing is None:
+                    return False
+                if expected_activity_id and existing.get("activity_id") and existing.get("activity_id") != expected_activity_id:
+                    return False
                 state["activities"].pop(device_id, None)
-            else:
-                state["activities"][device_id] = {**record, "at": time.time()}
-        self.update(change)
+                return True
+            state["activities"][device_id] = {**record, "at": time.time()}
+            return True
+        return self.update(change)
 
     def activities(self) -> dict[str, dict]:
         return self.read()["activities"]
+
+    def upsert_live_task(self, key: str, task: dict) -> None:
+        def change(state: dict) -> None:
+            tasks = state.setdefault("live_tasks", {})
+            existing = tasks.get(key) or {}
+            merged = {**existing, **task, "pid": os.getpid()}
+            if "last_step" not in task and "last_step" in existing and existing.get("started_at") == merged.get("started_at"):
+                merged["last_step"] = existing["last_step"]
+                merged["last_step_at"] = existing.get("last_step_at")
+            if "progress" not in task and "progress" in existing and existing.get("started_at") == merged.get("started_at"):
+                merged["progress"] = existing["progress"]
+            tasks[key] = merged
+            if len(tasks) > 20:
+                oldest = min(tasks, key=lambda k: float(tasks[k].get("updated_at") or 0))
+                tasks.pop(oldest, None)
+        self.update(change)
+
+    def remove_live_task(self, key: str) -> dict | None:
+        def change(state: dict) -> dict | None:
+            removed = state.setdefault("live_tasks", {}).pop(key, None)
+            reqs = state.setdefault("live_requests", {})
+            for rid in [rid for rid, r in reqs.items() if r.get("task_key") == key]:
+                reqs.pop(rid, None)
+            return removed
+        return self.update(change)
+
+    def upsert_live_request(self, request_id: str, entry: dict) -> None:
+        def change(state: dict) -> None:
+            state.setdefault("live_requests", {})[request_id] = {**entry, "pid": os.getpid()}
+        self.update(change)
+
+    def remove_live_requests(self, request_ids: list[str]) -> list[str]:
+        def change(state: dict) -> list[str]:
+            reqs = state.setdefault("live_requests", {})
+            return [rid for rid in request_ids if reqs.pop(rid, None) is not None]
+        return self.update(change)
 
     # -- reading (docs/notifications.md §2, Reading and Badge) --------------------------------------------
 
@@ -589,13 +632,34 @@ def _keep_newest(times: dict, limit: int, since: float | None = None) -> None:
 
 def _expire(state: dict) -> list[str]:
     """Forget the requests nobody can answer any more (a hook that never fired its close must not pin the
-    badge, #86); returns their ids."""
+    badge, #86), and prune stale Live Activity tasks/requests; returns expired request ids."""
     now = time.time()
     requests = state["requests"] if isinstance(state.get("requests"), dict) else state.setdefault("requests", {})
     gone = [rid for rid, request in requests.items() if not _answerable(request, now)]
     for rid in gone:
         requests.pop(rid, None)
+    live_reqs = state.get("live_requests")
+    if isinstance(live_reqs, dict):
+        for rid in [rid for rid, req in live_reqs.items() if not _answerable(req, now)
+                    or (isinstance(req.get("expires_at"), (int, float)) and req["expires_at"] <= now)]:
+            live_reqs.pop(rid, None)
+    live_tasks = state.get("live_tasks")
+    if isinstance(live_tasks, dict):
+        for key in [k for k, t in live_tasks.items() if not _live_task_alive(t, now)]:
+            live_tasks.pop(key, None)
     return gone
+
+
+def _live_task_alive(task: Any, now: float) -> bool:
+    if not isinstance(task, dict):
+        return False
+    updated = task.get("updated_at")
+    if isinstance(updated, (int, float)) and now - updated > 2 * 3600:
+        return False
+    pid = task.get("pid")
+    if isinstance(pid, int) and not _alive(pid):
+        return False
+    return True
 
 
 def _answerable(request: Any, now: float) -> bool:

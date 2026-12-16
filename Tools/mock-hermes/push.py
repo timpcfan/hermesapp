@@ -302,13 +302,30 @@ def _id_sets(value):
 
 
 def cmd_activity(args):
+    device_id = args["device_id"]
+    action = str(args.get("action") or "").strip().lower()
+    protocol = 2 if args.get("protocol") == 2 else 1
+    activity_id = str(args.get("activity_id") or "")[:80]
     with LOCK:
         if args.get("token"):
-            STATE["activities"][args["device_id"]] = {"token": args["token"], "session": args.get("session_id", ""),
-                                                      "activity_id": args.get("activity_id", "")}
-            log(f"Live Activity token for {args.get('session_id')}")
+            session = str(args.get("focus_session_id") or args.get("session_id") or "")
+            profile = str(args.get("focus_profile") or args.get("profile") or "")
+            STATE["activities"][device_id] = {
+                "token": args["token"], "session": session, "activity_id": activity_id,
+                "protocol": protocol, "focus_session": session, "focus_profile": profile,
+            }
+            log(f"Live Activity token (v{protocol}) for {session}")
+        elif action == "focus" and protocol >= 2:
+            existing = STATE["activities"].get(device_id)
+            if existing and (not activity_id or existing.get("activity_id") == activity_id):
+                session = str(args.get("focus_session_id") or args.get("session_id") or "")
+                profile = str(args.get("focus_profile") or args.get("profile") or "")
+                existing.update(session=session, focus_session=session, focus_profile=profile, protocol=2)
+                log(f"Live Activity focus -> {session}")
         else:
-            STATE["activities"].pop(args["device_id"], None)
+            existing = STATE["activities"].get(device_id)
+            if existing and (not activity_id or existing.get("activity_id") == activity_id):
+                STATE["activities"].pop(device_id, None)
     return {"ok": True}
 
 

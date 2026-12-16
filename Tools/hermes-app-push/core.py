@@ -17,12 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import crypto, hostinfo, notices
+from . import crypto, hostinfo, live_activity, notices
 from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.4.10"
+VERSION = "1.5.0"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -241,17 +241,48 @@ class Push:
             self.relay.enqueue(Delivery(device_id, request, on_done=self._done(device_id)))
 
     def activity(self, args: dict) -> dict:
-        """The app started (``token``) or ended (no token) a Live Activity for a chat."""
+        """The app started (``token``), updated focus (``action: "focus"``) or ended (no token) a Live Activity.
+
+        Protocol v1 clients omit ``protocol`` and receive updates only for their registered ``session_id``.
+        Protocol v2 clients pass ``protocol: 2`` with ``focus_session_id``/``focus_profile`` and receive
+        gateway-wide multi-task updates with temporary priority overrides for waiting requests."""
         device_id = _require(args, "device_id", _DEVICE)
+        action = str(args.get("action") or "").strip().lower()
+        protocol = live_activity.PROTOCOL_V2 if args.get("protocol") == live_activity.PROTOCOL_V2 else live_activity.PROTOCOL_V1
+        activity_id = str(args.get("activity_id") or "")[:80]
         token = args.get("token")
         if token:
             if not _TOKEN.match(str(token)):
                 raise PushError("token must be hex")
-            session = str(args.get("session_id") or "")
-            self.store.set_activity(device_id, {"token": str(token).lower(), "session": session,
-                                                "activity_id": str(args.get("activity_id") or "")[:80]})
+            session = str(args.get("focus_session_id") or args.get("session_id") or "")[:120]
+            profile = live_activity.normalize_profile(args.get("focus_profile") or args.get("profile") or "")
+            existing = self.store.activities().get(device_id) or {}
+            same_activity = bool(activity_id and existing.get("activity_id") == activity_id)
+            record = {
+                "token": str(token).lower(),
+                "session": session,
+                "activity_id": activity_id,
+                "protocol": protocol,
+                "focus_session": session,
+                "focus_profile": profile,
+                "revision": int(existing.get("revision") or 0) if same_activity else 0,
+            }
+            self.store.set_activity(device_id, record)
+            if protocol >= live_activity.PROTOCOL_V2 and action == "focus":
+                self._dispatch_activity(changed_session=session, changed_profile=profile,
+                                        force=True, only_device=device_id)
+        elif action == "focus" and protocol >= live_activity.PROTOCOL_V2:
+            session = str(args.get("focus_session_id") or args.get("session_id") or "")[:120]
+            profile = live_activity.normalize_profile(args.get("focus_profile") or args.get("profile") or "")
+            existing = self.store.activities().get(device_id)
+            if existing and (not activity_id or existing.get("activity_id") == activity_id):
+                updated = {**existing, "session": session, "focus_session": session, "focus_profile": profile,
+                           "protocol": live_activity.PROTOCOL_V2}
+                self.store.set_activity(device_id, updated)
+                self._dispatch_activity(changed_session=session, changed_profile=profile,
+                                        force=True, only_device=device_id)
         else:
-            self.store.set_activity(device_id, None)
+            self.store.set_activity(device_id, None, expected_activity_id=activity_id or None)
         return {"ok": True}
 
     def status(self, args: dict) -> dict:
@@ -463,26 +494,66 @@ class Push:
 
     def _activity(self, session_key: str, state: dict, *, event: str = "update", alert: bool = False,
                   force: bool = False) -> None:
+        """Legacy helper kept for callers passing a direct single-session state."""
         if not session_key:
             return
         self._activity_state[session_key] = state
+        prof = live_activity.normalize_profile(_profile())
+        self._dispatch_activity(changed_session=session_key, changed_profile=prof, v1_state=state,
+                                event=event, alert=alert, force=force)
+
+    def _dispatch_activity(self, *, changed_session: str, changed_profile: str, v1_state: dict | None = None,
+                           terminal: dict | None = None, event: str = "update", alert: bool = False,
+                           force: bool = False, only_device: str | None = None) -> None:
         stored = self.store.read()
-        for device_id, activity in stored["activities"].items():
-            if activity.get("session") != session_key:
+        gateway = self.gateway_name()
+        tasks = stored.get("live_tasks") or {}
+        requests = stored.get("live_requests") or {}
+        for device_id, activity in list(stored["activities"].items()):
+            if only_device and device_id != only_device:
                 continue
             device = stored["devices"].get(device_id)
             if not device or not {**DEFAULT_PREFERENCES, **device.get("preferences", {})}["live_activity"]:
                 continue
             key = activity.get("activity_id") or device_id
             now = time.time()
-            if not force and now - self._activity_sent.get(key, 0) < ACTIVITY_MIN_INTERVAL:
+            protocol = int(activity.get("protocol") or live_activity.PROTOCOL_V1)
+
+            if protocol < live_activity.PROTOCOL_V2:
+                # Strict legacy v1 isolation: never send another session's state or override.
+                if not changed_session or activity.get("session") != changed_session or not v1_state:
+                    continue
+                if not force and now - self._activity_sent.get(key, 0) < ACTIVITY_MIN_INTERVAL:
+                    continue
+                self._activity_sent[key] = now
+                payload_state = live_activity.build_v1_state(v1_state, gateway)
+                request = notices.activity_request(device, activity, payload_state, event=event, alert=alert)
+                self.relay.enqueue(Delivery(device_id, request))
+                if event == "end":
+                    self.store.set_activity(device_id, None, expected_activity_id=activity.get("activity_id") or None)
+                continue
+
+            snap, snap_event, updated_focus = live_activity.build_device_snapshot(
+                activity=activity, tasks=tasks, requests=requests, gateway_name=gateway,
+                now=now, terminal=terminal if event == "end" else None,
+            )
+            if snap is None:
+                continue
+            urgent_or_end = snap_event == "end" or snap.get("phase") == "needsYou"
+            if not force and not urgent_or_end and now - self._activity_sent.get(key, 0) < ACTIVITY_MIN_INTERVAL:
                 continue
             self._activity_sent[key] = now
-            request = notices.activity_request(device, activity, {**state, "gateway": self.gateway_name()},
-                                               event=event, alert=alert)
+            send_alert = bool(alert and snap.get("phase") == "needsYou")
+            request = notices.activity_request(device, activity, snap, event=snap_event, alert=send_alert)
             self.relay.enqueue(Delivery(device_id, request))
-            if event == "end":
-                self.store.set_activity(device_id, None)
+            if snap_event == "end":
+                self.store.set_activity(device_id, None, expected_activity_id=activity.get("activity_id") or None)
+            else:
+                next_record = {**activity, "revision": snap.get("revision", int(activity.get("revision") or 0) + 1)}
+                if updated_focus is not None:
+                    next_record["focus_profile"], next_record["focus_session"] = updated_focus
+                    next_record["session"] = updated_focus[1]
+                self.store.set_activity(device_id, next_record)
 
     # -- hooks ---------------------------------------------------------------------------------------
 
@@ -494,13 +565,23 @@ class Push:
         reports = not parent_session_id and str(platform or "").lower() in NOTIFY_PLATFORMS
         watching = {device_id for device_id, entry in self.store.read()["presence"].items()
                     if entry.get("state") == "foreground" and entry.get("session") == session_id}
+        now = time.time()
+        prof = live_activity.normalize_profile(_profile())
         with self._lock:
-            self._turns[turn_id] = {"session": session_id, "start": time.time(), "text": "", "reports": reports,
-                                    "watching": watching, "profile": _profile(), "origin": _origin(user_message)}
+            self._turns[turn_id] = {"session": session_id, "start": now, "text": "", "reports": reports,
+                                    "watching": watching, "profile": prof, "origin": _origin(user_message)}
             self._active_sessions[session_id] = self._active_sessions.get(session_id, 0) + 1
-        if reports:
-            self._activity(session_id, {"phase": "working", "step": "Thinking", "started_at": time.time(),
-                                        "title": self.chat_title(session_id)})
+        if reports and session_id:
+            title = self.chat_title(session_id)
+            bot = _profile_title(prof) if prof else ""
+            tkey = live_activity.task_key(prof, session_id)
+            self.store.upsert_live_task(tkey, {
+                "session_id": session_id, "profile": prof, "bot": bot, "title": title,
+                "step": "Thinking", "short_action": "Thinking", "started_at": now, "updated_at": now,
+            })
+            v1_state = {"phase": "working", "step": "Thinking", "started_at": now, "title": title}
+            self._activity_state[session_id] = v1_state
+            self._dispatch_activity(changed_session=session_id, changed_profile=prof, v1_state=v1_state)
 
     def on_post_llm_call(self, turn_id: str = "", assistant_response: Any = "", **_: Any) -> None:
         with self._lock:
@@ -523,19 +604,31 @@ class Push:
         self._close_waits((turn or {}).get("session") or session_id)
         if not turn or not turn.get("reports", True):
             return
-        seconds = time.time() - turn["start"]
+        now = time.time()
+        seconds = now - turn["start"]
         session = turn["session"] or session_id
+        prof = live_activity.normalize_profile(turn.get("profile") or _profile())
+        bot = _profile_title(prof) if prof else ""
         chat = self.chat_title(session)
         # A reply that is Hermes' silence marker ("[SILENT]", "NO_REPLY") is the agent deciding to say
         # nothing: Hermes delivers nothing for it, and the app hides it in the chat.
         silent = completed and _is_silence(turn["text"], routine=turn.get("origin") == "routine")
         if silent:
             result = "Nothing to report."
+        elif completed:
+            raw_line = notices.first_lines(turn["text"], 1, 120)
+            result = live_activity.sanitize_summary(raw_line, 120) or "Done."
         else:
-            result = notices.first_lines(turn["text"], 1, 120) if completed else ("Stopped." if interrupted else
-                                                                                  "Didn't finish.")
-        self._activity(session, {"phase": "done", "result": result, "title": chat, "started_at": turn["start"],
-                                 "ended_at": time.time(), "ok": bool(completed)}, event="end", force=True)
+            result = "Stopped." if interrupted else "Didn't finish."
+        tkey = live_activity.task_key(prof, session)
+        self.store.remove_live_task(tkey)
+        self._activity_state.pop(session, None)
+        v1_state = {"phase": "done", "result": result, "title": chat, "started_at": turn["start"],
+                    "ended_at": now, "ok": bool(completed)}
+        terminal = {"session_id": session, "profile": prof, "bot": bot, "title": chat,
+                    "started_at": turn["start"], "ended_at": now, "ok": bool(completed), "result": result}
+        self._dispatch_activity(changed_session=session, changed_profile=prof, v1_state=v1_state,
+                                terminal=terminal, event="end", force=True)
         requests = notices.widget_requests(turn["text"]) if completed and not silent else []
         if requests:
             # A reply that asks something with a widget notifies like an approval, whatever its length.
@@ -644,13 +737,36 @@ class Push:
             self.withdraw(closed)
         if tool_name == "clarify" and isinstance(args.get("questions"), list):
             self._clarify[session_id] = [q for q in args["questions"] if isinstance(q, dict)]
-        state = dict(self._activity_state.get(session_id) or {"started_at": time.time(),
-                                                              "title": self.chat_title(session_id)})
-        state.update({"phase": "working", "step": _step(tool_name, args)})
-        progress = _plan_progress(tool_name, args)
+        if not session_id:
+            return
+        now = time.time()
+        prof = live_activity.normalize_profile(_profile())
+        bot = _profile_title(prof) if prof else ""
+        tkey = live_activity.task_key(prof, session_id)
+        title = self.chat_title(session_id)
+        step, short_action = live_activity.tool_step(tool_name)
+        progress = live_activity.plan_progress(tool_name, args)
+
+        existing_task = (self.store.read().get("live_tasks") or {}).get(tkey) or {}
+        started_at = existing_task.get("started_at") or (self._activity_state.get(session_id) or {}).get("started_at") or now
+        task_update: dict[str, Any] = {
+            "session_id": session_id, "profile": prof, "bot": bot, "title": title or existing_task.get("title") or "",
+            "step": step, "short_action": short_action, "started_at": started_at, "updated_at": now,
+        }
         if progress:
-            state["progress"] = progress
-        self._activity(session_id, state)
+            task_update["progress"] = progress
+            prev_done = int((existing_task.get("progress") or {}).get("done") or 0)
+            if progress["done"] > prev_done and progress["total"] > 0:
+                task_update["last_step"] = f"Completed step {progress['done']} of {progress['total']}"
+                task_update["last_step_at"] = now
+        self.store.upsert_live_task(tkey, task_update)
+
+        v1_state = dict(self._activity_state.get(session_id) or {"started_at": started_at, "title": title})
+        v1_state.update({"phase": "working", "step": step})
+        if progress:
+            v1_state["progress"] = progress
+        self._activity_state[session_id] = v1_state
+        self._dispatch_activity(changed_session=session_id, changed_profile=prof, v1_state=v1_state)
 
     def on_pre_approval_request(self, session_key: str = "", command: str = "", description: str = "",
                                 pattern_keys: Any = None, surface: str = "", coalesced: bool = False,
@@ -664,8 +780,9 @@ class Push:
         request_id = str((entry or {}).get("request_id") or extra.get("request_id") or "")
         if not request_id:
             return
+        now = time.time()
         timeout = _config_number("approvals.timeout", 300)
-        expires_at = time.time() + timeout if timeout > 0 else None
+        expires_at = now + timeout if timeout > 0 else None
         choices = ["once", "deny"]
         if (entry or {}).get("allow_session", True) is not False:
             choices.insert(1, "session")
@@ -675,6 +792,8 @@ class Push:
         # id for an API server run. The chat itself is the agent's ``session_id`` when the hook carries it.
         chat_session = str(extra.get("session_id") or "") or session_key
         chat = self.chat_title(chat_session)
+        prof = live_activity.normalize_profile(_profile())
+        bot = _profile_title(prof) if prof else ""
         notice = notices.approval(request_id=request_id, session_id=chat_session, chat=chat,
                                   gateway_name=self.gateway_name(), command=command, description=description,
                                   choices=choices, expires_at=expires_at,
@@ -689,11 +808,20 @@ class Push:
         self.deliver(notice)
         # A flagged command's or a card fill's Live Activity carries no request id, so it shows no Allow on
         # the Lock Screen.
-        open_only = notices.opens_only(notice)
-        self._activity(chat_session, {**(self._activity_state.get(chat_session) or {}), "phase": "needsYou",
-                                      "command": notice.extra["command"], "request_id": None if open_only else request_id,
-                                      "expires_at": expires_at, "title": chat, "answer": answer},
-                       alert=True, force=True)
+        open_only = notices.opens_only(notice) or (answer is None)
+        tkey = live_activity.task_key(prof, chat_session)
+        self.store.upsert_live_request(request_id, {
+            "request_id": request_id, "task_key": tkey, "session_id": chat_session, "profile": prof, "bot": bot,
+            "title": chat, "kind": "approval", "command": notice.extra["command"], "expires_at": expires_at,
+            "opened_at": now, "open_only": open_only, "smart_denied": bool(notice.extra.get("smart_denied")),
+            "surface": surface, "answerable": answer is not None, "answer": answer,
+        })
+        v1_state = {**(self._activity_state.get(chat_session) or {}), "phase": "needsYou",
+                    "command": notice.extra["command"], "request_id": None if open_only else request_id,
+                    "expires_at": expires_at, "title": chat, "answer": answer}
+        self._activity_state[chat_session] = v1_state
+        self._dispatch_activity(changed_session=chat_session, changed_profile=prof, v1_state=v1_state,
+                                alert=True, force=True)
 
     def on_post_approval_response(self, session_key: str = "", session_id: str = "", **_: Any) -> None:
         tracked = [rid for rid, r in self.store.open_requests().items()
@@ -703,23 +831,39 @@ class Push:
         pending = {str(e.get("request_id")) for e in _gateway_approvals(session_key)}
         done = [rid for rid in tracked if rid not in pending]
         closed, _remaining = self.store.close_requests(done)
+        self.store.remove_live_requests(closed)
         self.withdraw(closed)
         chat_session = session_id or session_key
+        prof = live_activity.normalize_profile(_profile())
+        tkey = live_activity.task_key(prof, chat_session)
+        now = time.time()
+        v1_state = None
         if chat_session in self._active_sessions:
-            state = {**(self._activity_state.get(chat_session) or {}), "phase": "working", "step": "Continuing"}
+            if closed:
+                self.store.upsert_live_task(tkey, {
+                    "session_id": chat_session, "profile": prof, "step": "Continuing",
+                    "short_action": "Continuing", "last_step": "Approval handled", "last_step_at": now,
+                    "updated_at": now,
+                })
+            v1_state = {**(self._activity_state.get(chat_session) or {}), "phase": "working", "step": "Continuing"}
             for key in ("command", "request_id", "answer"):
-                state.pop(key, None)
-            self._activity(chat_session, state, force=True)
+                v1_state.pop(key, None)
+            self._activity_state[chat_session] = v1_state
+        if closed or v1_state is not None:
+            self._dispatch_activity(changed_session=chat_session, changed_profile=prof, v1_state=v1_state, force=True)
 
     def on_human_input_request(self, kind: str = "", request_id: str = "", session_id: str = "",
                                session_key: str = "", prompt: str = "", **_: Any) -> None:
         if kind == "approval" or not request_id:
             return
+        now = time.time()
         session = session_key or session_id
         chat = self.chat_title(session)
+        prof = live_activity.normalize_profile(_profile())
+        bot = _profile_title(prof) if prof else ""
         if kind == "clarify":
             timeout = _config_number("agent.clarify_timeout", 3600)
-            expires_at = time.time() + timeout if timeout > 0 else None
+            expires_at = now + timeout if timeout > 0 else None
             questions = self._clarify.pop(session, None) or [{"question": line} for line in prompt.splitlines()
                                                             if line.strip()]
             notice = notices.question(request_id=request_id, session_id=session, chat=chat,
@@ -730,28 +874,50 @@ class Push:
                 notice.extra["answer"] = {"via": "socket", "session_id": session}
             _tag_profile(notice)
             step = notice.body
+            req_kind = "question"
         else:  # a password or other value prompt: never the value, only what it's for
-            expires_at = time.time() + (120 if kind == "sudo" else 300)
+            expires_at = now + (120 if kind == "sudo" else 300)
             notice = notices.password(request_id=request_id, session_id=session, chat=chat,
                                       gateway_name=self.gateway_name(), what=prompt if kind == "sudo" else "",
                                       expires_at=expires_at)
             step = "Needs a password"
+            req_kind = "password"
         self.store.open_request(request_id, {"kind": notice.kind, "session": session, "expires_at": expires_at})
         self.deliver(notice)
-        self._activity(session, {**(self._activity_state.get(session) or {}), "phase": "needsYou",
-                                 "question": step, "request_id": request_id, "title": chat}, alert=True, force=True)
+        tkey = live_activity.task_key(prof, session)
+        self.store.upsert_live_request(request_id, {
+            "request_id": request_id, "task_key": tkey, "session_id": session, "profile": prof, "bot": bot,
+            "title": chat, "kind": req_kind, "question": step, "expires_at": expires_at,
+            "opened_at": now, "open_only": True, "answerable": False, "answer": notice.extra.get("answer"),
+        })
+        v1_state = {**(self._activity_state.get(session) or {}), "phase": "needsYou",
+                    "question": step, "request_id": request_id, "expires_at": expires_at, "title": chat}
+        self._activity_state[session] = v1_state
+        self._dispatch_activity(changed_session=session, changed_profile=prof, v1_state=v1_state,
+                                alert=True, force=True)
 
     def on_human_input_resolved(self, kind: str = "", request_id: str = "", session_id: str = "",
                                 session_key: str = "", **_: Any) -> None:
         if kind == "approval" or not request_id:
             return
         closed, _remaining = self.store.close_requests([request_id])
+        self.store.remove_live_requests([request_id])
         self.withdraw(closed)
         session = session_key or session_id
+        prof = live_activity.normalize_profile(_profile())
+        tkey = live_activity.task_key(prof, session)
+        now = time.time()
+        v1_state = None
         if session in self._active_sessions:
-            state = {**(self._activity_state.get(session) or {}), "phase": "working", "step": "Continuing"}
-            state.pop("question", None)
-            self._activity(session, state, force=True)
+            self.store.upsert_live_task(tkey, {
+                "session_id": session, "profile": prof, "step": "Continuing",
+                "short_action": "Continuing", "last_step": "Input received", "last_step_at": now,
+                "updated_at": now,
+            })
+            v1_state = {**(self._activity_state.get(session) or {}), "phase": "working", "step": "Continuing"}
+            v1_state.pop("question", None)
+            self._activity_state[session] = v1_state
+        self._dispatch_activity(changed_session=session, changed_profile=prof, v1_state=v1_state, force=True)
 
     def on_room_member_activity(self, room_id: str = "", member_id: str = "", turn_id: str = "", kind: str = "",
                                 payload: Any = None, **_: Any) -> None:
