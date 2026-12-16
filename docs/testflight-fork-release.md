@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-16: 版本 `1.0`，构建号 `2612161335`，commit `f48dd02997aa74b8b1d35851afa1dbc984244f7f`，Delivery `d6ec99ec-0da2-49f2-905f-7edd44cda950`（修复后台通知合并时聊天进度停止更新、追问被排到下一轮的问题）
+
 - 2026-12-16: 版本 `1.0`，构建号 `2612151536`，commit `9161215206a1e14a945d85efe1d0f2d9c5fb3ce4`，Delivery `56206d84-3c31-4498-9f5e-d00bb88ca779`（优化划词评价的原文层级和输入区域，支持仅引用原文。）
 
 - 2026-12-15: 版本 `1.0`，构建号 `2612151225`，commit `0e64f3d9732a1a82ba1b82ed980b96755090b528`，Delivery `5f8ab521-3cb6-4cd2-879b-e9a3b551519e`（后台任务批量完成时显示可展开摘要，保留失败详情）
