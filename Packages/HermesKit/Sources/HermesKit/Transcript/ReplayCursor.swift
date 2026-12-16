@@ -75,6 +75,15 @@ public enum EventIntake: Sendable, Equatable {
 
     public static func decide(catchingUp: Bool, event: GatewayEvent, cursor: inout ReplayCursor) -> EventIntake {
         if catchingUp { return .buffer }
-        return cursor.admit(event) ? .apply : .drop
+        guard cursor.admit(event) else { return .drop }
+        // Folding queued notifications cancels the old admission without starting an execution.
+        // Consume its sequence, but don't let its receipt settle the turn running ahead of it.
+        if event.type == "message.complete", event.executionGeneration == nil,
+           event.payload["outcome"]?.stringValue == "cancelled",
+           let admission = event.payload["admission_id"]?.stringValue, !admission.isEmpty,
+           event.payload["status"]?.stringValue == nil {
+            return .drop
+        }
+        return .apply
     }
 }

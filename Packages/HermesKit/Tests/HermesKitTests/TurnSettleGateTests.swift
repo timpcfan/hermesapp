@@ -4,6 +4,53 @@ import Testing
 
 @Suite("When a turn is over")
 struct TurnSettleGateTests {
+    /// Folding background notifications cancels an unstarted admission while the same turn keeps running.
+    @Test(arguments: [false, true])
+    func cancellingQueuedWorkKeepsTheLiveTurnOpen(replayed: Bool) throws {
+        let frame = try #require(JSONValue.parse(#"""
+        {"type":"message.complete","session_id":"s","seq":12,"authority_epoch":1,"admission_id":"queued",
+         "payload":{"admission_id":"queued","outcome":"cancelled","text":"","content":""}}
+        """#))
+        var cursor = ReplayCursor(seq: 11)
+        var live = LiveTurn(id: "active", sessionID: "s")
+        let event: GatewayEvent
+        if replayed {
+            let replay = try #require(EventReplay(.object(["events": .array([frame])]), runtime: "s"))
+            event = try #require(replay.events.first)
+        } else {
+            event = GatewayEvent(params: frame)
+        }
+        let decision = EventIntake.decide(catchingUp: false, event: event, cursor: &cursor)
+        if decision == .apply {
+            for item in GatewayTurnDecoder.decode(event) { live.apply(item, now: .now) }
+        }
+        #expect(decision == .drop)
+        #expect(cursor.seq == 12)
+        #expect(!live.isFinished)
+
+        let next = GatewayEvent(type: "message.delta", sessionID: "s", seq: 13,
+                                payload: .object(["text": .string("still working")]), executionGeneration: 2)
+        #expect(EventIntake.decide(catchingUp: false, event: next, cursor: &cursor) == .apply)
+        for item in GatewayTurnDecoder.decode(next) { live.apply(item, now: .now) }
+        #expect(live.pendingText == "still working")
+    }
+
+    @Test func executionAndLegacyCompletionsStillReachTheTurn() {
+        var cursor = ReplayCursor()
+        let cancelled: [String: JSONValue] = ["admission_id": .string("active"), "outcome": .string("cancelled")]
+        var interrupted = cancelled
+        interrupted["status"] = .string("interrupted")
+        let frames = [
+            GatewayEvent(type: "message.complete", sessionID: "s", seq: 1, payload: .object(cancelled), executionGeneration: 2),
+            GatewayEvent(type: "message.complete", sessionID: "s", seq: 2, payload: .object(interrupted)),
+            GatewayEvent(type: "message.complete", sessionID: "s", seq: 3, payload: .object(["text": .string("done")])),
+        ]
+        for frame in frames {
+            #expect(EventIntake.decide(catchingUp: false, event: frame, cursor: &cursor) == .apply)
+            #expect(EventIntake.decide(catchingUp: false, event: frame, cursor: &cursor) == .drop)
+        }
+    }
+
     private func idle() -> GatewayEvent {
         GatewayEvent(type: "session.info", sessionID: "s", seq: nil, payload: .object(["running": .bool(false), "model": .string("claude")]))
     }
