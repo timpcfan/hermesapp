@@ -378,3 +378,117 @@ def test_expiry_pruning_throttling_and_preference_switch(env):
                    "activity_id": "act-on", "protocol": 2})
     clean = _open_activity(crypto, key_on, relay.live_for("dev-on")[-1])
     assert clean["phase"] == "working" and clean["other_count"] == 0 and clean["pending_count"] == 0
+
+
+def test_dispatch_activity_atomic_prevents_focus_token_overwrite_and_resurrection(env):
+    """Concurrent focus switch, token rotation, or activity end must never be clobbered or resurrected."""
+    mods, _state, push, relay = env
+    crypto = mods["crypto"]
+    key, _ = _register_device(push, "race")
+    tok1 = os.urandom(36).hex()
+    tok2 = os.urandom(36).hex()
+
+    push.activity({"device_id": "dev-race", "token": tok1, "session_id": "sess_a",
+                   "focus_session_id": "sess_a", "activity_id": "act-1", "protocol": 2})
+    push.on_pre_llm_call(session_id="sess_a", turn_id="t_a")
+    push.on_pre_llm_call(session_id="sess_b", turn_id="t_b")
+
+    # Simulate a concurrent focus switch & token rotation happening right before _dispatch_activity
+    # enters its store lock: the dispatch must read the latest locked focus/token and preserve both!
+    orig_update = push.store.update
+    injected = {"done": False}
+
+    def racing_update(fn):
+        if not injected["done"] and fn.__name__ == "prepare":
+            injected["done"] = True
+            # Concurrent writer switches focus to sess_b and rotates token to tok2.
+            orig_update(lambda d: d["activities"]["dev-race"].update(
+                {"focus_session": "sess_b", "session": "sess_b", "token": tok2}
+            ))
+        return orig_update(fn)
+
+    push.store.update = racing_update
+    push._activity_sent.clear()
+    push._dispatch_activity(changed_session="sess_a", changed_profile="", force=True)
+    push.store.update = orig_update
+
+    stored = push.store.activities()["dev-race"]
+    assert stored["focus_session"] == "sess_b"
+    assert stored["token"] == tok2
+    latest_req = relay.live_for("dev-race")[-1]
+    assert latest_req["token"] == tok2
+    opened = _open_activity(crypto, key, latest_req)
+    assert opened["session_id"] == "sess_b" and opened["focus_session_id"] == "sess_b"
+
+    # Simulate concurrent activity end right before _dispatch_activity runs: must NOT resurrect!
+    injected_end = {"done": False}
+
+    def racing_end_update(fn):
+        if not injected_end["done"] and fn.__name__ == "prepare":
+            injected_end["done"] = True
+            orig_update(lambda d: d["activities"].pop("dev-race", None))
+        return orig_update(fn)
+
+    before_count = len(relay.live_for("dev-race"))
+    push.store.update = racing_end_update
+    push._dispatch_activity(changed_session="sess_a", changed_profile="", force=True)
+    push.store.update = orig_update
+
+    assert "dev-race" not in push.store.activities()
+    assert len(relay.live_for("dev-race")) == before_count
+
+    # Focus command on an already-ended activity must NOT resurrect it either.
+    push.activity({"device_id": "dev-race", "action": "focus", "focus_session_id": "sess_a",
+                   "activity_id": "act-1", "protocol": 2})
+    assert "dev-race" not in push.store.activities()
+
+
+def test_pre_tool_call_never_admits_untracked_subagents_or_resurrects_finished_tasks(env):
+    """Subagent, messaging-platform, untracked, and post-end tool calls must never enter live_tasks."""
+    mods, _state, push, relay = env
+    crypto = mods["crypto"]
+    key, _ = _register_device(push, "sub")
+    tok = os.urandom(36).hex()
+
+    push.activity({"device_id": "dev-sub", "token": tok, "session_id": "parent_s",
+                   "focus_session_id": "parent_s", "activity_id": "act-sub", "protocol": 2})
+    push.on_pre_llm_call(session_id="parent_s", turn_id="t_parent")
+
+    # 1. Subagent turn (parent_session_id set) and Telegram turn (non-notify platform) start and call tools.
+    push.on_pre_llm_call(session_id="sub_child", turn_id="t_sub", parent_session_id="parent_s")
+    push.on_pre_tool_call(tool_name="read_file", args={}, session_id="sub_child")
+
+    push.on_pre_llm_call(session_id="tg_chat", turn_id="t_tg", platform="telegram")
+    push.on_pre_tool_call(tool_name="web_search", args={}, session_id="tg_chat")
+
+    # 2. Completely untracked session calls a tool without pre_llm_call.
+    push.on_pre_tool_call(tool_name="terminal", args={"command": "ls"}, session_id="ghost_sess")
+
+    live_tasks = push.store.read()["live_tasks"]
+    assert list(live_tasks.keys()) == [mods["live_activity"].task_key("", "parent_s")]
+
+    # Ending the parent turn must actually END the Live Activity (no phantom subagent keeping it alive!).
+    push.on_session_end(session_id="parent_s", turn_id="t_parent", completed=True)
+    assert relay.live_for("dev-sub")[-1]["payload"]["aps"]["event"] == "end"
+    assert push.store.read()["live_tasks"] == {}
+    assert "dev-sub" not in push.store.activities()
+
+    # 3. Late tool call after parent_s ended must NOT resurrect parent_s in live_tasks!
+    push.on_pre_tool_call(tool_name="read_file", args={}, session_id="parent_s")
+    assert push.store.read()["live_tasks"] == {}
+
+    # 4. Cross-profile identical request_id in live_requests stays strictly isolated on resolution.
+    t_home = mods["live_activity"].task_key("", "same_s")
+    t_ops = mods["live_activity"].task_key("ops", "same_s")
+    push.store.upsert_live_request(mods["live_activity"].request_key(t_home, "req_dup"), {
+        "request_id": "req_dup", "task_key": t_home, "session_id": "same_s", "profile": "",
+        "kind": "approval", "command": "pwd", "opened_at": time.time(),
+    })
+    push.store.upsert_live_request(mods["live_activity"].request_key(t_ops, "req_dup"), {
+        "request_id": "req_dup", "task_key": t_ops, "session_id": "same_s", "profile": "ops",
+        "kind": "approval", "command": "ls", "opened_at": time.time(),
+    })
+    push.store.remove_live_requests(["req_dup"], task_key=t_ops)
+    remaining = push.store.read()["live_requests"]
+    assert mods["live_activity"].request_key(t_ops, "req_dup") not in remaining
+    assert mods["live_activity"].request_key(t_home, "req_dup") in remaining

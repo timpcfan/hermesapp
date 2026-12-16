@@ -354,10 +354,13 @@ class Store:
     def activities(self) -> dict[str, dict]:
         return self.read()["activities"]
 
-    def upsert_live_task(self, key: str, task: dict) -> None:
-        def change(state: dict) -> None:
+    def upsert_live_task(self, key: str, task: dict, *, only_if_exists: bool = False) -> bool:
+        def change(state: dict) -> bool:
             tasks = state.setdefault("live_tasks", {})
-            existing = tasks.get(key) or {}
+            existing = tasks.get(key)
+            if only_if_exists and existing is None:
+                return False
+            existing = existing or {}
             merged = {**existing, **task, "pid": os.getpid()}
             if "last_step" not in task and "last_step" in existing and existing.get("started_at") == merged.get("started_at"):
                 merged["last_step"] = existing["last_step"]
@@ -368,7 +371,8 @@ class Store:
             if len(tasks) > 20:
                 oldest = min(tasks, key=lambda k: float(tasks[k].get("updated_at") or 0))
                 tasks.pop(oldest, None)
-        self.update(change)
+            return True
+        return self.update(change)
 
     def remove_live_task(self, key: str) -> dict | None:
         def change(state: dict) -> dict | None:
@@ -379,15 +383,30 @@ class Store:
             return removed
         return self.update(change)
 
-    def upsert_live_request(self, request_id: str, entry: dict) -> None:
+    def upsert_live_request(self, key: str, entry: dict) -> None:
         def change(state: dict) -> None:
-            state.setdefault("live_requests", {})[request_id] = {**entry, "pid": os.getpid()}
+            state.setdefault("live_requests", {})[key] = {**entry, "pid": os.getpid()}
         self.update(change)
 
-    def remove_live_requests(self, request_ids: list[str]) -> list[str]:
+    def remove_live_requests(self, request_ids: list[str], *, task_key: str | None = None) -> list[str]:
+        wanted = {rid for rid in request_ids if rid}
+        if not wanted:
+            return []
+
         def change(state: dict) -> list[str]:
             reqs = state.setdefault("live_requests", {})
-            return [rid for rid in request_ids if reqs.pop(rid, None) is not None]
+            removed: list[str] = []
+            for key, entry in list(reqs.items()):
+                entry_rid = str((entry or {}).get("request_id") or "")
+                entry_tkey = str((entry or {}).get("task_key") or "")
+                if task_key is not None:
+                    if entry_tkey == task_key and (entry_rid in wanted or key in wanted):
+                        reqs.pop(key, None)
+                        removed.append(entry_rid or key)
+                elif key in wanted or entry_rid in wanted:
+                    reqs.pop(key, None)
+                    removed.append(entry_rid or key)
+            return removed
         return self.update(change)
 
     # -- reading (docs/notifications.md §2, Reading and Badge) --------------------------------------------

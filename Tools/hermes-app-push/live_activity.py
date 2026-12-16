@@ -81,6 +81,12 @@ def task_key(profile: Any, session_id: Any) -> str:
     return f"{len(prof)}:{prof}:{sess}"
 
 
+def request_key(tkey: str, request_id: Any) -> str:
+    """Collision-free key scoping a waiting request to its (profile, session) task."""
+    rid = str(request_id or "").strip()[:120]
+    return f"{tkey}::{rid}"
+
+
 def sanitize_summary(text: Any, limit: int = 64) -> str:
     """Short, single-line summary with secrets, tokens and file paths scrubbed."""
     raw = str(text or "").strip()

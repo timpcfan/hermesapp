@@ -673,6 +673,98 @@ struct TurnActivityFusionTests {
         #expect(coordinator.pendingRequest(id: "req_dup", for: homeKey, at: base.addingTimeInterval(6)) == nil)
     }
 
+    @Test("Cold-start resolution restores focus without leaking override title, answer, face, progress, or stale others")
+    func coldStartResolutionCleansOverrideAndRespectsProfileScope() throws {
+        let overrideState = TurnActivityState(
+            phase: .needsYou,
+            step: "Running a command",
+            startedAt: base,
+            title: "Task A (Ops)",
+            progress: .init(done: 2, total: 4),
+            command: "git status",
+            requestID: "req_a",
+            expiresAt: base.addingTimeInterval(120),
+            gateway: "Studio Mac",
+            answer: .init(via: "run", runID: "run_a"),
+            version: 2,
+            sessionID: "sess_a",
+            profile: "ops",
+            bot: "Ops",
+            face: FaceLook(shape: .squircle, color: .defaultViolet, style: .classic),
+            focusSessionID: "sess_b",
+            focusProfile: nil,
+            isOverride: true,
+            requestKind: .approval,
+            surface: nil,
+            answerable: true,
+            routeUncertain: false,
+            shortAction: "Confirm",
+            lastStep: "Read files",
+            lastStepAt: base.addingTimeInterval(10),
+            otherCount: 2,
+            others: [
+                .init(sessionID: "sess_b", profile: nil, bot: nil, title: "Task B (Focus)", shortAction: "Writing"),
+                .init(sessionID: "sess_c", profile: "writer", bot: "Ada", title: "Task C", shortAction: "Thinking"),
+            ],
+            pendingCount: 1,
+            revision: 4,
+            updatedAt: base.addingTimeInterval(15)
+        )
+
+        // Wrong profile scope must NOT reconcile A's state!
+        #expect(overrideState.reconcilingColdStartResolution(
+            requestIDs: ["req_a"],
+            for: TurnActivityTaskKey(profile: nil, sessionID: "sess_a"),
+            fallbackSessionID: "sess_b",
+            now: base.addingTimeInterval(20)
+        ) == nil)
+
+        // Correct scope restores focus B cleanly without ANY leftover A metadata or answer route!
+        let restored = try #require(overrideState.reconcilingColdStartResolution(
+            requestIDs: ["req_a"],
+            for: TurnActivityTaskKey(profile: "ops", sessionID: "sess_a"),
+            fallbackSessionID: "sess_b",
+            now: base.addingTimeInterval(20)
+        ))
+        #expect(restored.phase == .working)
+        #expect(restored.sessionID == "sess_b" && restored.profile == nil)
+        #expect(restored.focusSessionID == "sess_b" && restored.focusProfile == nil)
+        #expect(restored.isOverride == false)
+        #expect(restored.title == "Task B (Focus)")
+        #expect(restored.bot == nil && restored.face == nil)
+        #expect(restored.progress == nil && restored.startedAt == nil)
+        #expect(restored.lastStep == nil && restored.lastStepAt == nil)
+        #expect(restored.command == nil && restored.requestID == nil && restored.answer == nil && restored.answerable == nil)
+        #expect(restored.pendingCount == 0)
+        // B must no longer appear in `others`; A takes its place beside C.
+        #expect(restored.otherCount == 2)
+        #expect(restored.others?.contains(where: { $0.sessionID == "sess_b" }) == false)
+        #expect(restored.others?.contains(where: { $0.sessionID == "sess_a" && $0.profile == "ops" }) == true)
+        #expect(restored.others?.contains(where: { $0.sessionID == "sess_c" }) == true)
+
+        // When focus B wasn't in the top-2 `others` preview, title/bot still must NOT inherit A's!
+        var hiddenFocusOverride = overrideState
+        hiddenFocusOverride.others = [.init(sessionID: "sess_c", profile: "writer", bot: "Ada", title: "Task C", shortAction: "Thinking")]
+        let restoredUnknownTitle = try #require(hiddenFocusOverride.reconcilingColdStartResolution(
+            requestIDs: ["req_a"], for: TurnActivityTaskKey(profile: "ops", sessionID: "sess_a"),
+            fallbackSessionID: "sess_b", now: base.addingTimeInterval(20)
+        ))
+        #expect(restoredUnknownTitle.sessionID == "sess_b")
+        #expect(restoredUnknownTitle.title == nil && restoredUnknownTitle.bot == nil && restoredUnknownTitle.answer == nil)
+
+        // When focus B already ended (`otherCount == 0`), never switch back to ended B — stay on A!
+        var endedFocusOverride = overrideState
+        endedFocusOverride.otherCount = 0
+        endedFocusOverride.others = nil
+        let stayedOnA = try #require(endedFocusOverride.reconcilingColdStartResolution(
+            requestIDs: ["req_a"], for: TurnActivityTaskKey(profile: "ops", sessionID: "sess_a"),
+            fallbackSessionID: "sess_b", now: base.addingTimeInterval(20)
+        ))
+        #expect(stayedOnA.sessionID == "sess_a" && stayedOnA.profile == "ops")
+        #expect(stayedOnA.focusSessionID == "sess_a" && stayedOnA.focusProfile == "ops")
+        #expect(stayedOnA.answer == nil && stayedOnA.requestID == nil && stayedOnA.isOverride == false)
+    }
+
     // MARK: - Sanitization
 
     @Test("Sanitized summaries scrub tokens, secrets, paths and respect UTF-8 byte limits")

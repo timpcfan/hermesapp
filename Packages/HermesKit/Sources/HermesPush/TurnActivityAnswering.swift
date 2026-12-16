@@ -291,3 +291,137 @@ public enum TurnActivityAnswerExecutor {
         }
     }
 }
+
+public extension TurnActivityState {
+    /// Produces the clean working state after a cold-start background resolution settles one of
+    /// `requestIDs` (before the app's in-memory gateway coordinator has been populated).
+    ///
+    /// Never leaves behind stale `answer`, `title`, `bot`, `face`, `progress`, `lastStep`, or
+    /// duplicate `others` entries from an overriding task when restoring focus, never switches to
+    /// an already-ended focus (`effectiveOtherCount == 0`), and never touches a different
+    /// `(profile, sessionID)` when `key` is specified.
+    func reconcilingColdStartResolution(
+        requestIDs: Set<String>,
+        for key: TurnActivityTaskKey? = nil,
+        fallbackSessionID: String,
+        now: Date = .now
+    ) -> TurnActivityState? {
+        guard phase == .needsYou,
+              let reqID = requestID,
+              requestIDs.contains(reqID) else {
+            return nil
+        }
+        guard let currentSession = resolvedSessionID(fallback: fallbackSessionID) else {
+            return nil
+        }
+        let currentProfile = normalizedProfile
+        let currentKey = TurnActivityTaskKey(profile: currentProfile, sessionID: currentSession)
+        if let key, currentKey != key {
+            return nil
+        }
+
+        let remainingPending = max(0, (pendingCount ?? 1) - 1)
+        let targetFocusSession = focusSessionID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetFocusProfile = Self.normalizeProfile(focusProfile)
+        let hasDifferentFocus = isOverride == true
+            && targetFocusSession != nil
+            && !targetFocusSession!.isEmpty
+            && (targetFocusSession != currentSession || targetFocusProfile != currentProfile)
+
+        if hasDifferentFocus, let focusSession = targetFocusSession, effectiveOtherCount > 0 {
+            let existingOthers = others ?? []
+            let matchedFocus = existingOthers.first {
+                $0.sessionID == focusSession && Self.normalizeProfile($0.profile) == targetFocusProfile
+            }
+            var rebuiltOthers = existingOthers.filter {
+                !($0.sessionID == focusSession && Self.normalizeProfile($0.profile) == targetFocusProfile)
+            }
+            if !rebuiltOthers.contains(where: { $0.sessionID == currentSession && Self.normalizeProfile($0.profile) == currentProfile }) {
+                rebuiltOthers.insert(
+                    OtherTask(
+                        sessionID: currentSession,
+                        profile: currentProfile,
+                        bot: bot,
+                        title: Self.clipUTF8(title ?? "Chat", maxBytes: 32),
+                        shortAction: "Continuing",
+                        needsYou: nil
+                    ),
+                    at: 0
+                )
+            }
+            let cappedOthers = Array(rebuiltOthers.prefix(TurnActivityGatewayState.maxOtherSummaries))
+            let nextOtherCount = max(effectiveOtherCount, cappedOthers.count)
+            return TurnActivityState(
+                phase: .working,
+                step: "Continuing",
+                startedAt: nil,
+                title: matchedFocus?.title,
+                progress: nil,
+                command: nil,
+                question: nil,
+                requestID: nil,
+                expiresAt: nil,
+                result: nil,
+                ok: nil,
+                endedAt: nil,
+                gateway: gateway,
+                answer: nil,
+                version: version ?? 2,
+                sessionID: focusSession,
+                profile: targetFocusProfile,
+                bot: matchedFocus?.bot,
+                face: nil,
+                focusSessionID: focusSession,
+                focusProfile: targetFocusProfile,
+                isOverride: false,
+                requestKind: nil,
+                openOnly: nil,
+                smartDenied: nil,
+                surface: nil,
+                answerable: nil,
+                routeUncertain: false,
+                shortAction: matchedFocus?.shortAction ?? "Working",
+                lastStep: nil,
+                lastStepAt: nil,
+                otherCount: nextOtherCount,
+                others: cappedOthers.isEmpty ? nil : cappedOthers,
+                pendingCount: remainingPending,
+                revision: revision.map { $0 + 1 },
+                updatedAt: now
+            )
+        }
+
+        // Either this task was already the focus, or the previous focus already ended
+        // (`effectiveOtherCount == 0` -> promote this running task cleanly).
+        var next = self
+        next.phase = .working
+        next.command = nil
+        next.question = nil
+        next.requestID = nil
+        next.requestKind = nil
+        next.expiresAt = nil
+        next.openOnly = nil
+        next.smartDenied = nil
+        next.surface = nil
+        next.answerable = nil
+        next.answer = nil
+        next.isOverride = false
+        next.routeUncertain = false
+        next.sessionID = currentSession
+        next.profile = currentProfile
+        next.focusSessionID = currentSession
+        next.focusProfile = currentProfile
+        next.step = "Continuing"
+        next.shortAction = "Continuing"
+        next.lastStep = "Approval handled"
+        next.lastStepAt = now
+        if hasDifferentFocus {
+            next.otherCount = 0
+            next.others = nil
+        }
+        next.pendingCount = remainingPending
+        next.revision = revision.map { $0 + 1 }
+        next.updatedAt = now
+        return next
+    }
+}

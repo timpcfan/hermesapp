@@ -224,32 +224,18 @@ final class TurnActivityController {
             }
         }
 
-        // Also reconcile any Live Activity whose current remote-pushed state still shows one of `ids`
-        // (for example when woken in the background before `gateways` has an in-memory entry).
+        // Also reconcile any Live Activity whose current authenticated remote-pushed state still
+        // shows one of `ids` (e.g. cold-start wake before `gateways` has an in-memory entry).
         for activity in Activity<TurnActivityAttributes>.activities where gatewayID == nil || activity.attributes.gatewayID == gatewayID {
             let gid = activity.attributes.gatewayID
             if gateways[gid]?.snapshot(now: .now) != nil { continue }
-            let current = openedState(of: activity)
-            guard current.phase == .needsYou, let reqID = current.requestID, idSet.contains(reqID) else { continue }
-            var next = current
-            next.phase = .working
-            next.command = nil
-            next.question = nil
-            next.requestID = nil
-            next.requestKind = nil
-            next.expiresAt = nil
-            next.openOnly = nil
-            next.smartDenied = nil
-            next.isOverride = false
-            next.step = String(localized: "Continuing")
-            next.shortAction = String(localized: "Continuing")
-            next.lastStep = String(localized: "Approval handled")
-            next.lastStepAt = .now
-            if let focusSession = current.focusSessionID, !focusSession.isEmpty {
-                next.sessionID = focusSession
-                next.profile = current.focusProfile
-            }
-            next.updatedAt = .now
+            guard let current = verifiedState(of: activity),
+                  let next = current.reconcilingColdStartResolution(
+                    requestIDs: idSet,
+                    for: key,
+                    fallbackSessionID: activity.attributes.sessionID,
+                    now: .now
+                  ) else { continue }
             let id = activity.id
             Task { await Self.update(id, to: next, staleDate: Self.staleDate(for: next)) }
         }
@@ -750,8 +736,8 @@ final class TurnActivityController {
         }
     }
 
-    private func openedState(of activity: Activity<TurnActivityAttributes>) -> TurnActivityState {
-        activity.content.state.state(
+    private func verifiedState(of activity: Activity<TurnActivityAttributes>) -> TurnActivityState? {
+        activity.content.state.verifiedState(
             keys: center.shared.keys(for: activity.attributes.gatewayID),
             token: center.shared.activityToken(creating: false)
         )
