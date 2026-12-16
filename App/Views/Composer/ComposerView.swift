@@ -161,7 +161,7 @@ struct ComposerView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop.update($0) }
         }
         #if os(macOS)
-        .modifier(QuoteCommentEditor(conversation: conversation, focused: focused))
+        .modifier(QuoteCommentEditor(conversation: conversation, atSelection: false))
         #endif
         .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4, matching: .images)
         .onChange(of: photoSelection) { _, items in
@@ -1662,25 +1662,29 @@ private struct CatalogTrigger: Hashable {
 }
 
 #if os(macOS)
-/// The Mac's editor for a quoted passage's comment (`docs/inbox.md` §4): a popover, which is a
-/// window of its own. The composer lets go of the keys while it shows, or taking them back closed
-/// the editor's caret as it appeared.
-private struct QuoteCommentEditor: ViewModifier {
+/// Only one presenter owns an edit. Its anchor is in the transcript overlay's local coordinates.
+/// Draft edits and quotes without a visible source still open at the composer.
+struct QuoteCommentEditor: ViewModifier {
     let conversation: ConversationModel
-    let focused: Binding<Bool>
+    let atSelection: Bool
 
     func body(content: Content) -> some View {
-        content
-            .popover(item: Binding(get: { conversation.quoteEdit }, set: { conversation.quoteEdit = $0 })) { edit in
-                PassageCommentEditor(
-                    edit: edit,
-                    onSave: { conversation.saveQuote(edit, comment: $0) },
-                    onCancel: {
-                        conversation.quoteEdit = nil
-                        focused.wrappedValue = true
-                    }
-                )
-            }
+        let edit = conversation.quoteEdit
+        let anchor = edit?.selectionAnchor
+        let item = Binding<ConversationModel.QuoteEdit?>(get: {
+            (anchor != nil) == atSelection ? edit : nil
+        }, set: { value in
+            guard let edit, conversation.quoteEdit?.id == edit.id,
+                  (anchor != nil) == atSelection else { return }
+            conversation.quoteEdit = value
+        })
+        return content.popover(item: item, attachmentAnchor: atSelection ? .rect(.rect(anchor ?? .zero)) : .rect(.bounds)) { edit in
+            PassageCommentEditor(
+                edit: edit,
+                onSave: { conversation.saveQuote(edit, comment: $0) },
+                onCancel: { conversation.quoteEdit = nil }
+            )
+        }
     }
 }
 

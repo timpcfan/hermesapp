@@ -399,55 +399,23 @@ struct PassageCommentEditor: View {
     }
 
     private var field: some View {
-        ZStack(alignment: .topLeading) {
-            #if os(macOS)
-            CommentField(text: $comment, onSave: { onSave(comment) })
-                .frame(height: 88)
-            #else
-            TextEditor(text: $comment)
-                .font(Theme.Typography.message)
-                .scrollContentBackground(.hidden)
-                .focused($focused)
-                .frame(minHeight: 60, idealHeight: 96, maxHeight: 220)
-                .accessibilityLabel("Comment")
-            #endif
-            if comment.isEmpty {
-                Text("Write a comment…")
-                    .font(Theme.Typography.message)
-                    .foregroundStyle(Theme.placeholderText)
-                    #if os(macOS)
-                    .padding(.top, 6)
-                    .padding(.leading, 9)
-                    #else
-                    .padding(.top, 8)
-                    .padding(.leading, 5)
-                    #endif
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-            }
-        }
         #if os(macOS)
-        .padding(.horizontal, -9)
+        CommentField(text: $comment, onSave: { onSave(comment) })
+            .frame(height: 88)
+            .padding(.horizontal, -9)
         #else
-        .padding(.horizontal, -5)
+        TextEditor(text: $comment)
+            .font(Theme.Typography.message)
+            .scrollContentBackground(.hidden)
+            .focused($focused)
+            .frame(minHeight: 60, idealHeight: 96, maxHeight: 220)
+            .accessibilityLabel("Comment")
+            .padding(.horizontal, -5)
         #endif
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 7) {
-                Image(systemName: "quote.opening")
-                    .foregroundStyle(marker)
-                    .accessibilityHidden(true)
-                Text(edit.passage.author).fontWeight(.semibold).lineLimit(1)
-                Text(edit.isNew ? "· New quote" : "· Edit comment")
-                    .foregroundStyle(Theme.secondaryText)
-                    .layoutPriority(1)
-            }
-            .font(Theme.Typography.compactMessage)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(.isHeader)
-
             ViewThatFits(in: .vertical) {
                 excerpt
                 ScrollView { excerpt }
@@ -527,6 +495,7 @@ struct CommentField: NSViewRepresentable {
         view.font = .systemFont(ofSize: 15)
         view.drawsBackground = false
         view.textColor = .labelColor
+        view.insertionPointColor = .controlAccentColor
         view.isRichText = false
         view.allowsUndo = true
         view.isAutomaticQuoteSubstitutionEnabled = false
@@ -534,7 +503,7 @@ struct CommentField: NSViewRepresentable {
         view.isHorizontallyResizable = false
         view.isVerticallyResizable = true
         view.autoresizingMask = [.width]
-        view.minSize = NSSize(width: 0, height: 0)
+        view.minSize = NSSize(width: 0, height: 32)
         view.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         view.textContainer?.widthTracksTextView = true
         view.textContainer?.containerSize = NSSize(width: 0, height: CGFloat.greatestFiniteMagnitude)
@@ -550,7 +519,7 @@ struct CommentField: NSViewRepresentable {
         context.coordinator.parent = self
         guard let view = scroll.documentView as? CommentTextView else { return }
         view.onSave = onSave
-        if view.string != text { view.string = text }
+        if !view.hasMarkedText(), view.string != text { view.string = text }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -559,7 +528,7 @@ struct CommentField: NSViewRepresentable {
         init(_ parent: CommentField) { self.parent = parent }
 
         func textDidChange(_ notification: Notification) {
-            guard let view = notification.object as? NSTextView else { return }
+            guard let view = notification.object as? NSTextView, !view.hasMarkedText() else { return }
             parent.text = view.string
         }
     }
@@ -590,8 +559,11 @@ final class CommentTextView: NSTextView {
 
     private func claimKeys() {
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window else { return }
+            guard let self, let window = self.window, window.isKeyWindow else { return }
             if window.firstResponder !== self { window.makeFirstResponder(self) }
+            guard window.firstResponder === self, self.string.isEmpty, !self.hasMarkedText() else { return }
+            self.setSelectedRange(NSRange(location: 0, length: 0))
+            self.updateInsertionPointStateAndRestartTimer(true)
         }
     }
 
@@ -612,7 +584,7 @@ final class CommentTextView: NSTextView {
     private func saves(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         guard flags == .command, event.keyCode == 36 || event.keyCode == 76 else { return false }
-        onSave?()
+        if !hasMarkedText() { onSave?() }
         return true
     }
 }

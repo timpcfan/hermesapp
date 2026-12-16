@@ -1758,6 +1758,8 @@ final class SelectedReplyWords {
     /// Counts Quote Selection, so the composer takes the cursor every time, even when the
     /// same words of the same message are quoted again and the quote itself doesn't change.
     private(set) var replies = 0
+    /// Valid only during the synchronous quote callback, before dropping the selection loses its geometry.
+    @ObservationIgnored private(set) var commentAnchor: CGRect?
     /// The chat is scrolling, or a reply is streaming: Reply steps aside until it settles.
     var scrolling = false { didSet { if scrolling != oldValue, !scrolling { relocate() } } }
     var streaming = false { didSet { if streaming != oldValue, !streaming { relocate() } } }
@@ -1784,6 +1786,10 @@ final class SelectedReplyWords {
     func reply() {
         guard canReply, let owner, let quote else { return }
         let passage = self.passage
+        if let canvas, let placement = owner.selectionLines(in: canvas, margin: 0) {
+            commentAnchor = placement.lines.commentAnchor(visible: placement.visible)
+        }
+        defer { commentAnchor = nil }
         owner.setSelectedRange(NSRange(location: 0, length: 0))
         quote(passage)
         replies += 1

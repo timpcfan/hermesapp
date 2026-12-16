@@ -1245,6 +1245,15 @@ struct InboxTests {
         #expect(QuotedReply.SelectionPlacement(segments: [], column: column) == nil)
     }
 
+    @Test func commentUsesVisibleSelectionLines() throws {
+        let first = CGRect(x: 80, y: 30, width: 220, height: 20)
+        let last = CGRect(x: 80, y: 100, width: 90, height: 20)
+        let selection = QuotedReply.SelectionPlacement(firstLine: first, lastLine: last, end: 170, column: 0...360)
+        #expect(selection.commentAnchor(visible: 0...500) == last)
+        #expect(selection.commentAnchor(visible: 0...110) == first)
+        #expect(selection.commentAnchor(visible: 200...500) == nil)
+    }
+
     @Test func replySitsUnderTheSelectionsEndOrAboveItsFirstLine() throws {
         let button = CGSize(width: 70, height: 28)
         let selection = QuotedReply.SelectionPlacement(

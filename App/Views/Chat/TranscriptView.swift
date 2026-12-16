@@ -592,7 +592,10 @@ struct TranscriptView: View {
             }
         }
         #if os(macOS)
-        .overlay { SelectionReplyOverlay(words: conversation.selectedWords) }
+        .overlay {
+            SelectionReplyOverlay(words: conversation.selectedWords)
+                .modifier(QuoteCommentEditor(conversation: conversation, atSelection: true))
+        }
         .onChange(of: conversation.isWorking, initial: true) { _, working in conversation.selectedWords.streaming = working }
         #endif
         .modifier(InboxBehaviour(view: self, rowCount: all.count,

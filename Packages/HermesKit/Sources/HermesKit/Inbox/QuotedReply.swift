@@ -461,6 +461,11 @@ extension QuotedReply {
             self.init(firstLine: line(of: first), lastLine: line(of: last), end: last.maxX, column: column)
         }
 
+        /// Keep a comment beside a visible line, even when the selection spans several screens.
+        public func commentAnchor(visible: ClosedRange<CGFloat>) -> CGRect? {
+            [lastLine, firstLine].first { $0.minY >= visible.lowerBound && $0.maxY <= visible.upperBound }
+        }
+
         /// The button's top-left corner: under the last line with its leading edge at the end of
         /// the words, or above the first line when below would leave the visible band (the
         /// composer and the scroll edge's fade). Nil when neither fits, so the button never

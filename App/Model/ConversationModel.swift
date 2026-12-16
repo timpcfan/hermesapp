@@ -231,6 +231,9 @@ final class ConversationModel: Identifiable {
     struct QuoteEdit: Identifiable {
         let passage: QuotedReply.Passage
         let isNew: Bool
+        #if os(macOS)
+        var selectionAnchor: CGRect? = nil
+        #endif
         var id: String { passage.id }
     }
     var quoteEdit: QuoteEdit?
@@ -2479,7 +2482,11 @@ final class ConversationModel: Identifiable {
     /// Reply opens an editor; the passage joins the bar only when the person saves it.
     func reply(to rowID: String, author: String, passage: String) {
         guard QuotedReply.quotes(passage), quoteEdit == nil else { return }
-        quoteEdit = QuoteEdit(passage: .init(author: author, quote: passage, rowID: rowID), isNew: true)
+        var edit = QuoteEdit(passage: .init(author: author, quote: passage, rowID: rowID), isNew: true)
+        #if os(macOS)
+        edit.selectionAnchor = selectedWords.commentAnchor
+        #endif
+        quoteEdit = edit
         flash(rowID, why: .quoted)
     }
 
