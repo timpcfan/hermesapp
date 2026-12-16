@@ -75,6 +75,7 @@ struct TurnActivityWidget: Widget {
                 CompactLeadingView(
                     state: state,
                     isStale: context.isStale,
+                    showsDetails: showsDetails,
                     face: face
                 )
             } compactTrailing: {
@@ -88,6 +89,7 @@ struct TurnActivityWidget: Widget {
                 MinimalActivityView(
                     state: state,
                     isStale: context.isStale,
+                    showsDetails: showsDetails,
                     face: face
                 )
             }
@@ -210,6 +212,7 @@ private enum ActivityTone {
 
 /// Fusion 02 unified Lock Screen card (`liveActivity`, `liveActivityNeedsYou`, `liveActivityDone`).
 struct TurnActivityView: View {
+    @Environment(\.dynamicTypeSize) private var typeSize
     let activityID: String
     let attributes: TurnActivityAttributes
     let state: TurnActivityState
@@ -246,7 +249,7 @@ struct TurnActivityView: View {
         VStack(alignment: .leading, spacing: 6) {
             // Header: Bot Face/identity + elapsed/countdown/status
             HStack(alignment: .center, spacing: 6) {
-                ActivityBadge(face: face, state: state, isStale: isStale, size: 22)
+                ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: isStale, size: 22)
                 if hidesDetails {
                     Text("Hermes")
                         .font(.footnote.weight(.semibold))
@@ -279,8 +282,9 @@ struct TurnActivityView: View {
             }
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 11)
-        .frame(maxWidth: .infinity, alignment: .leading)
+        // Keep the parallel task row inside the Lock Screen budget without shrinking its text.
+        .padding(.vertical, typeSize >= .xxxLarge && state.effectiveOtherCount > 0 && state.phase != .needsYou ? 6 : 11)
+        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
         .accessibilityElement(children: .contain)
     }
 
@@ -853,7 +857,7 @@ private struct IslandExpandedLeading: View {
 
     var body: some View {
         HStack(spacing: 6) {
-            ActivityBadge(face: face, state: state, isStale: isStale, size: 22)
+            ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: isStale, size: 22)
             if hidesDetails {
                 Text("Hermes")
                     .font(.footnote.weight(.semibold))
@@ -973,11 +977,15 @@ private struct IslandExpandedBody: View {
 private struct CompactLeadingView: View {
     let state: TurnActivityState
     let isStale: Bool
+    let showsDetails: Bool
     let face: FaceLook?
+
+    @Environment(\.redactionReasons) private var redactionReasons
+    private var hidesDetails: Bool { !showsDetails || redactionReasons.contains(.privacy) }
 
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var accent: Color { ActivityTone.accent(for: face, onDark: true, increasedContrast: contrast == .increased) }
+    private var accent: Color { ActivityTone.accent(for: hidesDetails ? nil : face, onDark: true, increasedContrast: contrast == .increased) }
 
     var body: some View {
         if state.phase == .needsYou {
@@ -996,12 +1004,12 @@ private struct CompactLeadingView: View {
                     lineWidth: 2.5,
                     showsCount: false
                 )
-                ActivityBadge(face: face, state: state, isStale: false, size: 15)
+                ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: false, size: 15)
             }
             .accessibilityLabel("Completed \(progress.done) of \(progress.total) steps")
         } else {
-            ActivityBadge(face: face, state: state, isStale: isStale, size: 20)
-                .accessibilityLabel(state.bot ?? "Hermes")
+            ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: isStale, size: 20)
+                .accessibilityLabel(hidesDetails ? "Hermes Pilot" : (state.bot ?? "Hermes"))
         }
     }
 }
@@ -1062,11 +1070,15 @@ private struct CompactTrailingView: View {
 private struct MinimalActivityView: View {
     let state: TurnActivityState
     let isStale: Bool
+    let showsDetails: Bool
     let face: FaceLook?
+
+    @Environment(\.redactionReasons) private var redactionReasons
+    private var hidesDetails: Bool { !showsDetails || redactionReasons.contains(.privacy) }
 
     @Environment(\.colorSchemeContrast) private var contrast
 
-    private var accent: Color { ActivityTone.accent(for: face, onDark: true, increasedContrast: contrast == .increased) }
+    private var accent: Color { ActivityTone.accent(for: hidesDetails ? nil : face, onDark: true, increasedContrast: contrast == .increased) }
 
     var body: some View {
         switch state.phase {
@@ -1097,8 +1109,8 @@ private struct MinimalActivityView: View {
                     showsCount: false
                 )
             } else {
-                ActivityBadge(face: face, state: state, isStale: false, size: 20)
-                    .accessibilityLabel(state.bot ?? "Hermes")
+                ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: false, size: 20)
+                    .accessibilityLabel(hidesDetails ? "Hermes Pilot" : (state.bot ?? "Hermes"))
             }
         }
     }
