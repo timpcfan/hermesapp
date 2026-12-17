@@ -55,6 +55,15 @@ struct GatewayFrameTests {
 
 @Suite("Backend sign-in")
 struct BackendClientTests {
+    @Test func defaultEffortUsesProfileOverrideBeforeGlobal() throws {
+        let config = try JSONValue.decode(Data(#"{"model":"lab/m","agent":{"reasoning_effort":"high","reasoning_overrides":{"lab/m":"medium","other":"unknown"}}}"#.utf8))
+        #expect(BackendClient.defaultEffort(in: config, model: "lab/m") == .medium)
+        #expect(BackendClient.defaultEffort(in: config, model: "other") == nil)
+        let plain = try JSONValue.decode(Data(#"{"agent":{"reasoning_effort":"high"}}"#.utf8))
+        #expect(BackendClient.defaultEffort(in: plain, model: "m") == .high)
+        #expect(BackendClient.defaultEffort(in: .null, model: "m") == nil)
+    }
+
     @Test func readsTheInjectedSessionToken() {
         let html = #"<html><head><script>window.__HERMES_SESSION_TOKEN__="tok-\"abc\"-123";window.__HERMES_DASHBOARD_EMBEDDED_CHAT__=true;</script></head></html>"#
         #expect(BackendClient.sessionToken(inHTML: html) == #"tok-"abc"-123"#)

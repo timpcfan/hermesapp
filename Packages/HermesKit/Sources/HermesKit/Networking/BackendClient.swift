@@ -1165,6 +1165,21 @@ public actor BackendClient {
         _ = try await send(path: "api/memory/reset", method: "POST", query: Self.profileQuery(named), body: .object(["target": .string(target)]))
     }
 
+    /// Read only the selected profile's configured default, never the live conversation override.
+    public func defaultEffort(profile: String?, model: String) async throws -> ReasoningEffort? {
+        let (data, _) = try await send(path: "api/config", query: Self.profileQuery(profile))
+        return Self.defaultEffort(in: try JSONValue.decode(data), model: model)
+    }
+
+    static func defaultEffort(in config: JSONValue, model: String) -> ReasoningEffort? {
+        guard !model.isEmpty, let agent = config["agent"] else { return nil }
+        let configured = config["model"]?.stringValue ?? config["model"]?["default"]?.stringValue
+        if let configured, configured != model { return nil }
+        let raw = agent["reasoning_overrides"]?[model] ?? agent["reasoning_effort"]
+        guard let value = raw?.stringValue?.lowercased() else { return nil }
+        return ReasoningEffort(rawValue: value)
+    }
+
     /// The `memory` section of the profile's config (`GET /api/config`).
     public func memorySettings(profile: String?) async throws -> MemorySettings {
         let (data, _) = try await send(path: "api/config", query: Self.profileQuery(profile))

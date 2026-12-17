@@ -368,6 +368,7 @@ struct PhoneModelPickerAnchor: ViewModifier {
                                 .popover(isPresented: $picker.quick,
                                          attachmentAnchor: .point(UnitPoint(x: x, y: top / max(1, panel.size.height))), arrowEdge: .bottom) {
                                     PhoneQuickPicker(conversation: conversation, workspace: workspace, picker: picker)
+                                        .environment(\.locale, Locale(identifier: "en"))
                                         .frame(width: min(346, width))
                                         .frame(maxHeight: max(100, room))
                                         .presentationCompactAdaptation(.popover)
@@ -378,10 +379,12 @@ struct PhoneModelPickerAnchor: ViewModifier {
                 }
                 .sheet(isPresented: $picker.managing, onDismiss: restoreFocus) {
                     PhoneFavoritesManager(conversation: conversation, picker: picker)
+                        .environment(\.locale, Locale(identifier: "en"))
                 }
                 .sheet(isPresented: $picker.all, onDismiss: restoreFocus) {
                     ModelPickerView(conversation: conversation, workspace: workspace) { picker.all = false }
                         .environment(picker)
+                        .environment(\.locale, Locale(identifier: "en"))
                         .presentationDetents([.medium, .large], selection: $detent)
                         .presentationDragIndicator(.visible)
                 }
@@ -436,8 +439,14 @@ private struct PhoneQuickPicker: View {
     let conversation: ConversationModel
     let workspace: BotWorkspace
     let picker: PhoneModelPicker
-    @Environment(\.dynamicTypeSize) private var typeSize
+    @State private var defaultLevel: ReasoningEffort?
     @State private var contentHeight: CGFloat = 306
+
+    private var defaultDetail: String {
+        guard let id = conversation.modelOptions?.model else { return "" }
+        guard let defaultLevel else { return id }
+        return id + " · " + phoneEffortTitle(defaultLevel)
+    }
 
     var body: some View {
         ScrollView {
@@ -454,7 +463,7 @@ private struct PhoneQuickPicker: View {
                         Image(systemName: "arrow.counterclockwise")
                         VStack(alignment: .leading, spacing: 3) {
                             Text(conversation.useProfileDefaults)
-                            Text((conversation.modelOptions?.model ?? "Unknown model") + " · Effort unknown")
+                            Text(defaultDetail)
                                 .font(.caption).fixedSize(horizontal: false, vertical: true)
                         }
                     }
@@ -474,6 +483,13 @@ private struct PhoneQuickPicker: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(idealHeight: contentHeight, maxHeight: contentHeight)
+        .task(id: conversation.modelOptions?.model) {
+            defaultLevel = nil
+            guard let id = conversation.modelOptions?.model,
+                  let client = workspace.roster?.backendClient else { return }
+            let level = try? await client.defaultEffort(profile: conversation.modelProfile, model: id)
+            if !Task.isCancelled { defaultLevel = level }
+        }
     }
 
     private var currentModel: some View {
@@ -522,18 +538,15 @@ private struct PhoneQuickPicker: View {
                 Button(action: picker.manage) {
                     Label("Add Favorites", systemImage: "plus")
                         .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
-                        .background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 12))
+                        .background(Theme.controlFill, in: Capsule())
                 }
             } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 7) {
-                        ForEach(items, id: \.self) { item in
-                            card(item)
-                                .containerRelativeFrame(.horizontal, count: typeSize.isAccessibilitySize ? 1 : 3,
-                                                        span: 1, spacing: 7)
-                        }
+                FlowLayout(spacing: 6) {
+                    ForEach(items, id: \.self) { item in
+                        card(item)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
     }
@@ -546,16 +559,18 @@ private struct PhoneQuickPicker: View {
         return Button {
             picker.select(item.model, in: conversation, workspace: workspace, favorite: item)
         } label: {
-            VStack(spacing: 4) {
-                Text(ModelNames.display(item.model.model)).font(.footnote.weight(.semibold))
-                    .lineLimit(2, reservesSpace: true).minimumScaleFactor(0.8)
-                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            HStack(spacing: 6) {
+                Text(ModelNames.display(item.model.model))
+                    .font(.subheadline.weight(.medium))
+                    .lineLimit(1).truncationMode(.middle)
+                Text("·").foregroundStyle(.secondary)
+                Text(subtitle).font(.footnote.weight(.medium)).foregroundStyle(.secondary)
+                    .lineLimit(1).layoutPriority(1)
             }
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity).padding(.vertical, 8)
-            .background(selected ? Color.accentColor.opacity(0.15) : Theme.controlFill,
-                        in: RoundedRectangle(cornerRadius: 12))
-            .overlay { if selected { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor) } }
+            .padding(.horizontal, 13).padding(.vertical, 9)
+            .background(selected ? Color.accentColor.opacity(0.15) : Theme.controlFill, in: Capsule())
+            .overlay { if selected { Capsule().strokeBorder(Color.accentColor) } }
+            .frame(minHeight: 44).contentShape(Capsule())
         }
         .disabled(!available)
         .accessibilityLabel(PhonePickerModel.route(item.model) + ", " + subtitle)
@@ -794,7 +809,7 @@ private func phoneEffortTitle(_ effort: ReasoningEffort?, available: Bool = true
     guard available else { return pickerText("Not supported") }
     switch effort {
     case nil: return pickerText("Auto")
-    case .off: return String(localized: "modelPicker.off", defaultValue: "Off", table: "Stats")
+    case .off: return "Off"
     case .minimal: return pickerText("Minimal")
     case .low: return pickerText("Low")
     case .medium: return pickerText("Medium")
@@ -806,8 +821,11 @@ private func phoneEffortTitle(_ effort: ReasoningEffort?, available: Bool = true
 #endif
 
 private func pickerText(_ value: String.LocalizationValue) -> String {
-    // Stats is the localized string catalog already bundled with the app.
-    String(localized: value, table: Device.isPhone ? "Stats" : nil)
+    if Device.isPhone {
+        let english = Bundle.main.path(forResource: "en", ofType: "lproj").flatMap(Bundle.init(path:))
+        return String(localized: value, table: "Stats", bundle: english ?? .main, locale: Locale(identifier: "en"))
+    }
+    return String(localized: value)
 }
 
 struct ModelPickerView: View {
