@@ -66,6 +66,39 @@ private enum AppProbe {
 
 @Suite("App behavior probes")
 struct AppBehaviorProbeTests {
+    @Test func liveActivityRetriesSameTaskAfterTokenRecovers() throws {
+        let source = try AppProbe.source("Push/App/TurnActivityController.swift")
+        let method = try AppProbe.declaration(in: source, signature: "private func pushState(_ state: TurnActivityState, to activity:")
+        let program = #"""
+        import Foundation
+        typealias TurnActivityState = String
+        struct TurnActivityAttributes {}
+        struct Activity<T> { let id = "test" }
+        @MainActor final class Controller {
+            var lastPushedComparable: [String: String] = [:]
+            static var token: String?
+            static var writes: [Bool] = []
+            static func comparable(_ value: String) -> String { value }
+            static func staleDate(for value: String) -> Date { .now }
+            static func update(_ id: String, to value: String, staleDate: Date?, token: String? = nil) async {
+                writes.append((token ?? Self.token) != nil)
+            }
+            \#(method)
+            func run() async {
+                for value in [nil, "available", "available"] as [String?] {
+                    Self.token = value
+                    pushState("same", to: Activity())
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+                print(Self.writes)
+            }
+        }
+        await Controller().run()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.trimmingCharacters(in: .whitespacesAndNewlines) == "[true]")
+    }
+
     // The host composites wallpaper only with a clear tint and no full-size material.
     // Keep this guard alongside system Lock Screen A/B screenshots for rendering changes.
     @Test func turnActivityLeavesWallpaperToLockScreen() throws {

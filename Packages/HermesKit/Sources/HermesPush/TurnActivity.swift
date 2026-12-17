@@ -399,6 +399,31 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
     }
 }
 
+/// A failure describes the validation stage only. Never attach payload text, IDs or key data.
+public enum TurnActivityVerification {
+    public enum Failure: Error, Equatable, Sendable {
+        case missingToken, tokenUnavailable, tokenMismatch, empty, keyUnavailable, decryption, decoding
+    }
+
+    public static func open(local: TurnActivityState?, token: String?, expected: String?,
+                            sealed: PushEnvelope?, keys: [PushDeviceKey]) -> Result<TurnActivityState, Failure> {
+        if let local, let token, !token.isEmpty, token == expected { return .success(local) }
+        if let sealed {
+            guard !keys.isEmpty else { return .failure(.keyUnavailable) }
+            for key in keys {
+                guard let data = try? key.open(sealed) else { continue }
+                do { return .success(try JSONDecoder().decode(TurnActivityState.self, from: data)) }
+                catch { return .failure(.decoding) }
+            }
+            return .failure(.decryption)
+        }
+        guard local != nil else { return .failure(.empty) }
+        guard let token, !token.isEmpty else { return .failure(.missingToken) }
+        guard let expected, !expected.isEmpty else { return .failure(.tokenUnavailable) }
+        return .failure(.tokenMismatch)
+    }
+}
+
 #if canImport(ActivityKit) && os(iOS)
 import ActivityKit
 
@@ -428,13 +453,8 @@ public struct TurnActivityAttributes: ActivityAttributes {
         /// The readable state when verified: either the app's own (`local` with this installation's
         /// token) or decrypted with one of the gateway's device keys. Returns `nil` if unverified.
         public func verifiedState(keys: [PushDeviceKey], token expected: String?) -> TurnActivityState? {
-            if let local, let token, let expected, token == expected { return local }
-            if let sealed {
-                for key in keys {
-                    if let opened = try? key.open(TurnActivityState.self, from: sealed) { return opened }
-                }
-            }
-            return nil
+            try? TurnActivityVerification.open(local: local, token: token, expected: expected,
+                                               sealed: sealed, keys: keys).get()
         }
 
         /// The readable state: the app's own (`local` with this installation's token), or opened

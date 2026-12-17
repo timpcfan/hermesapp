@@ -5,6 +5,28 @@ import Testing
 
 @Suite("Turn Activity Fusion 02")
 struct TurnActivityFusionTests {
+    @Test func liveActivityVerificationSeparatesFailuresWithoutTrustingUnverifiedContent() throws {
+        let task = TurnActivityState(phase: .working, step: "Reading files", startedAt: base, sessionID: "one")
+        let key = PushDeviceKey()
+        let sealed = try key.seal(task)
+        let invalid = try key.seal(["started_at": "not a date"])
+        func verify(_ local: TurnActivityState?, _ token: String?, _ expected: String?,
+                    _ envelope: PushEnvelope?, _ keys: [PushDeviceKey]) -> Result<TurnActivityState, TurnActivityVerification.Failure> {
+            TurnActivityVerification.open(local: local, token: token, expected: expected, sealed: envelope, keys: keys)
+        }
+        #expect(verify(task, "ok", "ok", nil, []) == .success(task))
+        #expect(verify(task, nil, "ok", nil, []) == .failure(.missingToken))
+        #expect(verify(task, "ok", nil, nil, []) == .failure(.tokenUnavailable))
+        #expect(verify(task, "old", "ok", nil, []) == .failure(.tokenMismatch))
+        #expect(verify(nil, nil, nil, nil, []) == .failure(.empty))
+        #expect(verify(nil, nil, nil, sealed, []) == .failure(.keyUnavailable))
+        #expect(verify(nil, nil, nil, sealed, [PushDeviceKey()]) == .failure(.decryption))
+        #expect(verify(nil, nil, nil, invalid, [key]) == .failure(.decoding))
+        #expect(verify(nil, nil, nil, sealed, [PushDeviceKey(), key]) == .success(task))
+        let other = TurnActivityState(phase: .needsYou, command: "untrusted")
+        #expect(verify(other, "old", "ok", sealed, [key]) == .success(task))
+    }
+
     @Test("A late placeholder cannot erase a task, last success or measured progress")
     func terminalKeepsTaskEvidence() {
         var gateway = TurnActivityGatewayState(gatewayName: "Test")

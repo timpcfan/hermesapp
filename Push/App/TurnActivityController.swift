@@ -271,7 +271,8 @@ final class TurnActivityController {
                     now: .now
                   ) else { continue }
             let id = activity.id
-            Task { await Self.update(id, to: next, staleDate: Self.staleDate(for: next)) }
+            guard let token = Self.token else { continue }
+            Task { await Self.update(id, to: next, staleDate: Self.staleDate(for: next), token: token) }
         }
     }
 
@@ -439,13 +440,18 @@ final class TurnActivityController {
                 Task { await Self.end(id, with: nil, dismissal: .immediate) }
                 forget(stale)
             }
-            startActivity(gatewayID: gatewayID, workspace: workspace, initialState: snap)
+            // Retry on the foreground scheduler if the shared Keychain is temporarily unavailable.
+            guard let token = Self.token else {
+                nextWait = min(nextWait ?? .infinity, 3)
+                continue
+            }
+            startActivity(gatewayID: gatewayID, workspace: workspace, initialState: snap, token: token)
         }
         startForegroundRefreshIfNeeded()
         return nextWait
     }
 
-    private func startActivity(gatewayID: UUID, workspace: BotWorkspace, initialState: TurnActivityState) {
+    private func startActivity(gatewayID: UUID, workspace: BotWorkspace, initialState: TurnActivityState, token: String) {
         let session = initialState.focusSessionID ?? initialState.sessionID ?? ""
         guard !session.isEmpty else { return }
         let attributes = TurnActivityAttributes(
@@ -460,7 +466,7 @@ final class TurnActivityController {
             let activity = try Activity.request(
                 attributes: attributes,
                 content: .init(
-                    state: .init(initialState, token: Self.token),
+                    state: .init(initialState, token: token),
                     staleDate: Self.staleDate(for: initialState),
                     relevanceScore: initialState.phase == .needsYou ? 100 : 50
                 ),
@@ -750,11 +756,13 @@ final class TurnActivityController {
 
     private func pushState(_ state: TurnActivityState, to activity: Activity<TurnActivityAttributes>) {
         let comparable = Self.comparable(state)
-        guard lastPushedComparable[activity.id] != comparable else { return }
+        // Never suppress the next refresh after a failed credential read, or replace a
+        // verified card with a local state that the widget cannot authenticate.
+        guard lastPushedComparable[activity.id] != comparable, let token = Self.token else { return }
         lastPushedComparable[activity.id] = comparable
         let id = activity.id
         let staleDate = Self.staleDate(for: state)
-        Task { await Self.update(id, to: state, staleDate: staleDate) }
+        Task { await Self.update(id, to: state, staleDate: staleDate, token: token) }
     }
 
     private func endGatewayActivities(gatewayID: UUID, with state: TurnActivityState?, dismissal: ActivityUIDismissalPolicy) {
@@ -959,10 +967,15 @@ final class TurnActivityController {
     }
 
     nonisolated private static func end(_ id: String, with state: TurnActivityState?, dismissal: ActivityUIDismissalPolicy) async {
-        await activity(id)?.end(state.map { .init(state: .init($0, token: token), staleDate: nil) }, dismissalPolicy: dismissal)
+        guard let state, let token else {
+            // Do not leave a stale approval or a working card on screen after the task ends.
+            await activity(id)?.end(nil, dismissalPolicy: .immediate)
+            return
+        }
+        await activity(id)?.end(.init(state: .init(state, token: token), staleDate: nil), dismissalPolicy: dismissal)
     }
 
-    nonisolated private static func update(_ id: String, to state: TurnActivityState, staleDate: Date?) async {
+    nonisolated private static func update(_ id: String, to state: TurnActivityState, staleDate: Date?, token: String) async {
         let relevance: Double = state.phase == .needsYou ? 100 : 50
         await activity(id)?.update(.init(state: .init(state, token: token), staleDate: staleDate, relevanceScore: relevance))
     }

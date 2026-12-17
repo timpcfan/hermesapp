@@ -129,8 +129,29 @@ enum DeviceKey {
     static func state(_ content: TurnActivityAttributes.ContentState, gateway: UUID) -> TurnActivityState {
         // A locked Keychain or a recently rotated device key must not poison subsequent updates.
         let shared = PushShared.current
-        return content.state(keys: content.sealed == nil ? [] : shared.keys(for: gateway),
-                             token: content.local == nil ? nil : shared.activityToken(creating: false))
+        let keys = content.sealed == nil ? [] : shared.keys(for: gateway)
+        let expected = content.local == nil ? nil : shared.activityToken(creating: false)
+        switch TurnActivityVerification.open(local: content.local, token: content.token, expected: expected,
+                                             sealed: content.sealed, keys: keys) {
+        case .success(let state): return state
+        case .failure(let failure):
+            // A failed snapshot may refer to a different chat. Do not reuse the launch chat,
+            // avatar or any action. Keep the diagnostic local to the presentation layer.
+            let message: String
+            switch failure {
+            case .missingToken: message = ActivityTone.label("Local proof missing", "本地更新缺少校验码")
+            case .tokenUnavailable: message = ActivityTone.label("Local key unavailable", "暂时读不到本地校验码")
+            case .tokenMismatch: message = ActivityTone.label("Local proof changed", "本地校验码不匹配")
+            case .empty: message = ActivityTone.label("No update data", "未收到进度内容")
+            case .keyUnavailable:
+                message = shared.gateways.values.contains { $0.appID == gateway }
+                    ? ActivityTone.label("Push key unavailable", "暂时读不到推送密钥")
+                    : ActivityTone.label("Gateway not linked", "未找到推送网关关联")
+            case .decryption: message = ActivityTone.label("Cannot decrypt update", "推送内容解密失败")
+            case .decoding: message = ActivityTone.label("Invalid update format", "推送数据格式异常")
+            }
+            return TurnActivityState(phase: content.phase, step: message, openOnly: true, routeUncertain: true)
+        }
     }
 
     static func showsDetails() -> Bool {
@@ -325,7 +346,7 @@ struct TurnActivityView: View {
             return summary
         }
         if isStale { return ActivityTone.label("Check progress in chat", "进度暂未更新，打开会话查看") }
-        if state.startedAt == nil && state.step == nil { return ActivityTone.label("Check status in Pilot", "打开 Pilot 查看最新进度") }
+        if state.startedAt == nil && state.step == nil { return ActivityTone.label("No step or start time", "未提供步骤和开始时间") }
         let current = ActivityTone.action(state.step)
         if let last = state.lastStep, !last.isEmpty, last != state.step { return current + " · " + ActivityTone.action(last) }
         return current
@@ -1032,6 +1053,8 @@ private struct CompactTrailingView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white.opacity(0.70))
                     .lineLimit(1)
+            } else if state.routeUncertain == true {
+                Image(systemName: "exclamationmark.circle").accessibilityLabel("Check status")
             } else if !hidesDetails, let short = state.shortAction, !short.isEmpty {
                 Text(state.effectiveOtherCount > 0 ? "+\(state.effectiveOtherCount)" : ActivityTone.action(short))
                     .font(.caption.weight(.semibold))
