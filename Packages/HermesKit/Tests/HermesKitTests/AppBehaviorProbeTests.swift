@@ -99,6 +99,15 @@ struct AppBehaviorProbeTests {
         #expect(output.trimmingCharacters(in: .whitespacesAndNewlines) == "[true]")
     }
 
+    @Test func unknownProgressOutcomeDoesNotClaimSuccessOnLockScreenOrIsland() throws {
+        let source = try AppProbe.source("Push/Widgets/HermesWidgets.swift")
+        // The phase is done for failures, too. A signed done frame contains no success flag.
+        let icon = try AppProbe.declaration(in: source, signature: "static func outcomeIcon(")
+        #expect(icon.contains(#"if state.basicKind == .done { return "stop.circle" }"#))
+        #expect(source.contains(#"if state.basicKind == .done { return label("Ended", "已结束") }"#))
+        #expect(source.components(separatedBy: "Image(systemName: ActivityTone.outcomeIcon(state))").count == 4)
+    }
+
     @Test func liveActivityClockSharesTheElapsedTextRun() throws {
         let source = try AppProbe.source("Push/Widgets/HermesWidgets.swift")
         let status = try AppProbe.declaration(in: source, signature: "struct HeaderTrailingStatus: View")

@@ -212,6 +212,22 @@ enum DeviceKey {
 // MARK: - Accent & Tone Helpers
 
 private enum ActivityTone {
+    // Both failed and successful turns end with phase=done. Only donePlan asserts success.
+    static func outcomeIcon(_ state: TurnActivityState) -> String {
+        if state.basicKind == .done { return "stop.circle" }
+        return state.ok == false ? "xmark.circle.fill" : "checkmark.circle.fill"
+    }
+
+    static func outcomeLabel(_ state: TurnActivityState) -> String {
+        if state.basicKind == .done { return label("Ended", "已结束") }
+        return state.ok == false ? label("Interrupted", "已中断") : label("Done", "已完成")
+    }
+
+    static func outcomeColor(_ state: TurnActivityState) -> Color {
+        if state.basicKind == .done { return .secondary }
+        return state.ok == false ? Palette.danger : Palette.success
+    }
+
     /// Adapts a Bot's face hue (or mint accent fallback) for AA legibility on light or dark cards.
     static func accent(for face: FaceLook?, onDark: Bool, increasedContrast: Bool) -> Color {
         guard let color = face?.color else {
@@ -242,7 +258,7 @@ private enum ActivityTone {
         case .needsYou:
             return needsYouTitle(for: state)
         case .done:
-            return state.ok == false ? String(localized: "Didn’t finish") : String(localized: "Done")
+            return outcomeLabel(state)
         }
     }
 
@@ -489,12 +505,12 @@ private struct HeaderTrailingStatus: View {
             .lineLimit(1)
         case .done:
             HStack(spacing: 4) {
-                Image(systemName: state.ok == false ? "xmark.circle.fill" : "checkmark.circle.fill")
+                Image(systemName: ActivityTone.outcomeIcon(state))
                     .font(.caption.weight(.semibold))
-                Text(state.ok == false ? ActivityTone.label("Interrupted", "已中断") : ActivityTone.label("Done", "已完成"))
+                Text(ActivityTone.outcomeLabel(state))
                     .font(.caption.weight(.semibold))
             }
-            .foregroundStyle(state.ok == false ? Palette.danger : Palette.success)
+            .foregroundStyle(ActivityTone.outcomeColor(state))
             .lineLimit(1)
         }
     }
@@ -1138,10 +1154,10 @@ private struct CompactTrailingView: View {
                     .lineLimit(1)
             }
         case .done:
-            Image(systemName: state.ok == false ? "xmark.circle.fill" : "checkmark.circle.fill")
+            Image(systemName: ActivityTone.outcomeIcon(state))
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(state.ok == false ? Palette.danger : Palette.success)
-                .accessibilityLabel(state.ok == false ? "Didn’t finish" : "Done")
+                .foregroundStyle(ActivityTone.outcomeColor(state))
+                .accessibilityLabel(ActivityTone.outcomeLabel(state))
         case .working:
             if isStale {
                 Text("Check")
@@ -1187,10 +1203,10 @@ private struct MinimalActivityView: View {
                 .foregroundStyle(Palette.warning)
                 .accessibilityLabel(ActivityTone.needsYouTitle(for: state))
         case .done:
-            Image(systemName: state.ok == false ? "xmark.circle.fill" : "checkmark.circle.fill")
+            Image(systemName: ActivityTone.outcomeIcon(state))
                 .font(.system(size: 17, weight: .semibold))
-                .foregroundStyle(state.ok == false ? Palette.danger : Palette.success)
-                .accessibilityLabel(state.ok == false ? "Didn’t finish" : "Done")
+                .foregroundStyle(ActivityTone.outcomeColor(state))
+                .accessibilityLabel(ActivityTone.outcomeLabel(state))
         case .working:
             if isStale {
                 Image(systemName: "clock.badge.exclamationmark")
