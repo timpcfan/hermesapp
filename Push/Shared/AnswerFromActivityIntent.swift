@@ -43,4 +43,29 @@ struct AnswerFromActivityIntent: LiveActivityIntent {
         return .result()
     }
 }
+
+/// Only asks the app to render the current encrypted progress. It cannot send or answer.
+struct RefreshProgressIntent: LiveActivityIntent {
+    static let title: LocalizedStringResource = "Refresh progress"
+    static let isDiscoverable = false
+    static var authenticationPolicy: IntentAuthenticationPolicy { .requiresAuthentication }
+
+    @Parameter(title: "Gateway") var gatewayID: String
+    @Parameter(title: "Activity") var activityID: String
+
+    init() {}
+    init(gatewayID: UUID, activityID: String) {
+        self.gatewayID = gatewayID.uuidString
+        self.activityID = activityID
+    }
+
+    func perform() async throws -> some IntentResult {
+        #if !HERMES_WIDGET
+        if let gateway = UUID(uuidString: gatewayID) {
+            await TurnActivityController.refreshProgress(id: activityID, gateway: gateway)
+        }
+        #endif
+        return .result()
+    }
+}
 #endif

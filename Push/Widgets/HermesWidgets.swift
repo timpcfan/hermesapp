@@ -130,7 +130,8 @@ enum DeviceKey {
         let gateway = attributes.gatewayID
         // A locked Keychain or a recently rotated device key must not poison subsequent updates.
         let shared = PushShared.current
-        let keys = content.sealed == nil ? [] : shared.keys(for: gateway)
+        let keyRead = content.sealed == nil ? nil : shared.activityKeys(for: gateway)
+        let keys = keyRead?.keys ?? []
         let read = content.local == nil ? nil : shared.activityTokenRead()
         let expected = read?.token
         switch TurnActivityVerification.open(local: content.local, token: content.token, expected: expected,
@@ -156,13 +157,22 @@ enum DeviceKey {
             case .tokenMismatch: message = ActivityTone.label("Local proof changed", "本地校验码不匹配")
             case .empty: message = ActivityTone.label("No update data", "未收到进度内容")
             case .keyUnavailable:
-                message = shared.gateways.values.contains { $0.appID == gateway }
-                    ? ActivityTone.label("Push key unavailable", "暂时读不到推送密钥")
-                    : ActivityTone.label("Gateway not linked", "未找到推送网关关联")
+                if let status = keyRead?.status {
+                    message = ActivityTone.label("Progress encrypted", "进度已加密") + " (\(status))"
+                } else {
+                    message = ActivityTone.label("Gateway not linked", "未找到推送网关关联")
+                }
             case .decryption: message = ActivityTone.label("Cannot decrypt update", "推送内容解密失败")
             case .decoding: message = ActivityTone.label("Invalid update format", "推送数据格式异常")
             }
-            return TurnActivityState(phase: content.phase, step: message, openOnly: true, routeUncertain: true)
+            if content.phase == .done {
+                return TurnActivityState(phase: .working, step: ActivityTone.label("Ended · Open Pilot for result", "任务已结束，打开 Pilot 查看结果"),
+                                         openOnly: true, routeUncertain: true)
+            }
+            var fallback = TurnActivityState(phase: content.phase, step: message, openOnly: true, routeUncertain: true)
+            fallback.canRefreshProgress = failure == .keyUnavailable && keyRead?.status != nil
+                && content.phase == .working && content.local == nil && content.token == nil && attributes.displayNonce != nil
+            return fallback
         }
     }
 
@@ -265,6 +275,20 @@ private enum ActivityTone {
 
 // MARK: - Lock Screen Card (Height <= 160 pt)
 
+private struct RefreshProgressButton: View {
+    let gatewayID: UUID
+    let activityID: String
+
+    var body: some View {
+        Button(intent: RefreshProgressIntent(gatewayID: gatewayID, activityID: activityID)) {
+            Label(ActivityTone.label("Refresh", "刷新"), systemImage: "arrow.clockwise")
+                .font(.footnote.weight(.semibold))
+                .lineLimit(1).fixedSize().padding(.horizontal, 12).frame(minHeight: 40)
+                .background(.primary.opacity(0.12), in: .capsule)
+        }.buttonStyle(.plain)
+    }
+}
+
 /// Fusion 02 unified Lock Screen card (`liveActivity`, `liveActivityNeedsYou`, `liveActivityDone`).
 struct TurnActivityView: View {
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -329,7 +353,9 @@ struct TurnActivityView: View {
                         Text(detail).font(.footnote).foregroundStyle(.secondary)
                             .lineLimit(state.phase == .done && typeSize < .xxxLarge ? 2 : 1)
                     }.frame(maxWidth: .infinity, alignment: .leading)
-                    if state.hasPlan, let progress = state.progress, state.phase != .done {
+                    if state.canRefreshProgress && !isStale {
+                        RefreshProgressButton(gatewayID: attributes.gatewayID, activityID: activityID)
+                    } else if state.hasPlan, let progress = state.progress, state.phase != .done {
                         ProgressRing(done: progress.done, total: progress.total, tint: accent,
                                      onDark: onDark, size: 38, lineWidth: 3, showsCount: true)
                     } else if state.effectiveOtherCount > 0 {
@@ -964,6 +990,12 @@ private struct IslandExpandedBody: View {
                                 .foregroundStyle(.white.opacity(0.76))
                                 .lineLimit(2)
                         }
+                    } else if state.canRefreshProgress {
+                        HStack {
+                            Text(state.step ?? "").font(.footnote).lineLimit(1)
+                            Spacer(minLength: 4)
+                            RefreshProgressButton(gatewayID: attributes.gatewayID, activityID: activityID)
+                        }.foregroundStyle(.white)
                     } else {
                         WorkingFocusRow(
                             title: displayedTitle,

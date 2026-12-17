@@ -773,6 +773,44 @@ public final class PushShared: @unchecked Sendable {
         return state
     }
 
+    /// App process only. Decrypt with this gateway's installation key before making a
+    /// local, read-only working card. Never promote an approval to a local update.
+    public func verifiedProgress(_ envelope: PushEnvelope, keys: [PushDeviceKey], token: String,
+                                 gateway: UUID, nonce: UUID?, now: Date) -> TurnActivityState? {
+        guard gateways.values.contains(where: { $0.appID == gateway }),
+              case .success(let state) = TurnActivityVerification.open(local: nil, token: nil, expected: nil,
+                                                                      sealed: envelope, keys: keys),
+              state.version == 2, state.phase == .working, state.isOverride != true,
+              state.command == nil, state.question == nil, state.requestID == nil,
+              state.requestKind == nil, state.answer == nil, state.answerable != true,
+              state.endedAt == nil, (state.pendingCount ?? 0) == 0,
+              let session = state.resolvedSessionID(fallback: ""),
+              state.focusSessionID == session,
+              state.normalizedProfile == TurnActivityState.normalizeProfile(state.focusProfile),
+              let date = state.updatedAt, (-60..<900).contains(now.timeIntervalSince(date))
+        else { return nil }
+        return readOnlyActivity(state, token: token, gateway: gateway, nonce: nonce)
+    }
+
+    /// A legacy key may already have been retired. Report the installation's read error,
+    /// never the legacy lookup's expected item-not-found or the query itself.
+    public func activityKeys(for gateway: UUID) -> (keys: [PushDeviceKey], status: OSStatus?) {
+        guard let installation = gateways.first(where: { $0.value.appID == gateway })?.key
+        else { return ([], nil) }
+        var keys: [PushDeviceKey] = []
+        var failure: OSStatus?
+        do {
+            if let key = try deviceKey(installation: installation) { keys.append(key) }
+            else { failure = errSecItemNotFound }
+        } catch let error as KeyError {
+            failure = error.status
+        } catch {
+            failure = errSecDecode
+        }
+        if let legacy = try? legacyKey() { keys.append(legacy) }
+        return (keys, failure)
+    }
+
     private func keyQuery(account: String) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,

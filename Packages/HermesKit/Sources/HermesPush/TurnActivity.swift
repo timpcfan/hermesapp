@@ -53,6 +53,8 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
     }
 
     public var phase: Phase
+    /// Presentation only. Never decoded from a push or serialized into a local update.
+    public var canRefreshProgress = false
     /// The latest step ("Searching the web", "Running a command").
     public var step: String?
     public var startedAt: Date?

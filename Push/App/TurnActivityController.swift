@@ -44,6 +44,7 @@ final class TurnActivityController {
     private var gateways: [UUID: TurnActivityGatewayState] = [:]
     private var conversations: [ObjectIdentifier: TrackedConversation] = [:]
     private var tokenTasks: [String: Task<Void, Never>] = [:]
+    private var progressTasks: [String: Task<Void, Never>] = [:]
     private var pushTokens: [String: String] = [:]
     private var lastPushedComparable: [String: TurnActivityState] = [:]
     private var pendingStart: Task<Void, Never>?
@@ -375,6 +376,14 @@ final class TurnActivityController {
 
     func appDidBecomeActive() {
         isBackground = false
+        for live in Activity<TurnActivityAttributes>.activities where live.activityState == .active {
+            let id = live.id, gateway = live.attributes.gatewayID
+            if progressTasks[id] == nil {
+                observeProgress(of: live)
+            } else if live.content.state.sealed != nil {
+                Task { await Self.refreshProgress(id: id, gateway: gateway) }
+            }
+        }
         reconcileAllGateways()
         scheduleStart()
         startForegroundRefreshIfNeeded()
@@ -476,6 +485,7 @@ final class TurnActivityController {
                 pushType: .token
             )
             lastPushedComparable[activity.id] = Self.comparable(initialState)
+            observeProgress(of: activity)
             observeToken(of: activity, workspace: workspace, gatewayID: gatewayID)
         } catch {
             center.recordActivityError(error)
@@ -791,6 +801,49 @@ final class TurnActivityController {
         )
     }
 
+    // ActivityKit may deliver a sealed snapshot after our local Focus update. As long as
+    // iOS gives the app execution time, let the app open it with the installation key.
+    // Suspended apps can also run this same path from RefreshProgressIntent.
+    private func observeProgress(of activity: Activity<TurnActivityAttributes>) {
+        let id = activity.id, gateway = activity.attributes.gatewayID
+        guard progressTasks[id] == nil else { return }
+        progressTasks[id] = Task { [weak self] in
+            defer { self?.progressTasks[id] = nil }
+            await Self.monitorProgress(id: id, gateway: gateway)
+        }
+    }
+
+    nonisolated static func monitorProgress(id: String, gateway: UUID) async {
+        guard let live = activity(id), live.attributes.gatewayID == gateway else { return }
+        let updates = live.contentUpdates
+        await refreshProgress(id: id, gateway: gateway)
+        for await value in updates {
+            guard !Task.isCancelled else { return }
+            if value.state.sealed != nil {
+                await refreshProgress(id: id, gateway: gateway)
+            }
+        }
+    }
+
+    nonisolated static func refreshProgress(id: String, gateway: UUID) async {
+        guard !Task.isCancelled, let live = activity(id), live.attributes.gatewayID == gateway,
+              live.activityState == .active else { return }
+        let current = live.content, shared = PushShared.current
+        guard let envelope = current.state.sealed, current.state.local == nil, current.state.token == nil,
+              current.state.phase == .working, let stale = current.staleDate, stale > .now,
+              let installation = shared.gateways.first(where: { $0.value.appID == gateway })?.key,
+              let key = try? shared.deviceKey(installation: installation),
+              let token = shared.activityToken(creating: false),
+              let state = shared.verifiedProgress(envelope, keys: [key], token: token, gateway: gateway,
+                                                  nonce: live.attributes.displayNonce, now: .now),
+              shared.gateways[installation]?.appID == gateway,
+              !Task.isCancelled, live.activityState == .active, stale > .now,
+              live.content.staleDate == stale, live.content.state == current.state else { return }
+        // Keep the original expiry and relevance. Never echo a local card or replace a request.
+        await live.update(.init(state: .init(state, token: token), staleDate: stale,
+                                relevanceScore: current.relevanceScore))
+    }
+
     /// Hands the activity's push token and v2 focus to the gateway plugin.
     private func observeToken(of activity: Activity<TurnActivityAttributes>, workspace: BotWorkspace, gatewayID: UUID) {
         let deviceID = center.shared.deviceID
@@ -865,6 +918,7 @@ final class TurnActivityController {
 
     private func forget(_ activity: Activity<TurnActivityAttributes>) {
         let activityID = activity.id
+        progressTasks.removeValue(forKey: activityID)?.cancel()
         tokenTasks.removeValue(forKey: activityID)?.cancel()
         pushTokens.removeValue(forKey: activityID)
         lastPushedComparable.removeValue(forKey: activityID)

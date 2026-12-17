@@ -609,6 +609,15 @@ Rules:
   This checks the token, not a signature over the payload. It cannot authorize an answer.
   Explicit token mismatches, mixed or sealed updates, older cards without a nonce and pending
   requests never use this path. A failed local key read logs only the numeric OSStatus.
+- A sealed update can arrive immediately after a local Focus change. While the app has execution
+  time it observes `contentUpdates` and can re-render the current, unexpired v2 working snapshot
+  locally after opening it with the gateway installation key. The app checks the explicit session,
+  profile and focus, the update time, the current activity, its pinned display proof and privacy
+  settings. It preserves the original stale date. Local updates are ignored by the observer.
+  On a widget key lookup failure, Refresh runs this same check in the app after authentication.
+  Neither path issues a gateway command or copies keys into the App Group. Pending requests and
+  ended cards are ineligible. A suspended app may not process a push automatically. If the final
+  push cannot be opened, the card directs the user to Pilot for the actual result.
 - States (`TurnActivityState`):
   - **Working:** header with Bot face/identity and system elapsed timer; title, prominent current
     sanitized step (never raw tool output, arguments, paths, tokens or reasoning), optional recent

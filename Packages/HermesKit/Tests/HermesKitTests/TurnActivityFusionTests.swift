@@ -5,6 +5,60 @@ import Testing
 
 @Suite("Turn Activity Fusion 02")
 struct TurnActivityFusionTests {
+    @Test func sealedProgressCanBeRedisplayedByTheAppOnlyAfterVerification() throws {
+        let suite = "pilot.relay.\(UUID().uuidString)"
+        let app = PushShared(suiteName: suite)
+        defer { app.defaults.removePersistentDomain(forName: suite) }
+        let gateway = UUID(), nonce = UUID(), key = PushDeviceKey()
+        let token = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+        _ = app.remember(installationID: "fixture", appID: gateway, name: "Test")
+        app.pinActivityDisplay(token: token, gateway: gateway, nonce: nonce)
+        var task = TurnActivityState(phase: .working, step: "Reading files", startedAt: base,
+                                     title: "Focused", progress: .init(done: 3, total: 4), version: 2,
+                                     sessionID: "second", profile: "blue", focusSessionID: "second", focusProfile: "blue",
+                                     updatedAt: base)
+        let sealed = try key.seal(task)
+        func relay(_ envelope: PushEnvelope, _ keys: [PushDeviceKey], _ challenge: UUID? = nonce) -> TurnActivityState? {
+            app.verifiedProgress(envelope, keys: keys, token: token, gateway: gateway, nonce: challenge, now: base)
+        }
+        #expect(relay(sealed, []) == nil)
+        #expect(relay(sealed, [PushDeviceKey()]) == nil)
+        #expect(relay(sealed, [key], nil) == nil)
+        #expect(relay(sealed, [key], UUID()) == nil)
+        let displayed = try #require(relay(sealed, [key]))
+        #expect(displayed.progress?.done == 3 && displayed.title == "Focused")
+        #expect(displayed.sessionID == "second" && displayed.profile == "blue")
+        #expect(displayed.openOnly == true && displayed.answerable == false)
+        #expect(app.readOnlyActivity(displayed, token: token, gateway: gateway, nonce: nonce) == displayed)
+        task.phase = .needsYou
+        task.command = "private"
+        let request = try key.seal(task)
+        #expect(relay(request, [key]) == nil)
+        task.phase = .working
+        let mixed = try key.seal(task)
+        #expect(relay(mixed, [key]) == nil)
+        task.command = nil
+        task.sessionID = nil
+        let ambiguous = try key.seal(task)
+        #expect(relay(ambiguous, [key]) == nil)
+        task.sessionID = "second"
+        task.focusProfile = "other"
+        let crossed = try key.seal(task)
+        #expect(relay(crossed, [key]) == nil)
+        #expect(app.verifiedProgress(sealed, keys: [key], token: token, gateway: gateway, nonce: nonce,
+                                     now: base.addingTimeInterval(901)) == nil)
+        app.preferences.showDetails = .never
+        #expect(relay(sealed, [key]) == nil)
+        app.defaults.set(Data([255]), forKey: "push.preferences")
+        #expect(relay(sealed, [key]) == nil)
+        app.preferences = PushPreferences()
+        app.preferences.liveActivity = false
+        #expect(relay(sealed, [key]) == nil)
+        app.preferences = PushPreferences()
+        app.gateways = [:]
+        #expect(relay(sealed, [key]) == nil)
+    }
+
     @Test func displayProofIsLocalReadOnlyAndBoundToOneActivity() throws {
         let suite = "pilot.display.\(UUID().uuidString)"
         let app = PushShared(suiteName: suite)
