@@ -12,6 +12,9 @@ public struct FileRefusal: Error, Sendable, Equatable, LocalizedError {
     public enum Reason: Sendable, Equatable {
         /// This Hermes has no file uploads (`file.attach` came in backend contract v2).
         case notSupported
+        case videoUnsupported
+        case videoRejected
+        case videoUnconfirmed
         /// Larger than Hermes takes; `cap` is its limit as Hermes wrote it ("256 MB").
         case tooLarge(cap: String?)
         /// Larger than this Hermes reads in one go, before 0.23.1 (`FileUpload.olderHermesLimit`).
@@ -79,6 +82,12 @@ public struct FileRefusal: Error, Sendable, Equatable, LocalizedError {
 
     public var errorDescription: String? {
         switch reason {
+        case .videoUnsupported:
+            "This Hermes can't take videos. Update Hermes on its computer to 1.0.6 or later to send “\(name)”."
+        case .videoRejected:
+            "Hermes couldn't take “\(name)” as a video. Try an MP4 or MOV file."
+        case .videoUnconfirmed:
+            "Hermes didn't confirm the video “\(name)”. Check the connection and send it again."
         case .notSupported:
             "This Hermes can't take files. Update Hermes on its computer to send “\(name)”."
         case .tooLarge(let cap?):

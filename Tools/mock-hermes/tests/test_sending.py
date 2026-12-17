@@ -527,6 +527,54 @@ class Sending(MockCase):
 
 
 
+class LegacyVideo(MockCase):
+    flags = ("--hermes-version", "1.0.6")
+
+    def test_video_is_staged_for_one_prompt_and_can_be_taken_back(self):
+        ws, sid, _ = self.open_chat()
+        params = {"session_id": sid, "filename": "trip.MOV", "ext": "mov", "content_base64": "AAAA"}
+        reply = self.rpc(ws, "media.attach_bytes", params)
+        self.assertIn("result", reply)
+        clip = reply["result"]
+        self.assertEqual((clip["attached"], clip["kind"], clip["bytes"]), (True, "video", 3))
+        self.assertNotIn("mime", clip)
+        self.assertTrue(self.rpc(ws, "image.detach", {"session_id": sid, "path": clip["path"]})["result"]["detached"])
+        clip = self.rpc(ws, "media.attach_bytes", params)["result"]
+        self.assertIn("result", self.submit(ws, sid, "describe"))
+        self.assertFalse(self.rpc(ws, "image.detach", {"session_id": sid, "path": clip["path"]})["result"]["detached"])
+        self.assertEqual(self.rpc(ws, "media.attach_bytes", dict(params, ext="txt"))["error"]["code"], 4016)
+
+
+class AuthorityVideo(MockCase):
+    flags = ("--hermes-version", "1.0.6", "--session-authority")
+
+    def test_admission_needs_a_staged_path_and_its_video_type(self):
+        ws, sid, _ = self.open_chat()
+        params = {"session_id": sid, "profile": "default", "filename": "trip.mp4", "ext": "mp4", "content_base64": "AAAA"}
+        reply = self.rpc(ws, "media.attach_bytes", params)
+        self.assertIn("result", reply)
+        clip = reply["result"]
+        self.assertEqual((clip["attached"], clip["mime"], clip["kind"]), (True, "video/mp4", "video"))
+        self.assertEqual(self.refusal(self.rpc(ws, "media.attach_bytes", dict(params, content_base64="?")))[:2],
+                         (4001, "invalid_params"))
+        self.assertEqual(self.refusal(self.rpc(ws, "media.attach_bytes", dict(params, profile="missing")))[:2],
+                         (4001, "profile_mismatch"))
+        photo = self.rpc(ws, "image.attach_bytes", {"session_id": sid, "content_base64": AuthorityPhotos.PNG})["result"]
+        refs = [{"path": item["path"], "mime": item["mime"]} for item in [photo, clip]]
+        wrong = [dict(refs[1], mime="image/png")]
+        self.assertEqual(self.refusal(self.submit(ws, sid, "describe", attachments=wrong, submission_id="bad"))[:2],
+                         (4001, "invalid_params"))
+        answer = self.submit(ws, sid, "describe", attachments=refs, submission_id="mixed")
+        self.assertEqual(answer["result"]["status"], "queued")
+
+
+class OlderVideo(MockCase):
+    def test_missing_media_method(self):
+        ws, sid, _ = self.open_chat()
+        reply = self.rpc(ws, "media.attach_bytes", {"session_id": sid, "filename": "trip.mp4", "content_base64": "AAAA"})
+        self.assertEqual(reply["error"]["code"], -32601)
+
+
 class AuthorityPhotos(MockCase):
     """Photos on Hermes Agent 0.23.4's session authority (`docs/development.md`): staged in the Bot's
     image cache, so they outlive the runtime that staged them, and admitted only by a prompt that names them."""

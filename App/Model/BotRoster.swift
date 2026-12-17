@@ -1554,7 +1554,9 @@ final class BotRoster {
     /// (`PromptSubmitContract`): read from that socket, since a reconnect may reach another Hermes.
     func submitPrompt(_ submit: PromptSubmitContract, timeout: Duration = .seconds(60)) async throws -> JSONValue {
         let socket = try await liveSocket()
-        return try await socket.request("prompt.submit", submit.params(sessionAuthority: await socket.sessionAuthority), timeout: timeout)
+        let authority = await socket.sessionAuthority
+        try submit.images.checkVideoRoute(sessionAuthority: authority)
+        return try await socket.request("prompt.submit", submit.params(sessionAuthority: authority), timeout: timeout)
     }
 
     /// One new chat's `session.create`, with the params the socket carrying it takes

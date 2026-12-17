@@ -193,6 +193,8 @@ final class ConversationModel: Identifiable {
     var attachments: [ImageAttachment] = []
     /// Documents going with the next message.
     var files: [FileAttachment] = []
+    /// A selection can still be downloading when the person presses Send.
+    var pendingAttachmentImports = 0
     /// Skills chosen from the "/" menu for the next message, up to five (`composerSkills`).
     var skills: [String] = []
     /// The standing goal set with `/goal`, pinned above the composer until cleared.
@@ -683,11 +685,13 @@ final class ConversationModel: Identifiable {
     /// The modes this chat's transport can do: all five over the gateway protocol; the API server
     /// can steer a run and the app can hold a message.
     var availableFollowUpModes: [FollowUpMode] {
-        usesGateway ? FollowUpMode.allCases : [.steer, .sendNext]
+        if files.contains(where: \.isVideo) { return [.sendNext] }
+        return usesGateway ? FollowUpMode.allCases : [.steer, .sendNext]
     }
 
     /// What Send does with the text while a turn runs.
     var followUpMode: FollowUpMode {
+        if files.contains(where: \.isVideo) { return .sendNext }
         // A queued message being edited goes back in the queue unless another mode is picked.
         if editingQueued != nil { return isWorking ? followUpPick ?? .sendNext : .sendNext }
         // A turn that can't take a note: what's typed waits for it in Up Next.
@@ -702,6 +706,7 @@ final class ConversationModel: Identifiable {
     /// steer the running turn, queue it behind a turn that can't take it, or send the first
     /// queued message. Never nothing while there's something to send.
     var sendAction: ComposerSend? {
+        guard pendingAttachmentImports == 0 else { return nil }
         // Skills go with a new turn; a running one can't be steered with them alone.
         let hasContent = hasDraftText || replyingTo.hasComments || !attachments.isEmpty || !files.isEmpty || (!skills.isEmpty && !isWorking)
         return ComposerSend.decide(ComposerSend.State(
@@ -2742,7 +2747,11 @@ final class ConversationModel: Identifiable {
     func send() {
         // A passage's comment editor that is open owns ⌘Return and the composer: nothing in the
         // field goes out until the comment is saved or cancelled.
-        guard quoteEdit == nil else { return }
+        guard pendingAttachmentImports == 0, quoteEdit == nil else { return }
+        if editing != nil, files.contains(where: \.isVideo) {
+            addReceipt(String(localized: "Finish editing before sending a video."), symbol: "info.circle")
+            return
+        }
         guard allowsQuotedSend() else { return }
         if (!attachments.isEmpty || !files.isEmpty), pickedHelperTarget != nil || draftCommand != nil {
             addReceipt(String(localized: "Remove attachments before sending to a helper or running a command."), symbol: "info.circle")
@@ -3825,6 +3834,7 @@ final class ConversationModel: Identifiable {
     /// Sends what's in the field while a turn runs, the way `mode` says (the chip's pick, or the
     /// default). Editing a queued message, Send puts it back in its place.
     func sendFollowUp(_ mode: FollowUpMode? = nil) {
+        guard pendingAttachmentImports == 0 else { return }
         guard quoteEdit == nil else { return }
         guard allowsQuotedSend() else { return }
         guard editingQueued != nil || canSendFollowUp else { return }
@@ -4521,6 +4531,10 @@ final class ConversationModel: Identifiable {
     /// Steer Now: a queued message goes into the running turn as a steer.
     func steerNow(_ item: QueuedFollowUp) {
         guard let item = queue.first(where: { $0.id == item.id }) else { return }
+        guard !item.files.contains(where: \.isVideo) else {
+            addReceipt(String(localized: "Videos need their own turn. Use Send Next."), symbol: "info.circle")
+            return
+        }
         if item.hasAttachments {
             steerAttachments(item)
             return
@@ -6381,7 +6395,9 @@ extension ConversationModel {
         defer { transcription?.cancel() }
         var submitted: SentPrompt?
         var tries = 0
-        // Photos staged for this message and not taken back yet (`StagedImages`).
+        let videoCount = files.filter(\.isVideo).count
+        var retriedLegacyVideo = false
+        // Photos and videos staged for this message and not taken back yet (`StagedImages`).
         var staged = StagedImages()
         var stagedOn: String?
         // Until Hermes has the message, a busy or away gateway makes it wait, not fail: with no
@@ -6398,13 +6414,15 @@ extension ConversationModel {
                 }
                 guard await roster.untilConnected() else { throw CancellationError() }
                 var runtime = try await ensureRuntime()
-                guard try await roster.allowsPromptPhotos(images.count) else {
+                guard try await roster.allowsPromptPhotos(images.count + videoCount) else {
                     discardHandTypedPrompt(submissionID: messageID.uuidString)
                     isBotTurnOpen = false
-                    restoreDraft(text: text, images: images, files: files, error: PromptSubmitContract.photoLimitRefusal)
+                    let refusal = videoCount == 0
+                        ? PromptSubmitContract.photoLimitRefusal : PromptSubmitContract.mediaLimitRefusal
+                    restoreDraft(text: text, images: images, files: files, error: refusal)
                     return
                 }
-                if isBotChat, ["/new", "/reset", "/compact", "/compress"].contains(command) {
+                if isBotChat, videoCount == 0, ["/new", "/reset", "/compact", "/compress"].contains(command) {
                     endDelivery()
                     try await compactBotChat(runtime: runtime, wasReset: command == "/new" || command == "/reset")
                     isBotTurnOpen = false
@@ -6432,7 +6450,10 @@ extension ConversationModel {
                         }
                         references = []
                         for file in files {
-                            references.append(try await attach(file, runtime: runtime, roster: roster, staged: &staged))
+                            if let reference = try await attach(file, runtime: runtime, roster: roster,
+                                                                staged: &staged) {
+                                references.append(reference)
+                            }
                         }
                         break uploading
                     } catch where PromptSubmitContract.isStaleSession(error) && !resumed {
@@ -6505,15 +6526,30 @@ extension ConversationModel {
                 watchQuietTurn()
                 // The backend forgot this runtime id (a restart): resume, set the chat's model and
                 // effort on the new one, and send it again, once.
-                let answer = try await PromptSubmitContract.submittingOnce(submit) { submit in
-                    try await submitWatched(submit, roster: roster)
-                } resume: {
-                    runtimeSessionID = nil
-                    runtime = try await ensureRuntime()
-                    if !isBotChat {
-                        runtime = try await applyRunSettings(runtime: runtime, roster: roster)
+                let answer: JSONValue?
+                if staged.videoAuthority == false {
+                    // A legacy runtime holds the bytes itself. A stale submit must restage the
+                    // entire selection on the resumed runtime before the prompt can go again.
+                    do {
+                        answer = try await submitWatched(submit, roster: roster)
+                    } catch where !retriedLegacyVideo && PromptSubmitContract.isStaleSession(error) {
+                        retriedLegacyVideo = true
+                        await takeBack(staged, runtime: runtime, roster: roster)
+                        staged = StagedImages()
+                        runtimeSessionID = nil
+                        continue sending
                     }
-                    return runtime
+                } else {
+                    answer = try await PromptSubmitContract.submittingOnce(submit) { submit in
+                        try await submitWatched(submit, roster: roster)
+                    } resume: {
+                        runtimeSessionID = nil
+                        runtime = try await ensureRuntime()
+                        if !isBotChat {
+                            runtime = try await applyRunSettings(runtime: runtime, roster: roster)
+                        }
+                        return runtime
+                    }
                 }
                 endDelivery()
                 chatWaitAttempts = 0
@@ -6767,11 +6803,12 @@ extension ConversationModel {
         if outgoingIsKept || delivery == .waiting { saveOutbox() }
     }
 
-    /// Uploads a file for the next prompt and returns what goes into the prompt for it: a PDF's
+    /// Uploads a file and returns any text it adds to the prompt. A video adds none. A PDF's
     /// pages go as images (`pdf.attach`, which needs pdftoppm on the gateway), anything else, or
     /// a PDF the gateway can't render or Hermes 1.0 (no `pdf.attach`), as an `@file:` reference
     /// (`file.attach`).
-    private func attach(_ file: FileAttachment, runtime: String, roster: BotRoster, staged: inout StagedImages) async throws -> String {
+    private func attach(_ file: FileAttachment, runtime: String, roster: BotRoster,
+                        staged: inout StagedImages) async throws -> String? {
         // The file goes whole in one socket frame, and a Hermes before 0.23.1 closes the socket on a
         // frame over 16 MiB: the message would never arrive, and a Bot Chat would try again forever.
         if file.data.count > FileUpload.olderHermesLimit {
@@ -6779,6 +6816,14 @@ extension ConversationModel {
             if file.data.count > FileUpload.limit(hermesVersion: version) {
                 throw FileRefusal.tooLargeForThisHermes(name: file.name)
             }
+        }
+        if file.isVideo {
+            let authority = try await roster.sessionAuthority()
+            try await staged.attachVideo(name: file.name, data: file.data, scope: mediaParams(runtime: runtime, [:]),
+                                         sessionAuthority: authority) { call in
+                try await roster.request(call.method, call.params, timeout: .seconds(120))
+            }
+            return nil
         }
         // Hermes 1.0's session authority has no `pdf.attach`: a PDF goes as a file there.
         if file.isPDF, (try? await roster.sessionAuthority()) != true {

@@ -135,7 +135,7 @@ public enum BackendDomain: String, CaseIterable, Hashable, Sendable, Codable {
 
         // Socket JSON-RPC method names
         if lower.hasPrefix("prompt.") || lower == "image.attach_bytes" || lower == "image.detach"
-            || lower == "pdf.attach" || lower == "file.attach"
+            || lower == "pdf.attach" || lower == "file.attach" || lower == "media.attach_bytes"
             || lower == "session.interrupt" || lower == "session.steer" || lower == "session.redirect"
         {
             return .turns

@@ -55,6 +55,8 @@ design's component names, used in code comments.
   waits, attachments use the selected mode and leave the question open. An approval still
   defaults to Send Next. Explicit Send Next keeps the ordinary queue and upload behavior.
   Steer with attachments requires the gateway socket and a live reply without selected skills.
+  Videos need a prompt of their own. A selection containing a video uses Send Next, and
+  Steer Now leaves it in Up Next with an explanation.
   Unsupported combinations show a notice and keep the message for the person to send.
 - **Fall-backs.**
   - Skills without attachments still wait for the next turn.

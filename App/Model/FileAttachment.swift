@@ -5,7 +5,7 @@ import PDFKit
 import UniformTypeIdentifiers
 
 /// A document going with the next message (`composerFiles`): a PDF, a log, source, anything.
-/// Over the gateway protocol it's uploaded (`file.attach` / `pdf.attach`); the API server has
+/// Over the gateway protocol it's uploaded (`file.attach` / `pdf.attach` / `media.attach_bytes`); the API server has
 /// no upload, so its text goes inline.
 nonisolated struct FileAttachment: Identifiable, Equatable, Sendable {
     let id = UUID()
@@ -19,8 +19,15 @@ nonisolated struct FileAttachment: Identifiable, Equatable, Sendable {
         UTType(filenameExtension: (name as NSString).pathExtension)?.conforms(to: .pdf) ?? false
     }
 
+    var isVideo: Bool {
+        if FileUpload.videoExtension(for: name) != nil { return true }
+        guard let type = UTType(filenameExtension: (name as NSString).pathExtension) else { return false }
+        return type.conforms(to: .movie) || type.conforms(to: .video)
+    }
+
     var symbol: String {
-        isPDF ? "doc.richtext.fill" : "doc.text"
+        if isVideo { return "video.fill" }
+        return isPDF ? "doc.richtext.fill" : "doc.text"
     }
 
     var mimeType: String {
@@ -33,6 +40,7 @@ nonisolated struct FileAttachment: Identifiable, Equatable, Sendable {
 
     /// The file as text for the API server, or `nil` when it isn't text (or a PDF with a text layer).
     var inlineText: String? {
+        guard !isVideo else { return nil }
         if isPDF {
             guard let text = PDFDocument(data: data)?.string?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else { return nil }
             return text
@@ -41,13 +49,32 @@ nonisolated struct FileAttachment: Identifiable, Equatable, Sendable {
         return text
     }
 
+    /// A video must never be downgraded to a document or inlined as text.
+    func validate(usesGateway: Bool, fromPhotos: Bool = false) throws {
+        if fromPhotos || isVideo {
+            guard usesGateway else { throw LoadError.videoNeedsGateway }
+            guard FileUpload.videoExtension(for: name) != nil else { throw LoadError.unsupportedVideo(name) }
+            guard !data.isEmpty else { throw LoadError.unreadable(name) }
+        } else if !usesGateway, inlineText == nil {
+            throw LoadError.needsGateway(name)
+        }
+    }
+
     enum LoadError: LocalizedError {
         case tooLarge(String)
         case unreadable(String)
         case notDownloaded(String)
+        case videoNeedsGateway
+        case unsupportedVideo(String)
+        case needsGateway(String)
 
         var errorDescription: String? {
             switch self {
+            case .videoNeedsGateway: String(localized: "Connect to a Hermes server to send videos.")
+            case .unsupportedVideo(let name):
+                String(localized: "“\(name)” isn't a supported video format. Try an MP4 or MOV file.")
+            case .needsGateway(let name):
+                String(localized: "“\(name)” isn't text. Connect to a Hermes server to send other files.")
             case .tooLarge(let name): String(localized: "“\(name)” is too large to send. Files can be up to 20 MB.")
             case .unreadable(let name): String(localized: "“\(name)” couldn't be read.")
             case .notDownloaded(let name): String(localized: "“\(name)” couldn't be downloaded. Check your connection and attach it again.")

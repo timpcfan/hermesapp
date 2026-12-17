@@ -27,6 +27,11 @@ public struct PromptSubmitContract: Sendable, Equatable {
         .server(status: 409, code: HermesError.photoLimitCode, message: String(localized: "Hermes takes up to \(authorityPhotoLimit) photos per message. Remove some and send it again."))
     }
 
+    public static var mediaLimitRefusal: HermesError {
+        let message = String(localized: "Send up to \(authorityPhotoLimit) photos and videos per message in total.")
+        return .server(status: 409, code: HermesError.photoLimitCode, message: message)
+    }
+
     public var sessionID: String
     public var text: String
     /// The Bot whose chat it is. The session authority routes the message to that Bot's own

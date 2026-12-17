@@ -41,6 +41,15 @@ public enum FileUpload {
         return parts + Array(repeating: 0, count: max(0, 3 - parts.count))
     }
 
+    /// The video containers Hermes accepts through `media.attach_bytes` (`agent/media_input.py`).
+    public static func videoExtension(for name: String) -> String? {
+        let ext = (name as NSString).pathExtension.lowercased()
+        switch ext {
+        case "mp4", "mov", "m4v", "mkv", "avi", "mpeg", "mpg", "3gp", "wmv", "flv", "webm": return ext
+        default: return nil
+        }
+    }
+
     /// The name a picked file goes under: a package or folder (a Pages document, a folder from
     /// Files) goes as a zip of it, named for it.
     public static func uploadName(_ name: String, isFolder: Bool) -> String {

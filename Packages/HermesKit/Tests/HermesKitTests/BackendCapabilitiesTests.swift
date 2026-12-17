@@ -70,6 +70,7 @@ struct BackendCapabilitiesTests {
         ("session.branch_stored", BackendDomain.sessions),
         ("prompt.submit", BackendDomain.turns),
         ("image.attach_bytes", BackendDomain.turns),
+        ("media.attach_bytes", BackendDomain.turns),
         ("pdf.attach", BackendDomain.turns),
         ("file.attach", BackendDomain.turns),
         ("session.interrupt", BackendDomain.turns),

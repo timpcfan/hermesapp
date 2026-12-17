@@ -216,16 +216,20 @@ def rotate_token(body):
         return {"ok": True, "blips": ROTATION["blips"], "refuse": ROTATION["refuse"]}
 
 
-def ws_max_bytes():
-    """The largest socket message Hermes reads: uvicorn's 16 MiB default before 0.23.1, then 384 MiB
-    (hermes-agent `hermes_cli/web_server_boundary.py`, `_DESKTOP_ATTACHMENT_WS_MAX_BYTES`)."""
+def hermes_version_parts():
     parts = []
     for part in CONFIG["hermes_version"].lstrip("vV").split("."):
         digits = "".join(itertools.takewhile(str.isdigit, part))
         if not digits:
             break
         parts.append(int(digits))
-    return 384 * 1024 * 1024 if (parts + [0, 0, 0])[:3] >= [0, 23, 1] else 16 * 1024 * 1024
+    return (parts + [0, 0, 0])[:3]
+
+
+def ws_max_bytes():
+    """The largest socket message Hermes reads: uvicorn's 16 MiB default before 0.23.1, then 384 MiB
+    (hermes-agent `hermes_cli/web_server_boundary.py`, `_DESKTOP_ATTACHMENT_WS_MAX_BYTES`)."""
+    return 384 * 1024 * 1024 if hermes_version_parts() >= [0, 23, 1] else 16 * 1024 * 1024
 
 
 ATTACHMENTS_DIR = pathlib.Path(tempfile.gettempdir()) / "hermes-mock" / "attachments"
@@ -1325,7 +1329,11 @@ def begin_turn(sid, stored, text, add):
     """The turn's user row and its start. Hermes with `dashboard.turn_isolation` stores the row only once
     the turn's own process starts (`_persist_turn_start`), a while after the turn began: only the live
     session's `inflight` has it meanwhile (`--turn-isolation SECONDS`)."""
-    text, extra = image_turn_row(text, RUNTIME[sid].get("turn_images") or [], refs=CONFIG.get("image_refs", False))
+    paths = RUNTIME[sid].get("turn_images") or []
+    videos = [path for path in paths if pathlib.PurePosixPath(path).suffix in VIDEO_MIMES]
+    if videos:
+        text = "\n".join(filter(None, [text, *(f"[Video attached at: {path}]" for path in videos)]))
+    text, extra = image_turn_row(text, [path for path in paths if path not in videos], refs=CONFIG.get("image_refs", False))
     late = CONFIG.get("turn_isolation") or 0
     if late <= 0:
         add(stored, "user", text, **extra)
@@ -3392,16 +3400,15 @@ def prompt_attachments(runtime, params):
     if not CONFIG.get("session_authority"):
         return None
     # Hermes's `admit_attachments` (`gateway/session_ingress_media.py`@v0.23.4:150-175): absent or null
-    # names none; a list holds 1 to 10 photos, each named by a photo type and the path of a file in the
-    # Bot's image cache, which only `image.attach_bytes` puts there. The runtime that staged it doesn't matter.
+    # names none. Photos and videos share ten slots and must come from the selected Bot’s cache.
     refs = params.get("attachments")
     if refs is None:
         return []
     with LOCK:
-        staged = set(STAGED_IMAGES.get(runtime["profile"], {}))
+        staged = dict(STAGED_IMAGES.get(runtime["profile"], {}))
     if (not isinstance(refs, list) or not refs or len(refs) > 10
             or any(not isinstance(ref, dict) or set(ref) != {"path", "mime"} or not isinstance(ref["path"], str)
-                   or ref["mime"] not in IMAGE_MIMES.values() or ref["path"] not in staged for ref in refs)):
+                   or ref["path"] not in staged or staged[ref["path"]] != ref["mime"] for ref in refs)):
         raise RPCError(4001, "invalid_params", {"reason": "invalid_params"})
     return [ref["path"] for ref in refs]
 
@@ -3622,6 +3629,60 @@ def _decode_base64_payload(raw):
         return base64.b64decode(text, validate=True)
     except Exception as exc:
         raise RPCError(4017, f"invalid base64 payload: {exc}")
+
+
+VIDEO_MIMES = {".mp4": "video/mp4", ".m4v": "video/mp4", ".mov": "video/quicktime", ".mkv": "video/x-matroska",
+               ".avi": "video/x-msvideo", ".mpeg": "video/mpeg", ".mpg": "video/mpeg", ".3gp": "video/3gpp",
+               ".wmv": "video/x-ms-wmv", ".flv": "video/x-flv", ".webm": "video/webm"}
+
+
+def method_media_attach_bytes(params):
+    """Video subset of Hermes 1.0.6's media.attach_bytes. As with photos only the path is retained."""
+    if hermes_version_parts() < [1, 0, 6]:
+        raise RPCError(-32601, "unknown method: media.attach_bytes")
+    _, runtime = runtime_for(params)
+    authority = CONFIG.get("session_authority")
+
+    def refuse(code, message):
+        if authority:
+            raise RPCError(4001, "invalid_params", {"reason": "invalid_params"})
+        raise RPCError(code, message)
+
+    if authority:
+        if (set(params) - {"session_id", "profile", "filename", "ext", "content_base64", "data"}
+                or any(not isinstance(value, str) for value in params.values())):
+            refuse(4001, "invalid_params")
+        check_authority_scope(params, runtime)
+    raw = (params.get("content_base64") or params.get("data") or "").strip()
+    if not raw:
+        refuse(4015, "content_base64 required")
+    ext = params.get("ext", "").strip() or pathlib.PurePosixPath(params.get("filename", "")).suffix
+    ext = "." + ext.lower().lstrip(".") if ext else ""
+    if ext not in VIDEO_MIMES:
+        refuse(4016, f"unsupported media: {ext or 'no extension'}")
+    try:
+        data = _decode_base64_payload(re.sub(r"\s+", "", raw))
+    except RPCError:
+        refuse(4017, "data is not valid base64")
+    if not data:
+        refuse(4017, "media is empty")
+    if len(data) > 64 * 1024 * 1024:
+        refuse(4018, f"media too large ({len(data)} bytes; cap is 64 MB)")
+    name = f"clip_{uuid.uuid4().hex[:8]}{ext}"
+    folder = "cache/images" if authority else "media"
+    path = f"{PROFILES[runtime['profile']]['path']}/{folder}/{name}"
+    result = {"attached": True, "kind": "video", "name": name, "path": path, "bytes": len(data),
+              "count": 1, "remainder": "", "text": f"[User attached video: {name}]"}
+    with LOCK:
+        if authority:
+            result["mime"] = VIDEO_MIMES[ext]
+            STAGED_IMAGES.setdefault(runtime["profile"], {})[path] = result["mime"]
+        else:
+            staged = runtime.setdefault("attached_images", [])
+            staged.append(path)
+            result["count"] = sum(pathlib.PurePosixPath(item).suffix in VIDEO_MIMES for item in staged)
+    print(f"[backend] media.attach_bytes staged {name} ({len(data)} bytes) in {runtime['stored']}", flush=True)
+    return result
 
 
 def method_file_attach(params):
@@ -3880,6 +3941,7 @@ METHODS = {
     "session.events.since": method_events_since,
     "prompt.submit": method_prompt_submit,
     "image.attach_bytes": method_image_attach_bytes,
+    "media.attach_bytes": method_media_attach_bytes,
     "image.detach": method_image_detach,
     "file.attach": method_file_attach,
     "pdf.attach": method_pdf_attach,

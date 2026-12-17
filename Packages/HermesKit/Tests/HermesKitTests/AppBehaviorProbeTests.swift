@@ -66,6 +66,35 @@ private enum AppProbe {
 
 @Suite("App behavior probes")
 struct AppBehaviorProbeTests {
+    @Test func videosFromFilesStayBinaryAndRespectTheReadLimit() throws {
+        let upload = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Sending/FileUpload.swift")
+        let file = try AppProbe.source("App/Model/FileAttachment.swift")
+            .replacingOccurrences(of: "import HermesKit", with: "")
+        let program = #"""
+        \#(upload)
+        \#(file)
+        let url = FileManager.default.temporaryDirectory.appending(path: "clip-\(UUID()).MOV")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("synthetic".utf8).write(to: url)
+        let video = try FileAttachment.load(url)
+        try video.validate(usesGateway: true)
+        do { try video.validate(usesGateway: false) }
+        catch FileAttachment.LoadError.videoNeedsGateway { print("needs gateway") }
+        let unknown = FileAttachment(name: "clip.tmp", data: video.data)
+        do { try unknown.validate(usesGateway: true, fromPhotos: true) }
+        catch FileAttachment.LoadError.unsupportedVideo { print("unsupported") }
+        print(video.inlineText == nil, video.symbol)
+        print(FileAttachment(name: "notes.txt", data: video.data).inlineText ?? "missing")
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: UInt64(FileUpload.appLimit + 1))
+        try handle.close()
+        do { _ = try FileAttachment.load(url) }
+        catch FileAttachment.LoadError.tooLarge { print("over limit") }
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("needs gateway\nunsupported\ntrue video.fill\nsynthetic\nover limit"))
+    }
+
     @Test func liveActivityRetriesSameTaskAfterTokenRecovers() throws {
         let source = try AppProbe.source("Push/App/TurnActivityController.swift")
         let method = try AppProbe.declaration(in: source, signature: "private func pushState(_ state: TurnActivityState, to activity:")

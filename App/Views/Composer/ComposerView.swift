@@ -180,18 +180,12 @@ struct ComposerView: View {
         #if os(macOS)
         .modifier(QuoteCommentEditor(conversation: conversation, atSelection: false))
         #endif
-        .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4, matching: .images)
+        .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4,
+                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
         .onChange(of: photoSelection) { _, items in
             guard !items.isEmpty else { return }
             photoSelection = []
-            Task {
-                for item in items {
-                    if let data = try? await item.loadTransferable(type: Data.self),
-                       let attachment = await ImageAttachment.make(from: data) {
-                        conversation.attachments.append(attachment)
-                    }
-                }
-            }
+            Task { await attachPhotos(items) }
         }
         .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
@@ -966,9 +960,54 @@ struct ComposerView: View {
 
     // MARK: Files
 
+    private func attachPhotos(_ items: [PhotosPickerItem]) async {
+        conversation.pendingAttachmentImports += 1
+        defer { conversation.pendingAttachmentImports -= 1 }
+        var problems: [String] = []
+        for item in items {
+            let types = item.supportedContentTypes
+            let isMovie = types.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
+            if isMovie {
+                guard conversation.usesGateway else {
+                    problems.append(String(localized: "Connect to a Hermes server to send videos."))
+                    continue
+                }
+                do {
+                    guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
+                        throw FileAttachment.LoadError.unreadable(String(localized: "Video"))
+                    }
+                    var file = try movie.result.get()
+                    // Photos sometimes supplies a temporary name without a suffix.
+                    if !file.isVideo,
+                       let ext = types.first(where: { $0.conforms(to: .movie) })?.preferredFilenameExtension {
+                        file.name = "video-\(file.id.uuidString).\(ext)"
+                    }
+                    try addFile(file, fromPhotos: true)
+                } catch let error as FileAttachment.LoadError {
+                    problems.append(error.localizedDescription)
+                } catch {
+                    problems.append(String(localized: "The video couldn't be opened. Download it and try again."))
+                }
+            } else if let data = try? await item.loadTransferable(type: Data.self),
+                      let attachment = await ImageAttachment.make(from: data) {
+                conversation.attachments.append(attachment)
+            } else {
+                problems.append(String(localized: "The photo couldn't be opened. Try picking it again."))
+            }
+        }
+        if !problems.isEmpty { attachError = problems.joined(separator: "\n") }
+    }
+
+    private func addFile(_ file: FileAttachment, fromPhotos: Bool = false) throws {
+        try file.validate(usesGateway: conversation.usesGateway, fromPhotos: fromPhotos)
+        conversation.files.append(file)
+    }
+
     /// Images become image attachments; anything else goes as a file. The API server can only
     /// take files it can read as text.
     private func attachFiles(_ urls: [URL]) async {
+        conversation.pendingAttachmentImports += 1
+        defer { conversation.pendingAttachmentImports -= 1 }
         var problems: [String] = []
         for url in urls {
             if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true, conversation.supportsImages {
@@ -980,11 +1019,7 @@ struct ComposerView: View {
             }
             do {
                 let file = try await Task.detached { try FileAttachment.load(url) }.value
-                if !conversation.usesGateway, file.inlineText == nil {
-                    problems.append(String(localized: "“\(file.name)” isn't text, and this chat can only send text files and PDFs without a connected Hermes server."))
-                    continue
-                }
-                conversation.files.append(file)
+                try addFile(file)
             } catch {
                 problems.append(error.localizedDescription)
             }
@@ -1213,7 +1248,7 @@ struct ComposerView: View {
     private var attachMenu: some View {
         Menu {
             Section {
-                Button("Photos", systemImage: "photo.on.rectangle") { showsPhotoPicker = true }
+                Button("Photos and Videos", systemImage: "photo.on.rectangle") { showsPhotoPicker = true }
                     .disabled(!conversation.supportsImages)
                 #if os(iOS)
                 if DeviceCamera.isAvailable {
@@ -1616,6 +1651,22 @@ private struct LevelMeter: View {
 }
 
 // MARK: - Files
+
+/// Photos owns the URL only during import. Check its size and read inside the transfer,
+/// keeping the original load error so an oversized video gets the 20 MB explanation.
+private nonisolated struct PickedMovie: Transferable {
+    let result: Result<FileAttachment, FileAttachment.LoadError>
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(importedContentType: .movie) { received in
+            do {
+                return PickedMovie(result: .success(try FileAttachment.load(received.file)))
+            } catch let error as FileAttachment.LoadError {
+                return PickedMovie(result: .failure(error))
+            }
+        }
+    }
+}
 
 /// File and PDF chips (`composerFiles`): the name with a remove button.
 private struct FileChips: View {

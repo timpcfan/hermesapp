@@ -598,6 +598,11 @@ swapped for the turn's own row when it drains and left as it is when Stop emptie
 Hermes does. Every refusal but the owner's busy one leaves staged photos for the next prompt, as Hermes does,
 until `image.detach` takes them back by the `path` `image.attach_bytes` answered, and a turn takes
 what was staged for it. A message that is exactly "stop talking" answers `{voice_stopped: true}`.
+With `--hermes-version 1.0.6` the mock supports video uploads via `media.attach_bytes`. It checks
+base64 and the container suffix, and retains a placeholder path. It does no stream decoding.
+`--session-authority` requires `{path, mime}` in `prompt.submit` for each video and photo, ten
+combined. Without it a clip is queued until the next prompt or `image.detach`. Older versions
+return -32601 for the video method.
 Files attach as on Hermes, and the backend log prints each one's name and size as it arrives
 (`file.attach`, `pdf.attach`, then the `@file:` references `prompt.submit` carried). A file whose
 name has "refuseupload" is refused as a full disk would be (5028 `[Errno 28] No space left on
