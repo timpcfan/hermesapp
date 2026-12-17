@@ -249,33 +249,43 @@ private struct PhonePickerModel {
     }
 }
 
-/// Only record routes we leave, never the requested destination. Keep one extra so a
-/// refusal that restores the current route also restores its previous shortcut.
-private struct PhoneModelHistory {
-    private var chat: UUID?
-    private var profile: String?
-    private var routes: [ModelSelection] = []
+private struct PhoneFavorite: Codable, Hashable {
+    var model: ModelSelection
+    var effort: ReasoningEffort?
 
-    mutating func leave(_ model: PhonePickerModel, chat: UUID, profile: String?) {
-        if self.chat != chat || self.profile != profile { routes = [] }
-        self.chat = chat
-        self.profile = profile
-        guard let selection = model.selection, model.options?.offers(selection) == true else { return }
-        routes = [selection] + routes.filter { $0 != selection }.prefix(1)
+    func levels(in options: ModelOptions?) -> [ReasoningEffort] {
+        PhonePickerModel(.init(id: model.model, provider: model.provider, name: model.shortName), options: options).levels
     }
 
-    func recent(for model: PhonePickerModel, chat: UUID, profile: String?) -> ModelSelection? {
-        guard self.chat == chat, self.profile == profile, let options = model.options else { return nil }
-        return routes.first { route in
-            guard options.offers(route), PhonePickerModel.route(route) != model.route else { return false }
-            // A row with an ambiguous short name might already be on this route.
-            return model.selection != nil || (model.route != route.model && model.route != route.shortName)
-        }
+    func available(in options: ModelOptions?) -> Bool {
+        guard options?.offers(model) == true else { return false }
+        return effort.map { levels(in: options).contains($0) } ?? true
+    }
+
+    static func key(bot: UUID, profile: String) -> String {
+        "modelFavorites.v1.\(bot.uuidString).\(profile)"
+    }
+
+    static func load(_ key: String, defaults: UserDefaults = .standard) -> [Self] {
+        guard let data = defaults.data(forKey: key),
+              let items = try? JSONDecoder().decode([Self].self, from: data) else { return [] }
+        var seen = Set<Self>()
+        return items.filter { seen.insert($0).inserted }
+    }
+
+    static func save(_ items: [Self], key: String, defaults: UserDefaults = .standard) {
+        guard let data = try? JSONEncoder().encode(items) else { return }
+        defaults.set(data, forKey: key)
     }
 }
 
 private extension ConversationModel {
     var phonePickerModel: PhonePickerModel { PhonePickerModel(chipModel, options: modelOptions) }
+
+    var favoritesKey: String {
+        guard let workspace else { return "unbound.\(id)" }
+        return PhoneFavorite.key(bot: workspace.bot.id, profile: modelProfile ?? workspace.bot.profileName ?? "default")
+    }
 
     var useProfileDefaults: String {
         let profile = ChatHeader.profile(of: modelProfile, home: workspace?.bot.profileName)
@@ -290,26 +300,29 @@ private extension ConversationModel {
     var all = false
     var openingList = false
     var lastLevel: ReasoningEffort = .medium
-    private var history = PhoneModelHistory()
+    var openingFavorites = false
+    var managing = false
+
+    func manage() {
+        openingFavorites = true
+        quick = false
+    }
 
     func showAll() {
         openingList = true
         quick = false
     }
 
-    func recent(in chat: ConversationModel) -> ModelSelection? {
-        history.recent(for: chat.phonePickerModel, chat: chat.id, profile: chat.modelProfile)
-    }
-
-    func select(_ selection: ModelSelection?, in chat: ConversationModel, workspace: BotWorkspace) {
+    func select(_ selection: ModelSelection?, in chat: ConversationModel, workspace: BotWorkspace,
+                favorite: PhoneFavorite? = nil) {
         guard chat.modelConfirmation == nil else { return }
         if let selection, chat.modelOptions?.offers(selection) != true { return }
-        let current = chat.phonePickerModel
-        if current.selection != selection {
-            history.leave(current, chat: chat.id, profile: chat.modelProfile)
-        }
+        if let favorite, !favorite.available(in: chat.modelOptions) { return }
         chat.pickModel(selection)
-        if selection == nil {
+        if let favorite {
+            chat.reasoningEffort = favorite.effort
+            if let effort = favorite.effort { lastLevel = effort }
+        } else if selection == nil {
             lastLevel = .medium
             chat.reasoningEffort = nil
         } else {
@@ -328,8 +341,7 @@ nonisolated private struct ModelChipBounds: SwiftUI.PreferenceKey {
     }
 }
 
-/// The chip supplies the horizontal position, the whole panel supplies the top edge.
-/// Neither a multiline draft nor the accessibility chip row sits under the popover.
+/// Attach to the center of the chip’s upper edge, including multiline drafts.
 struct PhoneModelPickerAnchor: ViewModifier {
     let conversation: ConversationModel
     let workspace: BotWorkspace
@@ -350,13 +362,14 @@ struct PhoneModelPickerAnchor: ViewModifier {
                         if let bounds {
                             let width = max(1, panel.size.width)
                             let x = min(1, max(0, panel[bounds].midX / width))
+                            let top = panel[bounds].minY
                             let room = ComposerMenuRoom.height(
-                                ceiling: ceiling, panelTop: panel.frame(in: .global).minY, spacing: 14
+                                ceiling: ceiling, panelTop: panel.frame(in: .global).minY + top, spacing: 14
                             )
                             Color.clear
                                 .allowsHitTesting(false)
                                 .popover(isPresented: $picker.quick,
-                                         attachmentAnchor: .point(UnitPoint(x: x, y: 0)), arrowEdge: .bottom) {
+                                         attachmentAnchor: .point(UnitPoint(x: x, y: top / max(1, panel.size.height))), arrowEdge: .bottom) {
                                     PhoneQuickPicker(conversation: conversation, workspace: workspace, picker: picker)
                                         .frame(width: min(346, width))
                                         .frame(maxHeight: max(100, room))
@@ -365,6 +378,9 @@ struct PhoneModelPickerAnchor: ViewModifier {
                                 }
                         }
                     }
+                }
+                .sheet(isPresented: $picker.managing, onDismiss: restoreFocus) {
+                    PhoneFavoritesManager(conversation: conversation, picker: picker)
                 }
                 .sheet(isPresented: $picker.all, onDismiss: restoreFocus) {
                     ModelPickerView(conversation: conversation, workspace: workspace) { picker.all = false }
@@ -381,6 +397,8 @@ struct PhoneModelPickerAnchor: ViewModifier {
                 .onChange(of: conversation.modelProfile) { reset() }
                 .onChange(of: conversation.modelConfirmation) { _, confirmation in
                     if confirmation != nil {
+                        picker.managing = false
+                        picker.openingFavorites = false
                         picker.openingList = false
                         picker.quick = false
                         picker.all = false
@@ -398,7 +416,10 @@ struct PhoneModelPickerAnchor: ViewModifier {
 
     private func quickClosed() {
         // Wait for the popover to leave before presenting a sheet from the same panel.
-        if picker.openingList {
+        if picker.openingFavorites {
+            picker.openingFavorites = false
+            picker.managing = true
+        } else if picker.openingList {
             picker.openingList = false
             detent = .large
             picker.all = true
@@ -432,7 +453,14 @@ private struct PhoneQuickPicker: View {
                 Button {
                     picker.select(nil, in: conversation, workspace: workspace)
                 } label: {
-                    Label(conversation.useProfileDefaults, systemImage: "arrow.counterclockwise")
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.counterclockwise")
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(conversation.useProfileDefaults)
+                            Text((conversation.modelOptions?.model ?? "Unknown model") + " · Effort unknown")
+                                .font(.caption).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                         .font(.subheadline)
                         .foregroundStyle(Theme.secondaryText)
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
@@ -481,44 +509,194 @@ private struct PhoneQuickPicker: View {
     }
 
     private var shortcuts: some View {
-        let layout = typeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: 0))
-            : AnyLayout(HStackLayout(spacing: 6))
-        return layout {
-            if let recent = picker.recent(in: conversation) {
-                Button {
-                    picker.select(recent, in: conversation, workspace: workspace)
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.left.arrow.right").font(.caption)
-                        Text(ModelNames.display(recent.model))
-                            .font(.subheadline.weight(.medium))
-                            .lineLimit(typeSize.isAccessibilitySize ? nil : 1)
-                            .minimumScaleFactor(0.8)
+        let items = PhoneFavorite.load(conversation.favoritesKey)
+        return VStack(spacing: 0) {
+            HStack {
+                Text("Quick Pick").font(.subheadline.weight(.semibold))
+                Spacer()
+                Button(action: picker.manage) {
+                    Image(systemName: "ellipsis").font(.headline)
+                        .frame(width: 44, height: 44).contentShape(Rectangle())
+                }
+                .accessibilityLabel("Manage Favorites")
+                .accessibilityIdentifier("modelPicker.favorites")
+            }
+            if items.isEmpty {
+                Button(action: picker.manage) {
+                    Label("Add Favorites", systemImage: "plus")
+                        .font(.subheadline).frame(maxWidth: .infinity, minHeight: 44)
+                        .background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 12))
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 7) {
+                        ForEach(items, id: \.self) { item in
+                            card(item)
+                                .containerRelativeFrame(.horizontal, count: typeSize.isAccessibilitySize ? 1 : 3,
+                                                        span: 1, spacing: 7)
+                        }
                     }
-                    .padding(.horizontal, 11)
-                    .padding(.vertical, 7)
-                    .frame(minHeight: 35)
-                    .background(Theme.controlFill, in: Capsule())
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
                 }
-                .accessibilityLabel(pickerText("Switch back to \(PhonePickerModel.route(recent))"))
-                .accessibilityIdentifier("modelPicker.recent")
             }
-            if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
-            Button(action: picker.showAll) {
-                HStack(spacing: 2) {
-                    Text(pickerText("All models"))
-                    Image(systemName: "chevron.right").font(.caption).accessibilityHidden(true)
-                }
-                .font(.subheadline)
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .layoutPriority(1)
-            .accessibilityIdentifier("modelPicker.all")
         }
+    }
+
+    private func card(_ item: PhoneFavorite) -> some View {
+        let available = item.available(in: conversation.modelOptions)
+        let selected = available && item.model == conversation.phonePickerModel.selection
+            && item.effort == conversation.reasoningEffort
+        let subtitle = available ? item.subtitle(conversation.modelOptions) : "Unavailable"
+        return Button {
+            picker.select(item.model, in: conversation, workspace: workspace, favorite: item)
+        } label: {
+            VStack(spacing: 4) {
+                Text(ModelNames.display(item.model.model)).font(.footnote.weight(.semibold))
+                    .lineLimit(2, reservesSpace: true).minimumScaleFactor(0.8)
+                Text(subtitle).font(.caption).foregroundStyle(.secondary)
+            }
+            .multilineTextAlignment(.center)
+            .frame(maxWidth: .infinity).padding(.vertical, 8)
+            .background(selected ? Color.accentColor.opacity(0.15) : Theme.controlFill,
+                        in: RoundedRectangle(cornerRadius: 12))
+            .overlay { if selected { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.accentColor) } }
+        }
+        .disabled(!available)
+        .accessibilityLabel(PhonePickerModel.route(item.model) + ", " + subtitle)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct PhoneFavoritesManager: View {
+    let conversation: ConversationModel
+    let picker: PhoneModelPicker
+    let key: String
+    @State private var items: [PhoneFavorite]
+    @State private var editing: PhoneFavorite?
+    @State private var original: PhoneFavorite?
+
+    init(conversation: ConversationModel, picker: PhoneModelPicker) {
+        self.conversation = conversation
+        self.picker = picker
+        key = conversation.favoritesKey
+        _items = State(initialValue: PhoneFavorite.load(conversation.favoritesKey))
+    }
+
+    private var options: ModelOptions? { conversation.modelOptions }
+    private var routes: [ModelSelection] {
+        (options?.usableProviders ?? []).flatMap { provider in
+            provider.models.compactMap { id in
+                provider.isUnavailable(id) ? nil : ModelSelection(provider: provider.slug, model: id)
+            }
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    ForEach(items, id: \.self) { item in
+                        Button {
+                            original = item
+                            editing = item
+                        } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(PhonePickerModel.route(item.model)).foregroundStyle(.primary)
+                                Text(item.available(in: options) ? item.subtitle(options) : "Unavailable")
+                                    .font(.subheadline).foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .onMove { items.move(fromOffsets: $0, toOffset: $1) }
+                    .onDelete { items.remove(atOffsets: $0) }
+                } footer: {
+                    Text("Drag to reorder. Swipe to delete. Favorites are saved on this device for this profile.")
+                }
+                Button {
+                    let current = conversation.phonePickerModel.selection
+                    guard let model = current.flatMap({ routes.contains($0) ? $0 : nil }) ?? routes.first else { return }
+                    var item = PhoneFavorite(model: model, effort: conversation.reasoningEffort)
+                    if model != current || !item.available(in: options) { item.effort = nil }
+                    original = nil
+                    editing = item
+                } label: {
+                    Label("Add Favorite", systemImage: "plus")
+                }
+                .disabled(routes.isEmpty)
+                .accessibilityIdentifier("favorites.add")
+            }
+            .navigationTitle("Favorites")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { picker.managing = false } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        guard key == conversation.favoritesKey else { return }
+                        PhoneFavorite.save(items, key: key)
+                        picker.managing = false
+                    }.accessibilityIdentifier("favorites.done")
+                }
+            }
+            .navigationDestination(isPresented: Binding(get: { editing != nil }, set: { if !$0 { editing = nil } })) {
+                if let item = editing { editor(item) }
+            }
+        }
+    }
+
+    private func editor(_ item: PhoneFavorite) -> some View {
+        let levels = item.levels(in: options)
+        let duplicate = item != original && items.contains(item)
+        return Form {
+            Picker("Model", selection: Binding(get: { item.model }, set: { route in
+                var next = PhoneFavorite(model: route, effort: item.effort)
+                if !next.available(in: options) { next.effort = nil }
+                editing = next
+            })) {
+                if !routes.contains(item.model) { Text("Unavailable").tag(item.model) }
+                ForEach(routes, id: \.self) { route in
+                    Text(PhonePickerModel.route(route)).tag(route)
+                }
+            }.pickerStyle(.navigationLink)
+            if !levels.isEmpty {
+                Picker("Reasoning effort", selection: Binding(get: { item.effort }, set: {
+                    editing = PhoneFavorite(model: item.model, effort: $0)
+                })) {
+                    Text("Auto").tag(nil as ReasoningEffort?)
+                    ForEach(levels) { Text(phoneEffortTitle($0)).tag(Optional($0)) }
+                    if let effort = item.effort, !levels.contains(effort) {
+                        Text("Unavailable").tag(Optional(effort)).disabled(true)
+                    }
+                }.pickerStyle(.inline)
+            } else if options?.offers(item.model) == true {
+                Text("Reasoning is unavailable for this model.").foregroundStyle(.secondary)
+                if item.effort != nil { Button("Clear Effort") { editing?.effort = nil } }
+            }
+            if duplicate { Text("Already in Favorites").foregroundStyle(.secondary) }
+            if let original {
+                Button("Remove Favorite", role: .destructive) {
+                    items.removeAll { $0 == original }
+                    editing = nil
+                }
+            }
+        }
+        .navigationTitle(original == nil ? "Add Favorite" : "Edit Favorite")
+        .toolbar {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Save") {
+                    if let original, let index = items.firstIndex(of: original) { items[index] = item }
+                    else { items.append(item) }
+                    editing = nil
+                }
+                .disabled(duplicate || !item.available(in: options))
+                .accessibilityIdentifier("favorites.save")
+            }
+        }
+    }
+}
+
+private extension PhoneFavorite {
+    func subtitle(_ options: ModelOptions?) -> String {
+        levels(in: options).isEmpty ? "No reasoning" : phoneEffortTitle(effort)
     }
 }
 

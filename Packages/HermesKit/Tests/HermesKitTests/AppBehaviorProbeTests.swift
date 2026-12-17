@@ -127,7 +127,7 @@ struct AppBehaviorProbeTests {
         \#(try AppProbe.source(models + "ModelNames.swift"))
         \#(try AppProbe.source(models + "ComposerChipModel.swift"))
         \#(try AppProbe.declaration(in: picker, signature: "struct PhonePickerModel {"))
-        \#(try AppProbe.declaration(in: picker, signature: "struct PhoneModelHistory {"))
+        \#(try AppProbe.declaration(in: picker, signature: "struct PhoneFavorite: Codable, Hashable {"))
 
         var options = try ModelOptions.read(Data("""
         {"providers":[
@@ -148,26 +148,26 @@ struct AppBehaviorProbeTests {
         precondition(c.levels.isEmpty && c.effort(.max) == nil)
 
         let chat = UUID()
-        var history = PhoneModelHistory()
-        history.leave(a, chat: chat, profile: "work")
-        precondition(history.recent(for: b, chat: chat, profile: "work") == a.selection)
-        precondition(history.recent(for: model("a", "two"), chat: chat, profile: "work") == a.selection)
-        precondition(history.recent(for: model("one/a", nil), chat: chat, profile: "work") == nil)
-        precondition(history.recent(for: model("a", nil), chat: chat, profile: "work") == nil)
-        precondition(history.recent(for: b, chat: UUID(), profile: "work") == nil)
-        precondition(history.recent(for: b, chat: chat, profile: "home") == nil)
-        // A rejected switch returns to A. Its target B must never become the shortcut.
-        precondition(history.recent(for: a, chat: chat, profile: "work") == nil)
-        // A → B succeeded, then B → C was declined. Keep A available from B.
-        history.leave(b, chat: chat, profile: "work")
-        precondition(history.recent(for: b, chat: chat, profile: "work") == a.selection)
-        precondition(history.recent(for: c, chat: chat, profile: "work") == b.selection)
-        history.leave(a, chat: chat, profile: "work")
-        options.providers[0].unavailableModels = ["a"]
-        precondition(history.recent(for: model("lab/b"), chat: chat, profile: "work") == nil)
+        let low = PhoneFavorite(model: b.selection!, effort: .low)
+        let high = PhoneFavorite(model: b.selection!, effort: .high)
+        let auto = PhoneFavorite(model: c.selection!, effort: nil)
+        precondition(low.available(in: options) && high.available(in: options) && auto.available(in: options))
+        precondition(!PhoneFavorite(model: b.selection!, effort: .off).available(in: options))
+        precondition(!PhoneFavorite(model: c.selection!, effort: .high).available(in: options))
+        precondition(!low.available(in: nil))
+        let suite = chat.uuidString
+        let store = UserDefaults(suiteName: suite)!
+        let key = PhoneFavorite.key(bot: chat, profile: "work")
+        PhoneFavorite.save([high, low, auto, high], key: key, defaults: store)
+        precondition(PhoneFavorite.load(key, defaults: store) == [high, low, auto])
+        precondition(PhoneFavorite.key(bot: chat, profile: "home") != key)
+        precondition(PhoneFavorite.key(bot: UUID(), profile: "work") != key)
+        store.removePersistentDomain(forName: suite)
+        options.providers[0].unavailableModels = ["lab/b"]
+        precondition(!low.available(in: options))
         options.providers[0].unavailableModels = []
         options.providers[0].authenticated = false
-        precondition(history.recent(for: model("a", "two"), chat: chat, profile: "work") == nil)
+        precondition(!high.available(in: options))
         print("ok")
         """#
         #expect(try AppProbe.run(program) == "ok\n")
