@@ -86,7 +86,9 @@ struct ActivityProgressTests {
                                               expectedToken: nil, isStale: false, now: f.now).get()
             }
             #expect(render([], -25291)?.basicKind == .read)
-            #expect(render([PushDeviceKey()], -25291)?.basicKind == .read)
+            // A wrong but readable key must never turn a decryption failure into a signed display.
+            #expect(render([PushDeviceKey()], -25291) == nil)
+            #expect(render([], -26275) == nil) // errSecDecode is a malformed key, not a locked keychain.
             #expect(render([f.device], nil)?.title == "Private")
             #expect(render([f.device], -25291)?.basicKind == nil)
             #expect(render([PushDeviceKey()], nil) == nil)

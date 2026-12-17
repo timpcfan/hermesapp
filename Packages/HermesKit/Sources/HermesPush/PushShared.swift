@@ -869,13 +869,19 @@ public final class PushShared: @unchecked Sendable {
     ) -> Result<TurnActivityState, TurnActivityVerification.Failure> {
         let verified = TurnActivityVerification.open(local: content.local, token: content.token, expected: expectedToken,
                                                       sealed: content.sealed, keys: keys)
-        // Record signed revisions even when the full snapshot opens. An unrelated legacy
-        // key can remain readable while the installation key is locked.
-        let basic = readOnlyProgress(content, gateway: attributes.gatewayID, nonce: attributes.displayNonce,
-                                     isStale: isStale, now: now)
-        if case .failure(let failure) = verified, let keyStatus, keyStatus != errSecSuccess,
-           failure == .keyUnavailable || failure == .decryption, let basic {
-            return .success(basic)
+        // Record signed revisions for successful opens, too. If any key was readable,
+        // a failed open is an integrity failure and cannot use the display fallback.
+        switch verified {
+        case .success:
+            _ = readOnlyProgress(content, gateway: attributes.gatewayID, nonce: attributes.displayNonce,
+                                 isStale: isStale, now: now)
+        case .failure(.keyUnavailable):
+            if let keyStatus, [errSecNotAvailable, errSecInteractionNotAllowed, errSecItemNotFound].contains(keyStatus),
+               let basic = readOnlyProgress(content, gateway: attributes.gatewayID, nonce: attributes.displayNonce,
+                                            isStale: isStale, now: now) {
+                return .success(basic)
+            }
+        case .failure: break
         }
         return verified
     }
