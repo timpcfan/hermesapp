@@ -1,6 +1,6 @@
-// What the relay accepts. The relay must never carry readable content: every alert is one of the
-// kind-only titles below, everything else rides in the sealed `hermes` envelope (or the sealed Live
-// Activity state), and only the Hermes app's topics are allowed. The one alert without an envelope
+// What the relay accepts. User text stays sealed. Alerts use the kind-only titles below, and
+// optional Live Activity progress carries only fixed kinds, numbers and a signature.
+// Only the Hermes app's topics are allowed. The one alert without an envelope
 // is a badge-only one, `{aps: {badge}}` at priority 5 and nothing else: the plugin setting the app
 // icon's count while the app is away (docs/notifications.md §2, Reading). Pure functions, unit-tested.
 
@@ -28,6 +28,8 @@ export const ALERT_BODIES = new Set(["Open Hermes to see it.", "Open Hermes to a
 export const CATEGORIES = new Set(["APPROVAL", "QUESTION", "REPLY", "MESSAGE", "TASK", "OPEN", "MEMORY", "CARD", "BOARD"]);
 export const LEVELS = new Set(["passive", "active", "time-sensitive"]);
 export const PHASES = new Set(["working", "needsYou", "done"]);
+const WORK_KINDS = new Set(["work", "search", "read", "write", "build", "test", "think"]);
+const FULL_WORK_KINDS = new Set(["inspectCode", "runTests", "fetchPage", "editFile", "planTasks", "buildApp"]);
 export const DEFAULT_TOPICS = ["co.caffeinatedcode.hermes", "co.caffeinatedcode.hermes.dev"];
 export const MAX_PAYLOAD_BYTES = 4096;
 export const MAX_BADGE = 9999;
@@ -67,6 +69,33 @@ export function isEnvelope(value: unknown): boolean {
     base64Length(value.epk) === 32 &&
     base64Length(value.box) >= 28
   );
+}
+
+const inRange = (value: unknown, min: number, max: number): value is number =>
+  typeof value === "number" && Number.isInteger(value) && !Object.is(value, -0) && value >= min && value <= max;
+
+/** The widget verifies the signature against its pinned key. The relay checks only the wire format. */
+function isBasicProgress(value: unknown, phase: string, aps: Record<string, unknown>): boolean {
+  if (!isObject(value) || !onlyKeys(value, ["v", "mode", "kind", "at", "start", "rev", "completed", "total", "others", "sig"]))
+    return false;
+  const { v, mode, kind, at, start, rev, completed, total, others, sig } = value;
+  if (v !== 1 || (mode !== "balanced" && mode !== "full") || typeof kind !== "string") return false;
+  if (!inRange(at, 1, 4_102_444_800) || at !== aps.timestamp || !inRange(start, 0, at)) return false;
+  if (!inRange(rev, 1, 2_147_483_647) || !inRange(others, 0, 999)) return false;
+  if (!inRange(total, 0, 9999) || !inRange(completed, 0, total)) return false;
+  // A 64-byte signature leaves just two significant bits in the last base64 digit.
+  if (typeof sig !== "string" || !/^[A-Za-z0-9+/]{85}[AQgw]==$/.test(sig)) return false;
+
+  if ("alert" in aps || "sound" in aps) return false;
+  if ("stale-date" in aps && !Number.isSafeInteger(aps["stale-date"])) return false;
+  if ("dismissal-date" in aps && !Number.isSafeInteger(aps["dismissal-date"])) return false;
+  if ("relevance-score" in aps && !Number.isFinite(aps["relevance-score"])) return false;
+  if (phase === "done") {
+    return aps.event === "end" && (kind === "done" ||
+      (mode === "full" && kind === "donePlan" && completed === total && total > 0));
+  }
+  return phase === "working" && aps.event === "update" &&
+    (WORK_KINDS.has(kind) || (mode === "full" && FULL_WORK_KINDS.has(kind)));
 }
 
 function checkAlert(alert: unknown): string | null {
@@ -111,15 +140,18 @@ function checkPayload(type: PushType, payload: Record<string, unknown>, priority
     if (Object.keys(aps).length !== 1 || aps["content-available"] !== 1) return "background aps must be {content-available: 1}";
     return null;
   }
-  // Live Activity: only the phase is in the clear; the widget opens `sealed`.
+  // Live Activity progress is optional and never replaces the sealed state.
   if (!onlyKeys(payload, ["aps"])) return "Live Activity payload may only hold aps";
   if (!onlyKeys(aps, ["timestamp", "event", "content-state", "stale-date", "relevance-score", "alert", "sound", "dismissal-date"]))
     return "aps holds a field the relay doesn't forward";
   if (aps.event !== "update" && aps.event !== "end") return "event must be update or end";
   if (typeof aps.timestamp !== "number") return "timestamp is required";
   const state = aps["content-state"];
-  if (!isObject(state) || !onlyKeys(state, ["phase", "sealed"]) || !PHASES.has(String(state.phase)) || !isEnvelope(state.sealed))
-    return "content-state must be {phase, sealed}";
+  if (!isObject(state) || !onlyKeys(state, ["phase", "sealed", "basic"]) ||
+      typeof state.phase !== "string" || !PHASES.has(state.phase) || !isEnvelope(state.sealed))
+    return "invalid Live Activity content-state";
+  if ("basic" in state && !isBasicProgress(state.basic, state.phase, aps))
+    return "invalid Live Activity basic progress";
   if (aps.alert !== undefined) {
     const problem = checkAlert(aps.alert);
     if (problem) return problem;

@@ -1,5 +1,9 @@
 import Foundation
 
+public enum ActivityProgressMode: String, Codable, Sendable, CaseIterable {
+    case strict, balanced, full
+}
+
 /// Settings → Notifications (`docs/notifications.md` §5). The gateway decides what to send, so
 /// these sync to every registered gateway (the plugin's `preferences` command); `showDetails`
 /// is applied on the device.
@@ -27,6 +31,10 @@ public struct PushPreferences: Codable, Sendable, Hashable {
     public var bots = Bots.mentions
     public var background = true
     public var liveActivity = true
+    public var progressMode = ActivityProgressMode.balanced
+    public var effectiveProgressMode: ActivityProgressMode {
+        liveActivity && showsText ? progressMode : .strict
+    }
     /// `never` keeps every notification to its kind ("Reply ready on Home Server"). `always` and
     /// `unlocked` (older builds' default) both carry the text; the Lock Screen hides it until
     /// unlock when iPhone's Show Previews says When Unlocked.
@@ -45,6 +53,7 @@ public struct PushPreferences: Codable, Sendable, Hashable {
         case approvals, passwords, replies, tasks, bots, background
         case replyAfter = "reply_after"
         case liveActivity = "live_activity"
+        case progressMode = "progress_mode"
         case showDetails = "show_details"
         case mentionNames = "mention_names"
     }
@@ -60,7 +69,14 @@ public struct PushPreferences: Codable, Sendable, Hashable {
         bots = (try? c.decodeIfPresent(Bots.self, forKey: .bots)) ?? defaults.bots
         background = try c.decodeIfPresent(Bool.self, forKey: .background) ?? defaults.background
         liveActivity = try c.decodeIfPresent(Bool.self, forKey: .liveActivity) ?? defaults.liveActivity
-        showDetails = (try? c.decodeIfPresent(ShowDetails.self, forKey: .showDetails)) ?? defaults.showDetails
+        // Old, valid installations predate progress_mode. Malformed privacy settings never opt in.
+        showDetails = (try? c.decode(ShowDetails.self, forKey: .showDetails)) ?? .never
+        if c.contains(.progressMode) {
+            progressMode = (try? c.decode(ActivityProgressMode.self, forKey: .progressMode)) ?? .strict
+        }
+        if c.contains(.liveActivity), (try? c.decode(Bool.self, forKey: .liveActivity)) == nil {
+            liveActivity = false
+        }
         mentionNames = try c.decodeIfPresent([String].self, forKey: .mentionNames) ?? []
     }
 }

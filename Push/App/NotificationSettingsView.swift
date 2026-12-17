@@ -6,6 +6,37 @@ import ActivityKit
 import LocalAuthentication
 #endif
 
+#if os(iOS)
+struct LiveActivityPrivacyPicker: View {
+    @Binding var preferences: PushPreferences
+
+    var body: some View {
+        if preferences.liveActivity {
+            if preferences.showsText {
+                Picker("Live Activity Privacy", selection: $preferences.progressMode) {
+                    Text("Strict").tag(ActivityProgressMode.strict)
+                    Text("Balanced (Recommended)").tag(ActivityProgressMode.balanced)
+                    Text("Full").tag(ActivityProgressMode.full)
+                }
+                .pickerStyle(.menu)
+            }
+            Text(explanation).font(.footnote).foregroundStyle(.secondary)
+        }
+    }
+
+    private var explanation: String {
+        switch preferences.effectiveProgressMode {
+        case .strict:
+            "Strict keeps progress encrypted. Details may be unavailable while locked. Changes reach each gateway when it reconnects."
+        case .balanced:
+            "The relay and Apple can see timing, counts and general actions. Task names, replies and requests stay encrypted."
+        case .full:
+            "The relay and Apple can also see specific actions like editing a file or finishing a plan. File names, task names, replies and requests stay encrypted."
+        }
+    }
+}
+#endif
+
 /// Settings → Notifications (`settingsNotifications`, `settingsNotificationsOff`,
 /// `macSettingsNotifications`). The gateway decides what to send, so changes sync to every gateway
 /// this device is registered with.
@@ -96,6 +127,7 @@ struct NotificationSettingsView: View {
                     Text("Live Activity")
                     Text(Self.lockScreen.liveActivity)
                 }
+                LiveActivityPrivacyPicker(preferences: $push.preferences)
             } header: {
                 Text("Lock Screen")
             } footer: {

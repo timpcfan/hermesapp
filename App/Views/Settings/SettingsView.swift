@@ -1144,6 +1144,7 @@ struct SettingsNotificationsView: View {
                         Text("Live Activity")
                         Text(Self.lockScreen.liveActivity)
                     }
+                    LiveActivityPrivacyPicker(preferences: $push.preferences)
                 } header: {
                     Text("Lock Screen")
                 } footer: {

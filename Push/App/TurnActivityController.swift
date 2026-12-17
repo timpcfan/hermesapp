@@ -376,6 +376,7 @@ final class TurnActivityController {
 
     func appDidBecomeActive() {
         isBackground = false
+        progressPreferencesChanged()
         for live in Activity<TurnActivityAttributes>.activities where live.activityState == .active {
             let id = live.id, gateway = live.attributes.gatewayID
             if progressTasks[id] == nil {
@@ -387,6 +388,22 @@ final class TurnActivityController {
         reconcileAllGateways()
         scheduleStart()
         startForegroundRefreshIfNeeded()
+    }
+
+    /// Called after the new preferences have been written to the App Group. Re-registering
+    /// the same token changes the mode without requesting a second focus alert.
+    func progressPreferencesChanged(for target: UUID? = nil) {
+        for live in Activity<TurnActivityAttributes>.activities where live.activityState == .active {
+            let gateway = live.attributes.gatewayID
+            guard target == nil || target == gateway else { continue }
+            guard let workspace = center.model?.workspaces[gateway], live.attributes.displayNonce != nil else { continue }
+            if tokenTasks[live.id] == nil {
+                observeToken(of: live, workspace: workspace, gatewayID: gateway)
+            }
+            let focus = gateways[gateway]?.focus ?? center.shared.activityFocus(gateway: gateway)
+                ?? TurnActivityTaskKey(profile: nil, sessionID: live.attributes.sessionID)
+            syncFocusToPlugin(gatewayID: gateway, workspace: workspace, focus: focus, action: "register")
+        }
     }
 
     func gatewayRemoved(_ gatewayID: UUID) {
@@ -855,6 +872,7 @@ final class TurnActivityController {
                 guard let self, let workspace else { return }
                 self.pushTokens[activityID] = token
                 let focus = self.gateways[gatewayID]?.focus
+                    ?? self.center.shared.activityFocus(gateway: gatewayID)
                     ?? TurnActivityTaskKey(profile: nil, sessionID: activity.attributes.sessionID)
                 await self.sendActivityCommand(
                     workspace: workspace,
@@ -872,7 +890,7 @@ final class TurnActivityController {
         guard let activity = activeActivity(for: gatewayID) else { return }
         let deviceID = center.shared.deviceID
         let activityID = activity.id
-        let token = pushTokens[activityID]
+        let token = pushTokens[activityID] ?? activity.pushToken?.map { String(format: "%02x", $0) }.joined()
         Task { [weak self, weak workspace] in
             guard let self, let workspace else { return }
             await self.sendActivityCommand(
@@ -881,7 +899,7 @@ final class TurnActivityController {
                 token: token,
                 focus: focus,
                 activityID: activityID,
-                action: action
+                action: token == nil ? "focus" : action
             )
         }
     }
@@ -894,6 +912,14 @@ final class TurnActivityController {
         activityID: String,
         action: String
     ) async {
+        let gateway = workspace.id
+        guard !activityID.isEmpty, !Task.isCancelled, !center.shared.isPushStopped(appID: gateway),
+              let live = activeActivity(for: gateway), live.id == activityID,
+              action == "focus" || token?.isEmpty == false else { return }
+        let nonce = live.attributes.displayNonce
+        let installation = center.shared.gateways.first(where: { $0.value.appID == gateway })?.key
+        let eligible = center.shared.canRequestProgress(gateway: gateway, nonce: nonce, hasToken: token?.isEmpty == false)
+        let mode = eligible && center.preferences.liveActivity ? center.preferences.effectiveProgressMode : .strict
         var payload: [String: JSONValue] = [
             "device_id": .string(deviceID),
             "session_id": .string(focus.sessionID),
@@ -902,22 +928,36 @@ final class TurnActivityController {
             "protocol": .number(2),
             "action": .string(action),
         ]
-        if let token { payload["token"] = .string(token) }
+        if let token, !token.isEmpty { payload["token"] = .string(token) }
+        if let nonce {
+            payload["progress_mode"] = .string(mode.rawValue)
+            payload["progress_nonce"] = .string(nonce.uuidString.lowercased())
+        }
         if !focus.profile.isEmpty {
             payload["focus_profile"] = .string(focus.profile)
             payload["profile"] = .string(focus.profile)
         }
         let encoded = (try? String(data: JSONEncoder().encode(JSONValue.object(payload)), encoding: .utf8)) ?? "{}"
-        _ = try? await PushResponder.withSocket(workspace) { request in
+        let result = try? await PushResponder.withSocket(workspace) { request in
             try await request("command.dispatch", [
                 "name": .string("app-push"),
                 "arg": .string("activity " + encoded),
             ])
         }
+        // The socket can return after a replacement, a privacy change or a gateway removal.
+        guard !Task.isCancelled, let nonce, let installation, mode != .strict,
+              center.preferences.effectiveProgressMode == mode, center.preferences.liveActivity,
+              center.model?.workspaces[gateway] === workspace,
+              let current = activeActivity(for: gateway), current.id == activityID,
+              current.attributes.displayNonce == nonce, let output = result?["output"]?.stringValue else { return }
+        center.shared.pinActivityProgress(output: output, installation: installation, gateway: gateway, nonce: nonce)
     }
 
     private func forget(_ activity: Activity<TurnActivityAttributes>) {
         let activityID = activity.id
+        if let nonce = activity.attributes.displayNonce {
+            center.shared.clearActivityProgress(gateway: activity.attributes.gatewayID, nonce: nonce)
+        }
         progressTasks.removeValue(forKey: activityID)?.cancel()
         tokenTasks.removeValue(forKey: activityID)?.cancel()
         pushTokens.removeValue(forKey: activityID)

@@ -118,7 +118,7 @@ class Store:
     @contextlib.contextmanager
     def _locked(self) -> Iterator[None]:
         """The exclusive write lock, polled without blocking until ``lock_timeout``; raises ``StoreBusy``."""
-        self.dir.mkdir(parents=True, exist_ok=True)
+        self.dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(self.lock_path, "a+") as handle:
             deadline = time.monotonic() + self.lock_timeout
             pause = 0.002

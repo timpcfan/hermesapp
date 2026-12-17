@@ -72,7 +72,15 @@ public final class PushShared: @unchecked Sendable {
     }
 
     public var preferences: PushPreferences {
-        get { decode(PushPreferences.self, "push.preferences") ?? PushPreferences() }
+        get {
+            if let value = decode(PushPreferences.self, "push.preferences") { return value }
+            var fallback = PushPreferences()
+            if defaults.object(forKey: "push.preferences") != nil {
+                fallback.showDetails = .never
+                fallback.progressMode = .strict
+            }
+            return fallback
+        }
         set { encode(newValue, "push.preferences") }
     }
 
@@ -103,8 +111,10 @@ public final class PushShared: @unchecked Sendable {
         }
         for (key, value) in all where (value.appID == appID && key != id)
             || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            clearActivityProgress(gateway: value.appID)
             all[key] = nil  // the gateway's Hermes home changed (a new installation), or an old blank
         }
+        if let previous = all[id], previous.appID != appID { clearActivityProgress(gateway: previous.appID) }
         let taken = Set(all.filter { $0.key != id }.compactMap(\.value.slot))
         let slot = all[id]?.slot ?? (0..<NotificationCatalog.slotCount).first { !taken.contains($0) }
         let record = Gateway(appID: appID, name: name, slot: slot)
@@ -127,6 +137,7 @@ public final class PushShared: @unchecked Sendable {
     /// gateway's do, Push on or not: forgetting its list too dropped them until its next count put them
     /// back (`docs/notifications.md` §2 Badge). Stop Notifications keeps a stop as well (`stopPush`).
     public func leavePush(appID: UUID) {
+        clearActivityProgress(gateway: appID)
         defaults.removeObject(forKey: displayKey(appID))
         removeDeviceKeys(appID: appID)
         gateways = gateways.filter { $0.value.appID != appID }
@@ -747,6 +758,7 @@ public final class PushShared: @unchecked Sendable {
     /// The app pins a verifier before Activity.request. Only the tag enters the App Group.
     /// The nonce lives in immutable attributes, never in a remote content-state.
     public func pinActivityDisplay(token: String, gateway: UUID, nonce: UUID) {
+        clearActivityProgress(gateway: gateway)
         guard let key = displaySecret(token), allowsDisplayProof, !isPushStopped(appID: gateway) else {
             defaults.removeObject(forKey: displayKey(gateway))
             return
@@ -790,6 +802,106 @@ public final class PushShared: @unchecked Sendable {
               let date = state.updatedAt, (-60..<900).contains(now.timeIntervalSince(date))
         else { return nil }
         return readOnlyActivity(state, token: token, gateway: gateway, nonce: nonce)
+    }
+
+    // MARK: Signed progress
+
+    private struct ProgressPin: Codable, Equatable {
+        let installation: String
+        let nonce: UUID
+        let publicKey: Data
+    }
+
+    private struct ProgressRevision: Codable {
+        let nonce: UUID
+        let revision: Int
+        let signature: String
+    }
+
+    private static let progressLock = Mutex<Void>(())
+    private func pinKey(_ gateway: UUID) -> String { "activity.progress.v1.\(gateway.uuidString)" }
+    private func revisionKey(_ gateway: UUID) -> String { "activity.revision.v1.\(gateway.uuidString)" }
+
+    /// The app is the sole writer of the pin. A widget recording a revision cannot restore a removed key.
+    public func clearActivityProgress(gateway: UUID, nonce: UUID? = nil) {
+        Self.progressLock.withLock { _ in
+            if let nonce, decode(ProgressPin.self, pinKey(gateway))?.nonce != nonce { return }
+            defaults.removeObject(forKey: pinKey(gateway))
+            defaults.removeObject(forKey: revisionKey(gateway))
+        }
+    }
+
+    /// A tokenless focus can continue an existing opt-in but cannot initiate one.
+    public func canRequestProgress(gateway: UUID, nonce: UUID?, hasToken: Bool) -> Bool {
+        guard let nonce, allowsDisplayProof, preferences.effectiveProgressMode != .strict,
+              !isPushStopped(appID: gateway),
+              let installation = gateways.first(where: { $0.value.appID == gateway })?.key,
+              !installation.isEmpty else { return false }
+        if hasToken { return true }
+        guard let pin = decode(ProgressPin.self, pinKey(gateway)) else { return false }
+        return pin.nonce == nonce && pin.installation == installation
+    }
+
+    /// Read only the authenticated command.dispatch output for the activity the app just checked.
+    /// A focus change or token rotation must not replace a key for the same nonce.
+    public func pinActivityProgress(output: String, installation: String, gateway: UUID, nonce: UUID) {
+        struct Reply: Decodable {
+            let ok: Bool
+            let progress_nonce, progress_key: String
+        }
+        guard !installation.isEmpty, gateways[installation]?.appID == gateway,
+              !isPushStopped(appID: gateway), allowsDisplayProof, preferences.effectiveProgressMode != .strict,
+              let line = output.split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("{") }),
+              let reply = try? JSONDecoder().decode(Reply.self, from: Data(line.utf8)), reply.ok,
+              reply.progress_nonce == nonce.uuidString.lowercased(),
+              let key = ActivityBasicProgress.canonicalBase64(reply.progress_key, bytes: 32) else { return }
+        Self.progressLock.withLock { _ in
+            let pin = ProgressPin(installation: installation, nonce: nonce, publicKey: key)
+            guard defaults.object(forKey: pinKey(gateway)) == nil else { return }
+            encode(pin, pinKey(gateway))
+        }
+    }
+
+    /// Widget presentation only. Intent handlers must always use ContentState.verifiedState.
+    public func activityForDisplay(
+        _ content: TurnActivityAttributes.ContentState, attributes: TurnActivityAttributes,
+        keys: [PushDeviceKey], keyStatus: OSStatus?, expectedToken: String?, isStale: Bool, now: Date = .now
+    ) -> Result<TurnActivityState, TurnActivityVerification.Failure> {
+        let verified = TurnActivityVerification.open(local: content.local, token: content.token, expected: expectedToken,
+                                                      sealed: content.sealed, keys: keys)
+        // Record signed revisions even when the full snapshot opens. An unrelated legacy
+        // key can remain readable while the installation key is locked.
+        let basic = readOnlyProgress(content, gateway: attributes.gatewayID, nonce: attributes.displayNonce,
+                                     isStale: isStale, now: now)
+        if case .failure(let failure) = verified, let keyStatus, keyStatus != errSecSuccess,
+           failure == .keyUnavailable || failure == .decryption, let basic {
+            return .success(basic)
+        }
+        return verified
+    }
+
+    /// Each surface can render the same signed snapshot, never an older revision.
+    func readOnlyProgress(_ content: TurnActivityAttributes.ContentState, gateway: UUID,
+                          nonce: UUID?, isStale: Bool, now: Date = .now) -> TurnActivityState? {
+        guard !isStale, let nonce, content.local == nil, content.token == nil,
+              let sealed = content.sealed, let basic = content.basic, allowsDisplayProof,
+              preferences.effectiveProgressMode.rawValue == basic.mode, !isPushStopped(appID: gateway),
+              let pin = decode(ProgressPin.self, pinKey(gateway)), pin.nonce == nonce,
+              gateways[pin.installation]?.appID == gateway,
+              let state = basic.display(phase: content.phase, sealed: sealed, nonce: nonce,
+                                        publicKey: pin.publicKey, now: now) else { return nil }
+        return Self.progressLock.withLock { _ in
+            guard decode(ProgressPin.self, pinKey(gateway)) == pin else { return nil }
+            let key = revisionKey(gateway)
+            if defaults.object(forKey: key) != nil {
+                guard let previous = decode(ProgressRevision.self, key) else { return nil }
+                if previous.nonce == nonce, basic.rev <= previous.revision {
+                    return basic.rev == previous.revision && basic.sig == previous.signature ? state : nil
+                }
+            }
+            encode(ProgressRevision(nonce: nonce, revision: basic.rev, signature: basic.sig), key)
+            return state
+        }
     }
 
     /// A legacy key may already have been retired. Report the installation's read error,

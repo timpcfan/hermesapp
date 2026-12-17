@@ -1,7 +1,7 @@
 """Talking to the push relay.
 
-The relay holds the APNs key and forwards to Apple; it never sees content (only the routing fields
-APNs needs and the sealed envelope). This gateway authenticates with a per-installation secret the
+The relay holds the APNs key and forwards to Apple. It sees routing, the sealed envelope and
+optional signed progress without user text. This gateway authenticates with a per-installation secret the
 relay issues on first contact (``POST /v1/installations``), then sends each push with
 ``POST /v1/push``. Sending happens on one background thread: hooks only enqueue, so a slow or
 unreachable relay never delays an approval prompt or a turn.
@@ -63,6 +63,23 @@ def _transient(status: int) -> bool:
     return status == 0 or status == 429 or status >= 500
 
 
+def _legacy_activity(request: dict, response) -> dict | None:
+    """Only this exact pre-APNs validation failure permits a sealed-only retry."""
+    if response.status_code != 400 or request.get("push_type") != "liveactivity":
+        return None
+    aps = request["payload"]["aps"]
+    content = aps["content-state"]
+    if "basic" not in content or "alert" in aps or content.get("phase") not in ("working", "done"):
+        return None
+    try:
+        if response.json() != {"error": "content-state must be {phase, sealed}"}:
+            return None
+    except ValueError:
+        return None
+    legacy = {"phase": content["phase"], "sealed": content["sealed"]}
+    return {**request, "payload": {"aps": {**aps, "content-state": legacy}}}
+
+
 class Relay:
     def __init__(self, store, url_provider: Callable[[], str], gateway_name: Callable[[], str]):
         self.store = store
@@ -118,7 +135,8 @@ class Relay:
         owns = client is None
         client = client or httpx.Client(timeout=10.0)
         try:
-            for attempt in range(2):
+            # A 401 and an old schema rejection both precede forwarding to APNs.
+            for attempt in range(3):
                 installation = self.ensure_installation(client)
                 secret = self.store.relay_secret() or ""
                 response = client.post(f"{self.url}/v1/push", json=request,
@@ -129,6 +147,10 @@ class Relay:
                     continue
                 if response.status_code == 401:
                     raise RelayError("relay refused this installation", retryable=False)
+                legacy = _legacy_activity(request, response)
+                if legacy is not None:
+                    request = legacy
+                    continue
                 if response.status_code == 429:
                     raise RelayError("relay rate limit")
                 if response.status_code >= 500:
@@ -156,6 +178,9 @@ class Relay:
     def send(self, request: dict, client=None, delivery: Delivery | None = None) -> dict:
         """Send one push with bounded retries for transient failures. Raises when it gives up."""
         attempts = delivery.attempts if delivery is not None else 0
+        # A timeout or proxy error can follow successful delivery. Only post() may repeat a
+        # Live Activity update, when forwarding definitely didn't happen.
+        limit = 1 if request.get("push_type") == "liveactivity" else MAX_ATTEMPTS
         while True:
             try:
                 result = self.post(request, client)
@@ -164,7 +189,7 @@ class Relay:
                 if delivery is not None:
                     delivery.attempts = attempts
                 self.last_error = str(exc)
-                if not getattr(exc, "retryable", True) or attempts >= MAX_ATTEMPTS:
+                if not getattr(exc, "retryable", True) or attempts >= limit:
                     raise
                 time.sleep(min(2 ** attempts, 8))
                 continue
@@ -181,7 +206,7 @@ class Relay:
             if delivery is not None:
                 delivery.attempts = attempts
             self.last_error = detail
-            if not _transient(status) or attempts >= MAX_ATTEMPTS:
+            if not _transient(status) or attempts >= limit:
                 raise RelayError(detail, retryable=_transient(status))
             time.sleep(min(2 ** attempts, 8))
 

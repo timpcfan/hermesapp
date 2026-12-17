@@ -65,6 +65,9 @@ final class PushCenter {
             // Show Message Text decides the categories' actions too: a hidden notice offers none,
             // also where the content extension doesn't draw its view (`docs/notifications.md` §2).
             if preferences.showDetails != oldValue.showDetails { registerCategories() }
+            if preferences.effectiveProgressMode != oldValue.effectiveProgressMode {
+                (activities as? TurnActivityController)?.progressPreferencesChanged()
+            }
             #endif
             schedulePreferenceSync()
         }
@@ -477,6 +480,9 @@ final class PushCenter {
                 notePluginVersion(registration.version, of: workspace)
                 registerCategories()
                 gatewayStates[id] = .on(relay: registration.relay == "ok" ? nil : registration.relay)
+                #if os(iOS)
+                (activities as? TurnActivityController)?.progressPreferencesChanged(for: id)
+                #endif
                 renderFaces(for: workspace)
             } else {
                 let status = try await client.status(deviceID: shared.deviceID)

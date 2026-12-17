@@ -21,7 +21,7 @@ struct HermesWidgets: WidgetBundle {
 struct TurnActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TurnActivityAttributes.self) { context in
-            let state = DeviceKey.state(context.state, attributes: context.attributes)
+            let state = DeviceKey.state(context.state, attributes: context.attributes, isStale: context.isStale)
             let showsDetails = DeviceKey.showsDetails()
             let face = DeviceKey.face(gateway: context.attributes.gatewayID, state: state, attributes: context.attributes)
             let otherFaces = DeviceKey.otherFaces(gateway: context.attributes.gatewayID, others: state.others ?? [])
@@ -38,7 +38,7 @@ struct TurnActivityWidget: Widget {
             .activityBackgroundTint(.clear)
             .widgetURL(Self.primaryLink(attributes: context.attributes, state: state))
         } dynamicIsland: { context in
-            let state = DeviceKey.state(context.state, attributes: context.attributes)
+            let state = DeviceKey.state(context.state, attributes: context.attributes, isStale: context.isStale)
             let attributes = context.attributes
             let showsDetails = DeviceKey.showsDetails()
             let face = DeviceKey.face(gateway: attributes.gatewayID, state: state, attributes: attributes)
@@ -126,7 +126,8 @@ struct TurnActivityWidget: Widget {
 
 /// Device keys, cached Bot faces and privacy preference from the shared App Group / Keychain.
 enum DeviceKey {
-    static func state(_ content: TurnActivityAttributes.ContentState, attributes: TurnActivityAttributes) -> TurnActivityState {
+    static func state(_ content: TurnActivityAttributes.ContentState, attributes: TurnActivityAttributes,
+                      isStale: Bool) -> TurnActivityState {
         let gateway = attributes.gatewayID
         // A locked Keychain or a recently rotated device key must not poison subsequent updates.
         let shared = PushShared.current
@@ -134,9 +135,14 @@ enum DeviceKey {
         let keys = keyRead?.keys ?? []
         let read = content.local == nil ? nil : shared.activityTokenRead()
         let expected = read?.token
-        switch TurnActivityVerification.open(local: content.local, token: content.token, expected: expected,
-                                             sealed: content.sealed, keys: keys) {
-        case .success(let state): return state
+        switch shared.activityForDisplay(content, attributes: attributes, keys: keys, keyStatus: keyRead?.status,
+                                         expectedToken: expected, isStale: isStale) {
+        case .success(var state):
+            if let kind = state.basicKind, state.phase == .working {
+                state.step = ActivityTone.progress(kind)
+                state.shortAction = ActivityTone.compactProgress(kind)
+            }
+            return state
         case .failure(let failure):
             // Only a missing Keychain read can use the app-pinned local proof. A known
             // mismatch, a sealed update and a request always keep their strict path.
@@ -244,6 +250,38 @@ private enum ActivityTone {
         Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
     }
 
+    static func progress(_ kind: ActivityProgressKind) -> String {
+        switch kind {
+        case .work: label("Working", "处理中")
+        case .search: label("Searching", "搜索中")
+        case .read: label("Reading", "读取中")
+        case .write: label("Writing", "撰写中")
+        case .build: label("Building", "构建中")
+        case .test: label("Testing", "测试中")
+        case .think: label("Thinking", "思考中")
+        case .inspectCode: label("Inspecting code", "正在检查代码")
+        case .runTests: label("Running tests", "正在运行测试")
+        case .fetchPage: label("Fetching a page", "正在获取网页")
+        case .editFile: label("Editing a file", "正在编辑文件")
+        case .planTasks: label("Planning tasks", "正在规划任务")
+        case .buildApp: label("Building the app", "正在构建应用")
+        case .done: label("Open Pilot for the result", "打开 Pilot 查看结果")
+        case .donePlan: label("Plan complete", "计划已完成")
+        }
+    }
+
+    static func compactProgress(_ kind: ActivityProgressKind) -> String {
+        switch kind {
+        case .inspectCode: label("Code", "检查代码")
+        case .runTests: label("Tests", "测试")
+        case .fetchPage: label("Web", "获取网页")
+        case .editFile: label("Editing", "编辑")
+        case .planTasks: label("Planning", "规划")
+        case .buildApp: label("Building", "构建")
+        default: progress(kind)
+        }
+    }
+
     static func duration(_ interval: TimeInterval) -> String {
         if interval < 1 { return label("<1 s", "不到 1 秒") }
         return Duration.seconds(interval).formatted(.time(pattern: interval >= 3600 ? .hourMinuteSecond : .minuteSecond))
@@ -263,6 +301,11 @@ private enum ActivityTone {
     }
 
     static func doneLine(for state: TurnActivityState) -> String {
+        if let kind = state.basicKind {
+            var line = progress(kind)
+            if let plan = state.progress { line += " · \(plan.done)/\(plan.total)" }
+            return line
+        }
         if let result = TurnActivityState.sanitizedSummary(state.result, maxBytes: 120),
            !["Done.", "Done", "Stopped.", "Didn't finish.", "Didn’t finish", "Nothing to report.", "[SILENT]", "NO_REPLY"].contains(result) {
             return result
@@ -378,7 +421,7 @@ struct TurnActivityView: View {
     private var detail: String {
         if state.phase == .done {
             let summary = ActivityTone.doneLine(for: state)
-            if let progress = state.progress, state.hasPlan {
+            if state.basicKind == nil, let progress = state.progress, state.hasPlan {
                 return summary + ActivityTone.label(" · Plan ", " · 计划 ") + "\(progress.done)/\(progress.total)"
             }
             return summary
@@ -397,6 +440,7 @@ private struct HeaderTrailingStatus: View {
     let state: TurnActivityState
     let isStale: Bool
     let onDark: Bool
+    @Environment(\.redactionReasons) private var redactionReasons
 
     var body: some View {
         switch state.phase {
@@ -410,7 +454,7 @@ private struct HeaderTrailingStatus: View {
                 }
                 .foregroundStyle(onDark ? Color.white.opacity(0.68) : Color.secondary)
                 .lineLimit(1)
-            } else if let started = state.startedAt {
+            } else if let started = state.startedAt, state.basicKind == nil || !redactionReasons.contains(.privacy) {
                 let elapsed = Text(timerInterval: started...Date.distantFuture, countsDown: false)
                 // WidgetKit can render an inline symbol black. Tint the clock and digits as one run.
                 let clock = Text(Image(systemName: "clock")).font(.caption).baselineOffset(-1)
@@ -964,6 +1008,10 @@ private struct IslandExpandedBody: View {
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
+                        if state.basicKind != nil, let start = state.startedAt, let end = state.endedAt {
+                            Text(ActivityTone.duration(end.timeIntervalSince(start)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                        }
                         Text(ActivityTone.doneLine(for: state))
                             .font(.footnote)
                             .foregroundStyle(.white.opacity(0.76))
@@ -1041,7 +1089,8 @@ private struct CompactLeadingView: View {
                 .font(.system(size: 18, weight: .semibold))
                 .foregroundStyle(Palette.warning)
                 .accessibilityLabel(ActivityTone.needsYouTitle(for: state))
-        } else if state.phase == .working, !isStale, state.hasPlan, let progress = state.progress {
+        } else if state.phase == .working, !isStale, state.basicKind == nil || !hidesDetails,
+                  state.hasPlan, let progress = state.progress {
             ZStack {
                 ProgressRing(
                     done: progress.done,
@@ -1099,7 +1148,7 @@ private struct CompactTrailingView: View {
                     .font(.caption.weight(.medium))
                     .foregroundStyle(.white.opacity(0.70))
                     .lineLimit(1)
-            } else if state.routeUncertain == true {
+            } else if state.routeUncertain == true && state.basicKind == nil {
                 Image(systemName: "exclamationmark.circle").accessibilityLabel("Check status")
             } else if !hidesDetails, let short = state.shortAction, !short.isEmpty {
                 Text(state.effectiveOtherCount > 0 ? "+\(state.effectiveOtherCount)" : ActivityTone.action(short))
@@ -1107,7 +1156,7 @@ private struct CompactTrailingView: View {
                     .foregroundStyle(accent)
                     .lineLimit(1)
                     .frame(maxWidth: 58, alignment: .trailing)
-            } else if let started = state.startedAt {
+            } else if let started = state.startedAt, state.basicKind == nil || !hidesDetails {
                 Text(timerInterval: started...Date.distantFuture, countsDown: false)
                     .font(.caption.monospacedDigit().weight(.semibold))
                     .foregroundStyle(.white)
@@ -1148,7 +1197,7 @@ private struct MinimalActivityView: View {
                     .font(.system(size: 16, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
                     .accessibilityLabel("Not updated")
-            } else if state.hasPlan, let progress = state.progress {
+            } else if state.basicKind == nil || !hidesDetails, state.hasPlan, let progress = state.progress {
                 ProgressRing(
                     done: progress.done,
                     total: progress.total,

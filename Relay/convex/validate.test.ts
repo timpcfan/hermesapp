@@ -113,3 +113,112 @@ describe("validatePush", () => {
     expect(isEnvelope({ v: 1, epk: btoa("short"), box: envelope.box })).toBe(false);
   });
 });
+
+describe("Live Activity basic progress", () => {
+  // The relay checks encoding only. This is a fake signature containing both '+' and '/'.
+  const sig = btoa("\xfb\xff".repeat(32));
+  const basic = { v: 1, mode: "balanced", kind: "work", at: 1_800_000_000, start: 0, rev: 1,
+    completed: 0, total: 0, others: 0, sig };
+  const working = { phase: "working", sealed: envelope, basic };
+  const done = { phase: "done", sealed: envelope, basic: { ...basic, kind: "done" } };
+  const end = { event: "end", "dismissal-date": basic.at + 240 };
+  const live = (state: unknown, aps: Record<string, unknown> = {}) => ({
+    token, environment: "production", topic: "co.caffeinatedcode.hermes.push-type.liveactivity",
+    push_type: "liveactivity", payload: { aps: { timestamp: basic.at, event: "update",
+      "content-state": state, "stale-date": basic.at + 900, "relevance-score": 50, ...aps } },
+  });
+
+  test("forwards both modes unchanged, including full-only actions", () => {
+    const common = ["work", "search", "read", "write", "build", "test", "think"];
+    const rich = ["inspectCode", "runTests", "fetchPage", "editFile", "planTasks", "buildApp"];
+    for (const mode of ["balanced", "full"]) {
+      for (const kind of [...common, ...rich]) {
+        const push = live({ ...working, basic: { ...basic, mode, kind } });
+        const checked = validatePush(push);
+        expect(checked.ok, mode + " " + kind).toBe(mode === "full" || common.includes(kind));
+        if (checked.ok) expect(checked.push.payload).toEqual(push.payload);
+      }
+      expect(validatePush(live({ ...done, basic: { ...done.basic, mode } }, end)).ok).toBe(true);
+    }
+  });
+
+  test("accepts inclusive limits and reserves donePlan for a completed full plan", () => {
+    const at = 4_102_444_800;
+    const plan = { ...basic, mode: "full", kind: "donePlan", at, start: at, rev: 2_147_483_647,
+      completed: 9999, total: 9999, others: 999 };
+    const finish = (changes: Record<string, unknown>) =>
+      validatePush(live({ ...done, basic: { ...plan, ...changes } }, { ...end, timestamp: at })).ok;
+    expect(finish({})).toBe(true);
+    expect(finish({ mode: "balanced" })).toBe(false);
+    expect(finish({ completed: 9998 })).toBe(false);
+    expect(finish({ completed: 0, total: 0 })).toBe(false);
+    expect(validatePush(live({ ...working, basic: { ...basic, at: 1 } }, { timestamp: 1 })).ok).toBe(true);
+  });
+
+  test("requires the correct event and phase, without a request alert or sound", () => {
+    for (const push of [
+      live(working, end), live(done), live({ ...working, phase: "needsYou" }),
+      live({ ...working, phase: ["working"] }), live({ ...working, phase: "done" }, end),
+      live({ ...done, phase: "working" }), live({ ...working, basic: { ...basic, mode: "full", kind: "donePlan",
+        completed: 1, total: 1 } }), live({ ...done, basic: { ...basic, mode: "full", kind: "runTests" } }, end),
+      live(working, { alert: alert.payload.aps.alert }), live(working, { sound: "default" }),
+      live(working, { timestamp: basic.at + 1 }), live(working, { timestamp: String(basic.at) }),
+      live(working, { "stale-date": "text" }), live(working, { "relevance-score": ["text"] }),
+      live(done, { ...end, "dismissal-date": { text: "hello" } }),
+    ]) expect(validatePush(push).ok).toBe(false);
+  });
+
+  test("requires exactly the progress fields and a sealed envelope at the right level", () => {
+    for (const key of Object.keys(basic)) {
+      const missing: Record<string, unknown> = { ...basic };
+      delete missing[key];
+      expect(validatePush(live({ ...working, basic: missing })).ok, key).toBe(false);
+    }
+    for (const value of [null, false, "work", [basic], { ...basic, summary: "hello" },
+      { ...basic, progress_nonce: "x" }, { ...basic, progress_key: "x" }]) {
+      expect(validatePush(live({ ...working, basic: value })).ok).toBe(false);
+    }
+    for (const state of [{ phase: "working", basic }, { ...working, sealed: { ...envelope, box: "bad" } },
+      { ...working, local: {} }, { ...working, token }, { ...working, request: {} }, { ...working, override: true }]) {
+      expect(validatePush(live(state)).ok).toBe(false);
+    }
+    expect(validatePush(live(working, { basic })).ok).toBe(false);
+    expect(validatePush({ ...alert, payload: { ...alert.payload, basic } }).ok).toBe(false);
+  });
+
+  test("rejects coercions, unknown enums and out-of-range numbers", () => {
+    const invalid: Record<string, unknown[]> = {
+      v: [0, 2], mode: ["strict", "FULL", "balanced "], kind: ["", "Work", "read\n", "run tests", "toString"],
+      at: [0, -1, 4_102_444_801], start: [-1, -0, basic.at + 1], rev: [0, -1, 2_147_483_648],
+      completed: [-1, 1], total: [-1, 10_000], others: [-1, 1000],
+    };
+    for (const [key, bad] of Object.entries(invalid)) {
+      const valid = basic[key as keyof typeof basic];
+      const wrongTypes = typeof valid === "number" ? [String(valid), 1.5, NaN, Infinity] : [1];
+      for (const value of [...bad, ...wrongTypes, [valid], true, null, {}]) {
+        const state = { ...working, basic: { ...basic, [key]: value } };
+        const aps = key === "at" ? { timestamp: value } : {};
+        expect(validatePush(live(state, aps)).ok, key + " " + String(value)).toBe(false);
+      }
+    }
+  });
+
+  test("only accepts canonical padded standard base64 for 64 signature bytes", () => {
+    for (const value of [null, [sig], "", btoa("s".repeat(63)), btoa("s".repeat(65)), sig.slice(0, -2),
+      sig.replace("+", "-"), sig.replace("/", "_"), sig + "\n", " " + sig.slice(1),
+      "A".repeat(85) + "B=="]) {
+      expect(validatePush(live({ ...working, basic: { ...basic, sig: value } })).ok).toBe(false);
+    }
+  });
+
+  test("keeps sealed-only updates and ends, counting basic toward the 4096 byte limit", () => {
+    const sealed = { ...envelope, box: btoa("b".repeat(2754)) };
+    expect(validatePush(live({ phase: "working", sealed })).ok).toBe(true);
+    expect(validatePush(live({ phase: "done", sealed }, end)).ok).toBe(true);
+    const atLimit = live({ ...working, sealed, basic: { ...basic, rev: 99 } });
+    const overLimit = live({ ...working, sealed, basic: { ...basic, rev: 100 } });
+    expect(new TextEncoder().encode(JSON.stringify(atLimit.payload)).length).toBe(4096);
+    expect(validatePush(atLimit).ok).toBe(true);
+    expect(validatePush(overLimit)).toEqual({ ok: false, error: "payload is 4097 bytes; APNs takes 4096" });
+  });
+});

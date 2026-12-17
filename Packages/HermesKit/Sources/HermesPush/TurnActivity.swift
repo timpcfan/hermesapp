@@ -3,7 +3,7 @@ import Foundation
 /// A long turn on the Lock Screen and in the Dynamic Island (`docs/notifications.md` §4).
 ///
 /// Protocol v2 adds optional routing, progress-summary and multi-task fields inside the sealed
-/// payload while keeping every v1 key and the relay's `{phase, sealed}` envelope unchanged.
+/// payload while keeping every v1 key. Signed basic progress is presentation only.
 public struct TurnActivityState: Codable, Sendable, Hashable {
     public enum Phase: String, Codable, Sendable {
         case working, needsYou, done
@@ -55,6 +55,7 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
     public var phase: Phase
     /// Presentation only. Never decoded from a push or serialized into a local update.
     public var canRefreshProgress = false
+    public internal(set) var basicKind: ActivityProgressKind?
     /// The latest step ("Searching the web", "Running a command").
     public var step: String?
     public var startedAt: Date?
@@ -426,26 +427,39 @@ public enum TurnActivityVerification {
     }
 }
 
-#if canImport(ActivityKit) && os(iOS)
-import ActivityKit
-
-/// One activity per gateway; the newest running turn wins.
-public struct TurnActivityAttributes: ActivityAttributes {
-    /// What the plugin pushes (`notices.activity_request`): only the phase in the clear, the rest
-    /// sealed for this device. Updates the app makes itself carry `local` instead, with this
-    /// installation's token, so a push through the relay can't pass for one.
+/// One activity per gateway. The wire format is also testable without ActivityKit.
+public struct TurnActivityAttributes: Codable, Sendable {
+    /// Remote updates are sealed, with optional signed display hints. App updates carry
+    /// `local` and this installation's token, so a push through the relay can't pass for one.
     public struct ContentState: Codable, Hashable, Sendable {
         public var phase: TurnActivityState.Phase
         public var sealed: PushEnvelope?
         public var local: TurnActivityState?
         /// With `local`: `PushShared.activityToken`, which never leaves this device.
         public var token: String?
+        let basic: ActivityBasicProgress?
+
+        public init(from decoder: any Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            phase = try c.decode(TurnActivityState.Phase.self, forKey: .phase)
+            sealed = try c.decodeIfPresent(PushEnvelope.self, forKey: .sealed)
+            local = try c.decodeIfPresent(TurnActivityState.self, forKey: .local)
+            token = try c.decodeIfPresent(String.self, forKey: .token)
+            // Even null local/token keys make a mixed update ineligible. A malformed
+            // optional hint must never prevent opening a valid sealed state.
+            if sealed != nil, c.contains(.basic), decoder.hasActivityFields(["phase", "sealed", "basic"]) {
+                basic = try? c.decode(ActivityBasicProgress.self, forKey: .basic)
+            } else {
+                basic = nil
+            }
+        }
 
         public init(phase: TurnActivityState.Phase, sealed: PushEnvelope? = nil, local: TurnActivityState? = nil, token: String? = nil) {
             self.phase = phase
             self.sealed = sealed
             self.local = local
             self.token = token
+            basic = nil
         }
 
         public init(_ state: TurnActivityState, token: String?) {
@@ -488,4 +502,9 @@ public struct TurnActivityAttributes: ActivityAttributes {
         self.face = face
     }
 }
+
+#if canImport(ActivityKit) && os(iOS)
+import ActivityKit
+
+extension TurnActivityAttributes: ActivityAttributes {}
 #endif

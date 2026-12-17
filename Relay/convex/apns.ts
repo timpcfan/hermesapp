@@ -43,6 +43,43 @@ function session(origin: string): http2.ClientHttp2Session {
   return fresh;
 }
 
+type ApnsResult = { status: number; reason?: string; apns_id?: string };
+
+export async function postToApns(origin: string, headers: http2.OutgoingHttpHeaders, body: string): Promise<ApnsResult> {
+  // Reconnect only if no stream opened. After submission, a reset can mean APNs already got the push.
+  let request: http2.ClientHttp2Stream;
+  try {
+    request = session(origin).request(headers);
+  } catch {
+    sessions.delete(origin);
+    request = session(origin).request(headers);
+  }
+
+  return new Promise<ApnsResult>((resolve, reject) => {
+    let status = 0;
+    let apnsId: string | undefined;
+    let text = "";
+    request.setEncoding("utf8");
+    request.setTimeout(10_000, () => request.close(http2.constants.NGHTTP2_CANCEL));
+    request.on("response", (response) => {
+      status = Number(response[":status"] ?? 0);
+      apnsId = response["apns-id"] as string | undefined;
+    });
+    request.on("data", (chunk) => (text += chunk));
+    request.on("end", () => {
+      let reason: string | undefined;
+      try {
+        reason = text ? (JSON.parse(text).reason as string | undefined) : undefined;
+      } catch {
+        reason = undefined;
+      }
+      resolve({ status, ...(reason ? { reason } : {}), ...(apnsId ? { apns_id: apnsId } : {}) });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
 export const send = internalAction({
   args: {
     token: v.string(),
@@ -54,7 +91,7 @@ export const send = internalAction({
     expiration: v.optional(v.number()),
     payload: v.any(),
   },
-  handler: async (_ctx, push): Promise<{ status: number; reason?: string; apns_id?: string }> => {
+  handler: async (_ctx, push): Promise<ApnsResult> => {
     // APNS_HOST_OVERRIDE points a local test run at a fake APNs (plain HTTP/2).
     const origin = process.env.APNS_HOST_OVERRIDE || HOSTS[push.environment];
     const headers: http2.OutgoingHttpHeaders = {
@@ -70,39 +107,7 @@ export const send = internalAction({
     if (push.expiration !== undefined) headers["apns-expiration"] = String(push.expiration);
     const body = JSON.stringify(push.payload);
 
-    const attempt = () =>
-      new Promise<{ status: number; reason?: string; apns_id?: string }>((resolve, reject) => {
-        const request = session(origin).request(headers);
-        let status = 0;
-        let apnsId: string | undefined;
-        let text = "";
-        request.setEncoding("utf8");
-        request.setTimeout(10_000, () => request.close(http2.constants.NGHTTP2_CANCEL));
-        request.on("response", (response) => {
-          status = Number(response[":status"] ?? 0);
-          apnsId = response["apns-id"] as string | undefined;
-        });
-        request.on("data", (chunk) => (text += chunk));
-        request.on("end", () => {
-          let reason: string | undefined;
-          try {
-            reason = text ? (JSON.parse(text).reason as string | undefined) : undefined;
-          } catch {
-            reason = undefined;
-          }
-          resolve({ status, ...(reason ? { reason } : {}), ...(apnsId ? { apns_id: apnsId } : {}) });
-        });
-        request.on("error", reject);
-        request.end(body);
-      });
-
-    let result;
-    try {
-      result = await attempt();
-    } catch {
-      sessions.delete(origin); // a dead connection: retry once on a fresh one
-      result = await attempt();
-    }
+    const result = await postToApns(origin, headers, body);
     console.log(`apns ${push.push_type} ${push.environment} -> ${result.status}${result.reason ? ` ${result.reason}` : ""}`);
     return result;
   },

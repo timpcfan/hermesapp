@@ -301,6 +301,42 @@ import Testing
         #expect(registration.relay == "error: relay down")
     }
 
+    @Test func progressPreferenceSurvivesAppAndWidgetRelaunch() throws {
+        let suite = "pilot.privacy.\(UUID())"
+        defer { UserDefaults.standard.removePersistentDomain(forName: suite) }
+        let app = PushShared(suiteName: suite)
+        let widget = PushShared(suiteName: suite)
+        let data = Data(#"{"show_details":"always","progress_mode":"strict"}"#.utf8)
+        app.preferences = try JSONDecoder().decode(PushPreferences.self, from: data)
+        let encoded = try JSONEncoder().encode(widget.preferences)
+        let stored = try JSONDecoder().decode(JSONValue.self, from: encoded)
+        #expect(stored["progress_mode"]?.stringValue == "strict")
+        UserDefaults(suiteName: suite)?.set(Data([0xff]), forKey: "push.preferences")
+        #expect(!widget.preferences.showsText)
+    }
+
+    @Test func activityProgressPolicyKeepsHiddenAndUnknownValuesPrivate() throws {
+        func decode(_ json: String) throws -> PushPreferences {
+            try JSONDecoder().decode(PushPreferences.self, from: Data(json.utf8))
+        }
+        var prefs = try decode(#"{"show_details":"always"}"#)
+        #expect(prefs.effectiveProgressMode == .balanced)
+        prefs.progressMode = .full
+        let saved = try JSONEncoder().encode(prefs)
+        #expect(try JSONDecoder().decode(PushPreferences.self, from: saved).effectiveProgressMode == .full)
+        prefs.showDetails = .never
+        #expect(prefs.effectiveProgressMode == .strict)
+        for json in [#"{"show_details":"always","progress_mode":"unexpected"}"#,
+                     #"{"show_details":"invalid","progress_mode":"full"}"#,
+                     #"{"show_details":"always","progress_mode":null}"#,
+                     #"{"progress_mode":"full"}"#] {
+            #expect(try decode(json).effectiveProgressMode == .strict)
+        }
+        prefs.showDetails = .always
+        prefs.liveActivity = false
+        #expect(prefs.effectiveProgressMode == .strict)
+    }
+
     @Test func preferencesUseThePluginsKeys() throws {
         var prefs = PushPreferences()
         prefs.replyAfter = 45

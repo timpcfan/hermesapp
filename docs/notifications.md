@@ -192,7 +192,7 @@ app behind a Vercel rewrite). It holds the APNs key, stores no content and needs
   `{status, reason?, apns_id?}`. 120 pushes a minute and 5,000 a day per gateway.
 - It refuses anything that could carry content: topics other than the app's, alert titles and
   bodies other than the kind-only ones, `aps` fields it doesn't forward, payloads without a sealed
-  envelope, Live Activity states other than `{phase, sealed}`, and payloads over 4 KB. Its logs say
+  envelope, Live Activity states outside `{phase, sealed, basic?}`, and payloads over 4 KB. Its logs say
   only the push type, environment and APNs status.
 - A token APNs calls dead (410, `Unregistered`, `BadDeviceToken`…) makes the plugin forget that
   device.
@@ -595,9 +595,19 @@ Rules:
   ends the activity (clearing the token, guarded by `activity_id`) only when the last active task on
   that gateway finishes. Legacy v1 clients (which omit `protocol: 2`) still receive updates strictly
   for their registered `session_id` and never receive cross-session overrides.
-- The plugin's updates carry only the phase in the clear (`content-state {phase, sealed}`); the
-  widget opens the rest with the device key. All v2 routing, multi-task and summary fields stay
-  inside `sealed`, bounded to APNs's 4 KB limit (`notices.fit_activity_state`). Updates the app
+- Pilot stores Live Activity Privacy in this device's shared `push.preferences` under `progress_mode`.
+  Strict and older peers send `{phase, sealed}`. Balanced (the default) adds signed timing, action
+  codes, plan and concurrent counts. Full also allows specific action and outcome codes. The relay
+  and Apple can see `basic`. Names, paths, replies and routing stay sealed. Requests never include
+  `basic`. Disabling message text or Live Activity enforces Strict. An offline change can only affect
+  future gateway deliveries once synced. In-flight pushes may still arrive.
+- Plugin 1.6.0 signs each optional `basic` with an activity-specific Ed25519 key. The app pins its
+  public key from the authenticated activity reply, scoped to installation, gateway and display nonce.
+  The signature binds the phase, mode, counts, times, revision and sealed envelope. Only fresh signed
+  progress may substitute for unavailable keys in the widget. It has no chat or approval authority.
+  Oversized pushes drop `basic` first. Only a definitive pre-forwarding legacy schema rejection allows
+  a sealed-only retry. The complete encrypted snapshot remains bounded by `notices.fit_activity_state`.
+  Updates the app
   makes itself carry the state as is (`local`) with this installation's token
   (`PushShared.activityToken`, random, in the shared Keychain, never sent anywhere); a `local` state
   without it, as a push through the relay would be, is ignored.

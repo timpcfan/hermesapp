@@ -19,7 +19,7 @@ from datetime import datetime
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from . import crypto
+from . import crypto, progress
 
 APPROVAL, QUESTION, REPLY, MESSAGE, TASK, OPEN = "APPROVAL", "QUESTION", "REPLY", "MESSAGE", "TASK", "OPEN"
 CARD, BOARD = "CARD", "BOARD"  # a board card needs you (Reply, Open); a card's other news (Open)
@@ -586,8 +586,7 @@ def fit_activity_state(aps: dict, state: dict) -> dict:
 
 def activity_request(device: dict, activity: dict, state: dict, *, event: str = "update", alert: bool = False,
                      dismiss_after: float | None = None) -> dict:
-    """A Live Activity update. ``content-state`` carries only the phase in the clear; the rest is sealed
-    and the widget opens it with the same device key as the extension."""
+    """Seal the full state first. Optional signed progress must fit without shortening it further."""
     now = int(time.time())
     stale_date = now + 900
     if state.get("phase") == "needsYou" and isinstance(state.get("expires_at"), (int, float)) and state["expires_at"] > now:
@@ -605,6 +604,18 @@ def activity_request(device: dict, activity: dict, state: dict, *, event: str = 
         aps["dismissal-date"] = int(now + (dismiss_after if dismiss_after is not None else 240))
     fitted = fit_activity_state(aps, state)
     aps["content-state"] = {"phase": fitted.get("phase", "working"), "sealed": crypto.seal(device["public_key"], fitted)}
+    prefs = device.get("preferences") or {}
+    policy = prefs.get("progress_mode")
+    signing = activity.get("progress") or {}
+    compatible = "progress_mode" not in prefs or (isinstance(signing, dict) and policy in ("balanced", "full")
+                                                  and policy == signing.get("mode"))
+    if not alert and compatible and prefs.get("show_details", "always") in ("always", "unlocked"):
+        content = aps["content-state"]
+        basic = progress.signed_basic(activity, fitted, now, content["sealed"])
+        if basic:
+            content["basic"] = basic
+            if len(json.dumps({"aps": aps}, separators=(",", ":")).encode()) > MAX_PAYLOAD:
+                del content["basic"]
     return {"token": activity["token"], "environment": device.get("environment", "production"),
             "topic": f"{device['topic']}.push-type.liveactivity", "push_type": "liveactivity",
             "priority": 10 if alert or event == "end" else 5, "payload": {"aps": aps}}

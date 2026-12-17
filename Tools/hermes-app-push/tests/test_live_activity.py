@@ -62,7 +62,7 @@ def _load_plugin_package(monkeypatch, tmp_path: Path):
     monkeypatch.setitem(sys.modules, pkg_name, pkg)
 
     loaded = {}
-    for mod_name in ("crypto", "hostinfo", "notices", "live_activity", "store", "relay", "core"):
+    for mod_name in ("crypto", "hostinfo", "progress", "notices", "live_activity", "store", "relay", "core"):
         full = f"{pkg_name}.{mod_name}"
         spec = importlib.util.spec_from_file_location(full, PLUGIN_DIR / f"{mod_name}.py")
         mod = importlib.util.module_from_spec(spec)
@@ -526,3 +526,415 @@ def test_pre_tool_call_never_admits_untracked_subagents_or_resurrects_finished_t
     remaining = push.store.read()["live_requests"]
     assert mods["live_activity"].request_key(t_ops, "req_dup") not in remaining
     assert mods["live_activity"].request_key(t_home, "req_dup") in remaining
+
+
+# Signed basic progress uses the public key returned by the authenticated activity command.
+NONCE = "01234567-89ab-4def-8123-456789abcdef"
+REGISTRATION = {"device_id": "dev-progress", "activity_id": "live-one", "token": "ab" * 36,
+                "session_id": "private-session", "protocol": 2, "action": "register",
+                "progress_mode": "balanced", "progress_nonce": NONCE}
+
+
+def _verified_basic(response, request):
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+    assert set(response) == {"ok", "progress_nonce", "progress_key"}
+    assert response["ok"] is True and response["progress_nonce"] == NONCE
+    raw = base64.b64decode(response["progress_key"], validate=True)
+    assert len(raw) == 32 and response["progress_key"] == base64.b64encode(raw).decode()
+    aps = request["payload"]["aps"]
+    content = aps["content-state"]
+    assert set(content) == {"phase", "sealed", "basic"}
+    b, sealed = content["basic"], content["sealed"]
+    fields = ("mode", "kind", "at", "start", "rev", "completed", "total", "others")
+    assert set(b) == {"v", *fields, "sig"} and b["v"] == 1
+    assert b["at"] == aps["timestamp"] and 0 <= b["start"] <= b["at"] <= 4102444800
+    assert all(type(b[k]) is int for k in ("v", *fields[2:]))
+    assert 1 <= b["rev"] <= 2147483647 and 0 <= b["completed"] <= b["total"] <= 9999
+    assert 0 <= b["others"] <= 999
+    assert NONCE not in json.dumps(request) and response["progress_key"] not in json.dumps(request)
+    assert len(json.dumps(request["payload"], separators=(",", ":")).encode()) <= 4096
+    parts = ["pilot-basic-v1", NONCE, content["phase"], *(str(b[k]) for k in fields),
+             str(sealed["v"]), sealed["epk"], sealed["box"]]
+    sig = base64.b64decode(b["sig"], validate=True)
+    assert len(sig) == 64 and b["sig"] == base64.b64encode(sig).decode()
+    Ed25519PublicKey.from_public_bytes(raw).verify(sig, "\n".join(parts).encode())
+    return b
+
+
+def test_signed_basic_from_hooks(env):
+    mods, state, push, relay = env
+    device_key, _ = _register_device(push, "progress")
+    session = REGISTRATION["session_id"]
+    state["titles"][session] = "private-title"
+    response = push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id=session, turn_id="turn")
+    first = relay.live_for("dev-progress")[-1]
+    basic = _verified_basic(response, first)
+    assert basic["mode"] == "balanced" and basic["kind"] == "think" and basic["rev"] == 1
+    assert basic["completed"] == basic["total"] == basic["others"] == 0
+    opened = mods["crypto"].open_envelope(device_key, first["payload"]["aps"]["content-state"]["sealed"])
+    assert opened["title"] == "private-title" and int(opened["started_at"]) == basic["start"]
+    assert "basic" not in opened and "progress_nonce" not in opened
+
+    push.on_pre_tool_call(session_id=session, tool_name="todo", args={"items": [{"status": "done"}, {}]})
+    push._activity_sent.clear()
+    push.on_pre_tool_call(session_id=session, tool_name="web_search", args={"query": "private-query"})
+    second = relay.live_for("dev-progress")[-1]
+    search = _verified_basic(response, second)
+    assert search["kind"] == "search" and search["rev"] == 2
+    assert (search["completed"], search["total"]) == (1, 2)
+    assert "private-" not in json.dumps(second)
+    push.on_post_llm_call(turn_id="turn", assistant_response="private-result")
+    push.on_session_end(session_id=session, turn_id="turn", completed=True)
+    final = relay.live_for("dev-progress")[-1]
+    done = _verified_basic(response, final)
+    assert done["kind"] == "done" and done["rev"] == 3 and done["start"] == basic["start"]
+    assert final["payload"]["aps"]["event"] == "end" and not push.store.activities()
+    assert "private-" not in json.dumps(final)
+
+
+def _fake_sender(mods, push, monkeypatch, replies):
+    import httpx
+    relay = mods["relay"].Relay(push.store, lambda: "https://fake.invalid", lambda: "Fake")
+    monkeypatch.setattr(relay, "ensure_installation", lambda client: "fake")
+    monkeypatch.setattr(mods["relay"].time, "sleep", lambda _: None)
+    attempts = []
+
+    class Client:
+        def post(self, url, json, headers):
+            attempts.append(json)
+            reply = replies[len(attempts) - 1]
+            if isinstance(reply, Exception):
+                raise reply
+            return httpx.Response(reply[0], json=reply[1])
+
+    return relay, Client(), attempts
+
+
+def test_basic_legacy_relay_fallback(env, monkeypatch):
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    request = capture.live_for("dev-progress")[-1]
+    relay, client, attempts = _fake_sender(mods, push, monkeypatch, [
+        (400, {"error": "content-state must be {phase, sealed}"}), (200, {"status": 200})])
+    assert relay.send(request, client)["status"] == 200
+    assert len(attempts) == 2
+    expected = json.loads(json.dumps(request))
+    del expected["payload"]["aps"]["content-state"]["basic"]
+    assert attempts == [request, expected]
+
+
+def test_activity_timeout_is_ambiguous(env, monkeypatch):
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    request = capture.live_for("dev-progress")[-1]
+    relay, client, attempts = _fake_sender(mods, push, monkeypatch, [TimeoutError(), (200, {"status": 200})])
+    with pytest.raises(TimeoutError):
+        relay.send(request, client)
+    assert len(attempts) == 1
+
+
+@pytest.mark.parametrize("changes", [
+    {"progress_nonce": None}, {"progress_nonce": NONCE.upper()}, {"progress_nonce": NONCE + "\n"},
+    {"progress_nonce": ["unexpected"]}, {"progress_mode": "strict"}, {"progress_mode": "Full"},
+    {"progress_mode": ["full"]}, {"progress_mode": None}, {"activity_id": ""}, {"activity_id": " "},
+    {"protocol": 1}, {"protocol": 2.0}, {"action": "unknown"},
+])
+def test_progress_requires_explicit_opt_in(env, changes):
+    mods, _, push, relay = env
+    key, _ = _register_device(push, "progress")
+    assert push.activity({**REGISTRATION, **changes}) == {"ok": True}
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    _open_activity(mods["crypto"], key, relay.live_for("dev-progress")[-1])
+    assert "progress" not in push.store.activities()["dev-progress"]
+
+
+def test_progress_key_lifetime_and_focus(env, caplog):
+    mods, _, push, relay = env
+    key, _ = _register_device(push, "progress")
+    focus = {**REGISTRATION, "action": "focus", "focus_session_id": "other", "progress_mode": "full"}
+    del focus["token"]
+    assert push.activity(focus) == {"ok": True}
+    assert not push.store.activities()
+    assert push.activity({**REGISTRATION, "progress_mode": "strict"}) == {"ok": True}
+    assert push.activity(focus) == {"ok": True}  # An earlier strict registration didn't opt in.
+    response = push.activity(REGISTRATION)
+    seed = push.store.activities()["dev-progress"]["progress"]["seed"]
+    assert push.store.path.stat().st_mode & 0o777 == 0o600
+    assert push.store.dir.stat().st_mode & 0o777 == 0o700
+    assert seed not in json.dumps([push.status({"device_id": "dev-progress"}), push.store.devices(), response])
+
+    push.on_pre_llm_call(session_id="private-session", turn_id="one")
+    push.on_pre_llm_call(session_id="other", turn_id="two")
+    push.on_pre_tool_call(session_id="other", tool_name="patch", args={"path": "private-file"})
+    assert push.activity(focus) == response
+    changed = _verified_basic(response, relay.live_for("dev-progress")[-1])
+    assert (changed["kind"], changed["others"], changed["mode"]) == ("editFile", 1, "full")
+
+    # A different process rotates the token carrying a stale focus. A focus can carry the old token.
+    peer = mods["core"].Push(store=mods["store"].Store(directory=push.store.dir))
+    peer.relay = relay
+    rotated = "bc" * 36
+    assert peer.activity({**REGISTRATION, "token": rotated}) == response
+    assert push.store.activities()["dev-progress"]["focus_session"] == "other"
+    assert push.activity({**focus, "token": REGISTRATION["token"]}) == response
+    latest = relay.live_for("dev-progress")[-1]
+    assert latest["token"] == rotated and _verified_basic(response, latest)["rev"] > changed["rev"]
+    opened = mods["crypto"].open_envelope(key, latest["payload"]["aps"]["content-state"]["sealed"])
+    assert opened["session_id"] == "other" and "progress_kind" not in opened
+    assert seed not in json.dumps([opened, relay.deliveries]) and seed not in caplog.text
+
+    assert peer.activity({**focus, "progress_mode": "strict"}) == {"ok": True}
+    _open_activity(mods["crypto"], key, relay.live_for("dev-progress")[-1])
+    assert peer.activity(focus) == response
+    replacement = {**REGISTRATION, "activity_id": "live-two", "progress_nonce": "f" + NONCE[1:]}
+    new = peer.activity(replacement)
+    assert new["progress_key"] != response["progress_key"] and new["progress_nonce"] == replacement["progress_nonce"]
+    assert seed not in push.store.path.read_text()
+    assert push.activity({**focus, "token": REGISTRATION["token"]}) == {"ok": True}
+    assert peer.activity(replacement) == new
+    push.unregister({"device_id": "dev-progress"})
+    assert not push.store.activities()
+
+
+def test_progress_only_for_visible_work_without_requests(env):
+    mods, state, push, relay = env
+    key, _ = _register_device(push, "progress")
+    response = push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="one")
+    push.on_pre_llm_call(session_id="other", turn_id="two")
+    push.on_pre_tool_call(session_id="other", tool_name="patch")
+    state["approvals"]["other"] = [{"request_id": "approval", "command": "echo private-value"}]
+    push.on_pre_approval_request(session_key="other", command="echo private-value", surface="gateway")
+    request = relay.live_for("dev-progress")[-1]
+    opened = _open_activity(mods["crypto"], key, request)
+    assert opened["phase"] == "needsYou" and opened["is_override"] and opened["request_id"] == "approval"
+    assert "alert" in request["payload"]["aps"]
+    state["approvals"]["other"] = []
+    push.on_post_approval_response(session_key="other")
+    restored = _verified_basic(response, relay.live_for("dev-progress")[-1])
+    assert restored["kind"] == "think" and restored["others"] == 1
+
+    push.preferences({"device_id": "dev-progress", "preferences": {"show_details": "never"}})
+    push.on_session_end(session_id="other", turn_id="two", completed=True)
+    _open_activity(mods["crypto"], key, relay.live_for("dev-progress")[-1])
+    push.on_session_end(session_id="private-session", turn_id="one", completed=True)
+    _open_activity(mods["crypto"], key, relay.live_for("dev-progress")[-1])
+
+
+@pytest.mark.parametrize("tool,balanced,full", [
+    ("inspect_code", "read", "inspectCode"), ("run_tests", "test", "runTests"),
+    ("web_extract", "read", "fetchPage"), ("write_file", "write", "editFile"),
+    ("update_plan", "work", "planTasks"), ("build_app", "build", "buildApp"),
+    ("terminal", "work", "work"), ("mcp_private_run_tests", "work", "work"),
+])
+def test_progress_kind_only_from_tool_name(env, tool, balanced, full):
+    _, state, push, relay = env
+    state["titles"]["private-session"] = "run_tests build_app fetchPage"
+    for name, mode in [("progress", "balanced"), ("full", "full")]:
+        _register_device(push, name)
+        push.activity({**REGISTRATION, "device_id": "dev-" + name, "activity_id": name, "progress_mode": mode})
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    push._activity_sent.clear()
+    push.on_pre_tool_call(session_id="private-session", tool_name=tool, args={"command": "run_tests build_app"})
+    for name, expected in [("progress", balanced), ("full", full)]:
+        req = relay.live_for("dev-" + name)[-1]
+        assert req["payload"]["aps"]["content-state"]["basic"]["kind"] == expected
+
+
+@pytest.mark.parametrize("completed,expected", [(True, "donePlan"), (False, "done")])
+def test_full_terminal_plan(env, completed, expected):
+    _, _, push, relay = env
+    _register_device(push, "progress")
+    response = push.activity({**REGISTRATION, "progress_mode": "full"})
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    push.on_pre_tool_call(session_id="private-session", tool_name="todo", args={"items": [{"status": "completed"}]})
+    push.on_session_end(session_id="private-session", turn_id="turn", completed=completed)
+    b = _verified_basic(response, relay.live_for("dev-progress")[-1])
+    assert b["completed"] == b["total"] == 1 and b["kind"] == expected
+
+
+def test_basic_bounds_and_budget(env):
+    mods, _, push, _ = env
+    key, _ = _register_device(push, "progress")
+    response = push.activity(REGISTRATION)
+    device = push.store.devices()["dev-progress"]
+    activity = push.store.activities()["dev-progress"]
+
+    def make(**fields):
+        snap = {"v": 2, "phase": "working", "revision": 1, **fields}
+        return mods["notices"].activity_request(device, activity, snap)
+
+    for fields in ({"is_override": True}, {"request_id": "pending"}, {"pending_count": 1},
+                   {"answer": {}}, {"command": "private"}, {"request_kind": "question"},
+                   {"revision": 0}, {"revision": True}, {"revision": 2147483648}, {"other_count": 1000},
+                   {"started_at": time.time() + 10}, {"started_at": -1}):
+        _open_activity(mods["crypto"], key, make(**fields))
+    edge = _verified_basic(response, make(progress={"done": 9999, "total": 9999}, other_count=999, revision=2147483647))
+    assert edge["start"] == 0 and edge["completed"] == edge["total"] == 9999
+    for plan in ({"done": 1, "total": 0}, {"done": True, "total": 1}, {"done": 9999, "total": 10000}):
+        b = _verified_basic(response, make(progress=plan))
+        assert b["completed"] == b["total"] == 0
+
+    # The sealed snapshot fits exactly as before. Omit basic instead of cutting its text.
+    title = "文" * 910
+    tight = make(title=title)
+    assert _open_activity(mods["crypto"], key, tight)["title"] == title
+    _verified_basic(response, make(title="文" * 4000))
+
+
+@pytest.mark.parametrize("reply", [
+    (400, {"error": "token must be hex"}), (400, {"error": "content-state must be {phase, sealed}", "status": 400}),
+    (200, {"status": 400, "reason": "BadDeviceToken"}), (200, {"status": 410, "reason": "Unregistered"}),
+    (200, {"status": 400, "reason": "BadTopic"}), (502, {"error": "couldn't reach APNs"}),
+    (200, {"status": 200}),
+])
+def test_basic_never_downgrades_on_other_responses(env, monkeypatch, reply):
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    request = capture.live_for("dev-progress")[-1]
+    relay, client, attempts = _fake_sender(mods, push, monkeypatch, [reply, (200, {"status": 200})])
+    if reply[0] == 200 and reply[1].get("reason") != "BadTopic":
+        assert relay.send(request, client) == reply[1]
+    else:
+        with pytest.raises(mods["relay"].RelayError):
+            relay.send(request, client)
+    assert attempts == [request]
+
+
+def test_late_focus_cannot_rebind_ended_activity(env):
+    _, _, push, _ = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.activity({"device_id": "dev-progress", "action": "end", "activity_id": "live-one", "protocol": 2})
+    assert push.activity({**REGISTRATION, "action": "focus"}) == {"ok": True}
+    assert not push.store.activities()
+
+
+def test_signed_update_overtaken_while_sealing(env, monkeypatch):
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    reply = push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    original = mods["notices"].activity_request
+
+    def race(*args, **kwargs):
+        monkeypatch.setattr(mods["notices"], "activity_request", original)
+        push.activity({**REGISTRATION, "action": "focus", "focus_session_id": "other"})
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mods["notices"], "activity_request", race)
+    push.on_pre_llm_call(session_id="other", turn_id="second")
+    assert [_verified_basic(reply, r)["rev"] for r in capture.live_for("dev-progress")] == [1, 3]
+
+
+@pytest.mark.parametrize("mode", ["strict", None, "unknown", "balanced"])
+def test_device_policy_limits_late_focus_after_privacy_change(env, mode):
+    mods, _, push, relay = env
+    key, _ = _register_device(push, "progress")
+    old = {**REGISTRATION, "progress_mode": "full"}
+    push.activity(old)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    push.preferences({"device_id": "dev-progress", "preferences": {"show_details": "always", "progress_mode": mode}})
+    push.activity({**old, "action": "focus"})
+    _open_activity(mods["crypto"], key, relay.live_for("dev-progress")[-1])
+
+
+def test_public_progress_fixture(env):
+    """Run with pytest -s to print a fresh public interop vector. No routing data or private keys."""
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    name = mods["core"].__package__
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_DIR / "__init__.py")
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    plugin._push = push
+    reply = json.loads(plugin.handle_command("activity " + json.dumps(REGISTRATION)))
+    plugin._hook("pre_llm_call")(session_id="private-session", turn_id="turn")
+    request = capture.live_for("dev-progress")[-1]
+    _verified_basic(reply, request)
+    assert json.loads(plugin.handle_command("status {}"))["version"] == "1.6.0"
+    print(json.dumps({"reply": reply, "payload": request["payload"]}, separators=(",", ":")))
+
+
+def test_stale_nonce_focus_cannot_replace_newer_progress(env):
+    _, _, push, capture = env
+    _register_device(push, "progress")
+    response = push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="one")
+    push.on_pre_llm_call(session_id="other", turn_id="two")
+    count = len(capture.live_for("dev-progress"))
+    stale = {**REGISTRATION, "action": "focus", "focus_session_id": "other", "progress_nonce": "a" + NONCE[1:]}
+    assert push.activity(stale) == {"ok": True}
+    assert len(capture.live_for("dev-progress")) == count
+    push._activity_sent.clear()
+    push.on_pre_tool_call(session_id="private-session", tool_name="patch")
+    assert _verified_basic(response, capture.live_for("dev-progress")[-1])["kind"] == "write"
+
+
+def test_progress_degrades_to_sealed_if_signing_state_is_corrupt(env):
+    mods, _, push, capture = env
+    key, _ = _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.store.update(lambda s: s["activities"]["dev-progress"]["progress"].pop("nonce"))
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    _open_activity(mods["crypto"], key, capture.live_for("dev-progress")[-1])
+
+
+def test_basic_signature_rejects_substituted_ciphertext(env):
+    from cryptography.exceptions import InvalidSignature
+
+    _, _, push, capture = env
+    _register_device(push, "progress")
+    response = push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="one")
+    push.on_pre_llm_call(session_id="other", turn_id="two")
+    first, second = capture.live_for("dev-progress")
+    altered = json.loads(json.dumps(first))
+    altered["payload"]["aps"]["content-state"]["sealed"] = second["payload"]["aps"]["content-state"]["sealed"]
+    with pytest.raises(InvalidSignature):
+        _verified_basic(response, altered)
+
+
+def test_basic_legacy_retry_stops_on_ambiguous_delivery(env, monkeypatch):
+    mods, _, push, capture = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    request = capture.live_for("dev-progress")[-1]
+    relay, client, attempts = _fake_sender(mods, push, monkeypatch, [
+        (400, {"error": "content-state must be {phase, sealed}"}), TimeoutError(), (200, {"status": 200})])
+    with pytest.raises(TimeoutError):
+        relay.send(request, client)
+    assert len(attempts) == 2
+    _assert_relay_liveactivity_contract(attempts[-1])
+
+
+def test_focus_can_opt_in_with_registered_token_and_preserve_device_isolation(env):
+    _, _, push, capture = env
+    _register_device(push, "progress")
+    _register_device(push, "other")
+    assert push.activity({**REGISTRATION, "progress_mode": "strict"}) == {"ok": True}
+    first = push.activity({**REGISTRATION, "action": "focus"})
+    second = push.activity({**REGISTRATION, "device_id": "dev-other", "token": "cf" * 36})
+    assert first["progress_key"] != second["progress_key"]
+    push.on_pre_llm_call(session_id="private-session", turn_id="turn")
+    push._activity_sent.clear()
+    push.on_pre_tool_call(session_id="private-session", tool_name="web_extract")
+    for device, reply in [("dev-progress", first), ("dev-other", second)]:
+        assert _verified_basic(reply, capture.live_for(device)[-1])["kind"] == "read"
+
+
+def test_explicit_end_clears_signing_state_even_with_cached_token(env):
+    _, _, push, _ = env
+    _register_device(push, "progress")
+    push.activity(REGISTRATION)
+    assert push.activity({**REGISTRATION, "action": "end"}) == {"ok": True}
+    assert not push.store.activities()

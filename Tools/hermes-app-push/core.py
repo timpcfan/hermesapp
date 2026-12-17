@@ -17,12 +17,12 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from . import crypto, hostinfo, live_activity, notices
+from . import crypto, hostinfo, live_activity, notices, progress
 from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.5.1"
+VERSION = "1.6.0"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -84,7 +84,7 @@ class Push:
         self._active_sessions: dict[str, int] = {}  # session -> running turns
         self._live_sessions: dict[str, int] = {}    # task_key(profile, session) -> reportable live turns
         self._clarify: dict[str, list[dict]] = {}   # session -> questions from the latest clarify call
-        self._activity_sent: dict[str, float] = {}  # activity id -> last working update
+        self._activity_sent: dict[tuple[str, str], float] = {}  # (device, activity) -> last working update
         self._activity_state: dict[str, dict] = {}  # session -> latest Live Activity state
         self._room_buffers: dict[tuple, dict] = {}
         self._titles: dict[str, tuple[float, str]] = {}
@@ -252,53 +252,44 @@ class Push:
         protocol = live_activity.PROTOCOL_V2 if args.get("protocol") == live_activity.PROTOCOL_V2 else live_activity.PROTOCOL_V1
         activity_id = str(args.get("activity_id") or "")[:80]
         token = args.get("token")
-        if token:
-            if not _TOKEN.match(str(token)):
-                raise PushError("token must be hex")
-            session = str(args.get("focus_session_id") or args.get("session_id") or "")[:120]
-            profile = live_activity.normalize_profile(args.get("focus_profile") or args.get("profile") or "")
-            tok = str(token).lower()
-
-            def register_activity(state: dict) -> None:
-                activities = state["activities"]
-                existing = activities.get(device_id) or {}
-                same_activity = bool(activity_id and existing.get("activity_id") == activity_id)
-                activities[device_id] = {
-                    "token": tok,
-                    "session": session,
-                    "activity_id": activity_id,
-                    "protocol": protocol,
-                    "focus_session": session,
-                    "focus_profile": profile,
-                    "revision": int(existing.get("revision") or 0) if same_activity else 0,
-                    "at": time.time(),
-                }
-
-            self.store.update(register_activity)
-            if protocol >= live_activity.PROTOCOL_V2 and action == "focus":
-                self._dispatch_activity(changed_session=session, changed_profile=profile,
-                                        force=True, only_device=device_id)
-        elif action == "focus" and protocol >= live_activity.PROTOCOL_V2:
-            session = str(args.get("focus_session_id") or args.get("session_id") or "")[:120]
-            profile = live_activity.normalize_profile(args.get("focus_profile") or args.get("profile") or "")
-
-            def update_focus(state: dict) -> bool:
-                existing = state["activities"].get(device_id)
-                if not existing or (activity_id and existing.get("activity_id") != activity_id):
-                    return False
-                existing["session"] = session
-                existing["focus_session"] = session
-                existing["focus_profile"] = profile
-                existing["protocol"] = live_activity.PROTOCOL_V2
-                existing["at"] = time.time()
-                return True
-
-            if self.store.update(update_focus):
-                self._dispatch_activity(changed_session=session, changed_profile=profile,
-                                        force=True, only_device=device_id)
-        else:
+        focus = action == "focus" and protocol == live_activity.PROTOCOL_V2
+        if action == "end" or (not token and not focus):
             self.store.set_activity(device_id, None, expected_activity_id=activity_id or None)
-        return {"ok": True}
+            return {"ok": True}
+        if token and (not isinstance(token, str) or not _TOKEN.fullmatch(token)):
+            raise PushError("token must be hex")
+        session = str(args.get("focus_session_id") or args.get("session_id") or "")[:120]
+        profile = live_activity.normalize_profile(args.get("focus_profile") or args.get("profile") or "")
+
+        def register_activity(state: dict) -> dict | None:
+            activities = state["activities"]
+            existing = activities.get(device_id)
+            same = bool(existing and activity_id and existing.get("activity_id") == activity_id)
+            if focus and (not existing or (activity_id and not same)):
+                return None
+            record = existing if same or focus else {"activity_id": activity_id, "revision": 0}
+            signing = record.get("progress")
+            nonce = args.get("progress_nonce")
+            if isinstance(signing, dict) and progress.valid_nonce(nonce) and nonce != signing.get("nonce"):
+                if focus:
+                    return None  # A delayed focus for a different display must not change this one.
+                record = {"activity_id": activity_id, "revision": 0}
+            if protocol == live_activity.PROTOCOL_V1:
+                record.pop("progress", None)
+            # A focus RPC can still be carrying the token from before a concurrent rotation.
+            if not focus:
+                record["token"] = token.lower()
+            record.update({"protocol": protocol, "at": time.time()})
+            if focus or not (same and record.get("progress")):
+                record.update({"session": session, "focus_session": session, "focus_profile": profile})
+            activities[device_id] = record
+            return progress.configure(record, args)
+
+        reply = self.store.update(register_activity)
+        if focus and reply is not None:
+            self._dispatch_activity(changed_session=session, changed_profile=profile,
+                                    force=True, only_device=device_id)
+        return {"ok": True, **(reply or {})}
 
     def status(self, args: dict) -> dict:
         state = self.store.read()
@@ -534,7 +525,7 @@ class Push:
                 device = devices.get(device_id)
                 if not device or not {**DEFAULT_PREFERENCES, **device.get("preferences", {})}["live_activity"]:
                     continue
-                key = activity.get("activity_id") or device_id
+                key = (device_id, activity.get("activity_id") or "")
                 now = time.time()
                 protocol = int(activity.get("protocol") or live_activity.PROTOCOL_V1)
 
@@ -568,7 +559,6 @@ class Push:
                         continue
                     self._activity_sent[key] = now
                 send_alert = bool(alert and snap.get("phase") == "needsYou")
-                activity_copy = dict(activity)
                 if snap_event == "end":
                     activities.pop(device_id, None)
                 else:
@@ -580,6 +570,11 @@ class Push:
                         activity["focus_profile"], activity["focus_session"] = updated_focus
                         activity["session"] = updated_focus[1]
                     activity["at"] = now
+                activity_copy = dict(activity)
+                if activity.get("progress"):
+                    # The triggering tool can belong to a different session or profile.
+                    selected = live_activity.task_key(snap.get("profile"), snap.get("session_id"))
+                    activity_copy["progress_kind"] = tasks.get(selected, {}).get("progress_kind", "work")
                 deliveries.append((device_id, dict(device), activity_copy, snap, snap_event, send_alert))
             return deliveries
 
@@ -587,6 +582,14 @@ class Push:
         # then seal and enqueue deliveries after releasing the lock.
         for device_id, device, activity_copy, payload_state, send_event, send_alert in self.store.update(prepare):
             request = notices.activity_request(device, activity_copy, payload_state, event=send_event, alert=send_alert)
+            if send_event == "update" and "basic" in request["payload"]["aps"]["content-state"]:
+                # While sealing, another profile may have switched focus, rotated the token,
+                # hidden details or queued a newer revision. Don't enqueue an obsolete update.
+                current = self.store.read()
+                activity_copy.pop("progress_kind", None)
+                if (current["activities"].get(device_id) != activity_copy
+                        or current["devices"].get(device_id) != device):
+                    continue
             self.relay.enqueue(Delivery(device_id, request))
 
     # -- hooks ---------------------------------------------------------------------------------------
@@ -620,7 +623,8 @@ class Push:
             bot = _profile_title(prof) if prof else ""
             self.store.upsert_live_task(tkey, {
                 "session_id": session_id, "profile": prof, "bot": bot, "title": title,
-                "step": "Thinking", "short_action": "Thinking", "started_at": now, "updated_at": now,
+                "step": "Thinking", "short_action": "Thinking", "progress_kind": "think",
+                "started_at": now, "updated_at": now,
             })
             v1_state = {"phase": "working", "step": "Thinking", "started_at": now, "title": title}
             self._activity_state[session_id] = v1_state
@@ -806,7 +810,7 @@ class Push:
         bot = _profile_title(prof) if prof else ""
         title = self.chat_title(session_id)
         step, short_action = live_activity.tool_step(tool_name)
-        progress = live_activity.plan_progress(tool_name, args)
+        plan = live_activity.plan_progress(tool_name, args)
 
         existing_task = (self.store.read().get("live_tasks") or {}).get(tkey)
         if not existing_task:
@@ -814,21 +818,22 @@ class Push:
         started_at = existing_task.get("started_at") or (self._activity_state.get(session_id) or {}).get("started_at") or now
         task_update: dict[str, Any] = {
             "session_id": session_id, "profile": prof, "bot": bot, "title": existing_task.get("title") or title or "",
+            "progress_kind": progress.tool_kind(tool_name),
             "step": step, "short_action": short_action, "started_at": started_at, "updated_at": now,
         }
-        if progress:
-            task_update["progress"] = progress
+        if plan:
+            task_update["progress"] = plan
             prev_done = int((existing_task.get("progress") or {}).get("done") or 0)
-            if progress["done"] > prev_done and progress["total"] > 0:
-                task_update["last_step"] = f"Completed step {progress['done']} of {progress['total']}"
+            if plan["done"] > prev_done and plan["total"] > 0:
+                task_update["last_step"] = f"Completed step {plan['done']} of {plan['total']}"
                 task_update["last_step_at"] = now
         if not self.store.upsert_live_task(tkey, task_update, only_if_exists=True):
             return
 
         v1_state = dict(self._activity_state.get(session_id) or {"started_at": started_at, "title": title})
         v1_state.update({"phase": "working", "step": step})
-        if progress:
-            v1_state["progress"] = progress
+        if plan:
+            v1_state["progress"] = plan
         self._activity_state[session_id] = v1_state
         self._dispatch_activity(changed_session=session_id, changed_profile=prof, v1_state=v1_state)
 
@@ -910,7 +915,8 @@ class Push:
             if closed and is_live_tracked:
                 self.store.upsert_live_task(tkey, {
                     "session_id": chat_session, "profile": prof, "step": "Continuing",
-                    "short_action": "Continuing", "last_step": "Approval handled", "last_step_at": now,
+                    "short_action": "Continuing", "progress_kind": "work",
+                    "last_step": "Approval handled", "last_step_at": now,
                     "updated_at": now,
                 }, only_if_exists=True)
             v1_state = {**(self._activity_state.get(chat_session) or {}), "phase": "working", "step": "Continuing"}
@@ -984,7 +990,8 @@ class Push:
             if is_live_tracked:
                 self.store.upsert_live_task(tkey, {
                     "session_id": session, "profile": prof, "step": "Continuing",
-                    "short_action": "Continuing", "last_step": "Input received", "last_step_at": now,
+                    "short_action": "Continuing", "progress_kind": "work",
+                    "last_step": "Input received", "last_step_at": now,
                     "updated_at": now,
                 }, only_if_exists=True)
             v1_state = {**(self._activity_state.get(session) or {}), "phase": "working", "step": "Continuing"}
@@ -1314,6 +1321,11 @@ def _preferences(raw: dict) -> dict:
             prefs[key] = [str(v)[:40] for v in (value or []) if str(v).strip()][:8]
         elif key in CHOICE_OPTIONS and value in CHOICE_OPTIONS[key]:
             prefs[key] = value
+    # Device policy is a ceiling, independent of delayed activity or focus commands.
+    if "progress_mode" in raw:
+        mode = raw["progress_mode"]
+        visible = raw.get("show_details") in ("always", "unlocked") and raw.get("live_activity", True) is True
+        prefs["progress_mode"] = mode if visible and mode in ("balanced", "full") else "strict"
     return prefs
 
 
