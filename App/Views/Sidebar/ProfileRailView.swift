@@ -15,6 +15,7 @@ struct ProfileRailView: View {
     @AppStorage(PreferenceKey.railShowsNames) private var railShowsNames = true
     @AppStorage(PreferenceKey.showsBotMainChat) private var showsBotMainChat = true
     @State private var agentSheetTarget: AgentSheetTarget?
+    @State private var isManagingPositions = false
     @State private var showsManageProfiles = false
     @Environment(WindowRouter.self) private var router: WindowRouter?
 
@@ -44,6 +45,7 @@ struct ProfileRailView: View {
                 VStack(spacing: isCompact ? 8 : 6) {
                     ForEach(Array(profiles.enumerated()), id: \.element) { index, profile in
                         ProfileRailRow(
+                            isManagingPositions: $isManagingPositions,
                             profile: profile,
                             index: index,
                             isSelected: profile == selected,
@@ -59,10 +61,23 @@ struct ProfileRailView: View {
                 .padding(.bottom, 8)
             }
 
+            #if os(macOS)
+            if isManagingPositions {
+                Button("Done") { isManagingPositions = false }
+                    .controlSize(.small)
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.cancelAction)
+                    .frame(height: SidebarMetrics.footerHeight)
+            } else if let roster = workspace.roster {
+                railFooter(roster: roster)
+            }
+            #else
             if let roster = workspace.roster {
                 railFooter(roster: roster)
             }
+            #endif
         }
+        .onDisappear { isManagingPositions = false }
         .frame(width: railWidth)
         .frame(maxHeight: .infinity)
         .background(Theme.rail)
@@ -102,6 +117,7 @@ struct ProfileRailView: View {
 /// bar is never clipped by the drag wrapper or dragged away with the avatar, and isolates drop
 /// targeting state to the single hovered row.
 private struct ProfileRailRow: View {
+    @Binding var isManagingPositions: Bool
     let profile: String
     let index: Int
     let isSelected: Bool
@@ -112,6 +128,14 @@ private struct ProfileRailRow: View {
     let onManageProfiles: () -> Void
 
     @State private var isDropTargeted = false
+
+    private var allowsReordering: Bool {
+        #if os(macOS)
+        return isManagingPositions
+        #else
+        return true
+        #endif
+    }
 
     var body: some View {
         ZStack(alignment: .leading) {
@@ -124,7 +148,8 @@ private struct ProfileRailRow: View {
                     .accessibilityHidden(true)
             }
 
-            ProfileRailItem(
+            let item = ProfileRailItem(
+                isManagingPositions: $isManagingPositions,
                 profile: profile,
                 index: index,
                 isSelected: isSelected,
@@ -135,25 +160,35 @@ private struct ProfileRailRow: View {
                 onOpenAgent: onOpenAgent,
                 onManageProfiles: onManageProfiles
             )
-            .draggable(profile)
-            .dropDestination(for: String.self) { items, _ in
-                isDropTargeted = false
-                guard let dropped = items.first, dropped != profile else { return false }
-                withAnimation(Theme.snappy) {
-                    workspace.moveProfile(dropped, to: profile)
+            Group {
+                if allowsReordering {
+                    item
+                        .draggable(profile)
+                        .dropDestination(for: String.self) { items, _ in
+                            isDropTargeted = false
+                            guard allowsReordering, let dropped = items.first, dropped != profile,
+                                  workspace.visibleProfiles.contains(dropped) else { return false }
+                            withAnimation(Theme.snappy) {
+                                workspace.moveProfile(dropped, to: profile)
+                            }
+                            return true
+                        } isTargeted: { targeted in
+                            isDropTargeted = targeted
+                        }
+                } else {
+                    item
                 }
-                return true
-            } isTargeted: { targeted in
-                isDropTargeted = targeted
             }
             .frame(maxWidth: .infinity)
         }
+        .onChange(of: isManagingPositions) { isDropTargeted = false }
         .frame(maxWidth: .infinity)
         .onDisappear { isDropTargeted = false }
     }
 }
 
 private struct ProfileRailItem: View {
+    @Binding var isManagingPositions: Bool
     let profile: String
     let index: Int
     let isSelected: Bool
@@ -207,44 +242,12 @@ private struct ProfileRailItem: View {
     }
 
     var body: some View {
-        Button {
-            // Switches the rail's profile: the chat list and the chat window both follow it
-            // (`docs/inbox.md` §9).
-            workspace.selectProfile(profile)
-        } label: {
-            VStack(spacing: isCompact ? 0 : 4) {
-                ProfileAvatarView(
-                    profile: profile,
-                    workspace: workspace,
-                    state: state,
-                    size: avatarSize,
-                    dotsStyle: .rail
-                )
-                if !isCompact {
-                    Text(profile)
-                        .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
-                        .foregroundStyle(isSelected ? Theme.primaryText : Theme.secondaryText)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .frame(maxWidth: itemWidth - 4)
-                        .opacity(state.isOffline ? 0.6 : 1)
-                }
+        Group {
+            if isManagingPositions {
+                itemLabel
+            } else {
+                Button { workspace.selectProfile(profile) } label: { itemLabel }
             }
-            .frame(width: itemWidth)
-            .frame(minHeight: itemMinHeight)
-            .padding(.top, isCompact ? 0 : 8)
-            .padding(.bottom, isCompact ? 0 : 5)
-            .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(isSelected ? Theme.rowSelected : (isHovered ? Theme.rowHover : .clear))
-            )
-            .overlay {
-                if isDropTargeted {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .strokeBorder(Theme.link, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.12), value: isHovered)
@@ -253,12 +256,59 @@ private struct ProfileRailItem: View {
             if !active { isHovered = false }
         }
         .onDisappear { isHovered = false }
-        .help(helpText)
-        .contextMenu { contextMenuContent }
+        .help(isManagingPositions ? String(localized: "Drag to reorder") : helpText)
+        .contextMenu {
+            if isManagingPositions {
+                Button("Done") { isManagingPositions = false }
+            } else {
+                contextMenuContent
+            }
+        }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(spokenLabel)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("rail.profile.\(profile)")
+    }
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var itemLabel: some View {
+        VStack(spacing: isCompact ? 0 : 4) {
+            ProfileAvatarView(
+                profile: profile,
+                workspace: workspace,
+                state: state,
+                size: avatarSize,
+                dotsStyle: .rail
+            )
+            #if os(macOS)
+            .modifier(RailWiggle(active: isManagingPositions, reduceMotion: reduceMotion, index: index))
+            #endif
+            if !isCompact {
+                Text(profile)
+                    .font(.system(size: 10, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(isSelected ? Theme.primaryText : Theme.secondaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: itemWidth - 4)
+                    .opacity(state.isOffline ? 0.6 : 1)
+            }
+        }
+        .frame(width: itemWidth)
+        .frame(minHeight: itemMinHeight)
+        .padding(.top, isCompact ? 0 : 8)
+        .padding(.bottom, isCompact ? 0 : 5)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(isSelected ? Theme.rowSelected : (isHovered ? Theme.rowHover : .clear))
+        )
+        .overlay {
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(Theme.link, style: StrokeStyle(lineWidth: 1.5, dash: [4, 3]))
+            }
+        }
+        .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
     private var helpText: String {
@@ -312,10 +362,33 @@ private struct ProfileRailItem: View {
             onManageProfiles()
         }
         #if os(macOS)
+        Button("Manage Positions", systemImage: "arrow.up.arrow.down") {
+            isManagingPositions = true
+        }
         Toggle("Show Profile Names", isOn: $railShowsNames)
         #endif
     }
 }
+
+#if os(macOS)
+private struct RailWiggle: ViewModifier {
+    let active: Bool
+    let reduceMotion: Bool
+    let index: Int
+
+    @ViewBuilder func body(content: Content) -> some View {
+        if active && !reduceMotion {
+            content.phaseAnimator([-3.0, 3.0]) { avatar, angle in
+                avatar.rotationEffect(.degrees(index.isMultiple(of: 2) ? angle : -angle))
+            } animation: { _ in .easeInOut(duration: 0.14) }
+        } else if active {
+            content.overlay { Circle().stroke(Theme.link, lineWidth: 1.5) }
+        } else {
+            content
+        }
+    }
+}
+#endif
 
 private struct RailNewBotButton: View {
     let isEnabled: Bool

@@ -1145,3 +1145,14 @@ struct AppBehaviorProbeTests {
         #expect(output.contains("connect socket identity ok"))
     }
 }
+@Test func macRailSeparatesSelectionFromReordering() throws {
+    let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")
+    let row = try AppProbe.declaration(in: source, signature: "private struct ProfileRailRow: View")
+    let gate = try AppProbe.declaration(in: row, signature: "if allowsReordering")
+    #expect(gate.contains(".draggable(profile)"))
+    #expect(gate.contains(".dropDestination("))
+    #expect(!row.replacingOccurrences(of: gate, with: "").contains(".draggable("))
+    #expect(row.contains("#if os(macOS)\n        return isManagingPositions"))
+    #expect(source.contains("Button(\"Manage Positions\""))
+    #expect(source.contains("if isManagingPositions {\n                itemLabel"))
+}
