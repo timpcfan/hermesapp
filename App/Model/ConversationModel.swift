@@ -481,6 +481,10 @@ final class ConversationModel: Identifiable {
         }
     }
 
+    private(set) var attachmentSteers: [UUID: Task<Void, Never>] = [:]
+    /// A missed note can be sent as a message, with the original attachments and quotes.
+    @ObservationIgnored private var steerOriginals: [String: (item: QueuedFollowUp, wire: String)] = [:]
+
     /// Messages the gateway holds itself (with images or files, a fall-back while it compacts, one it
     /// queued behind a turn this device hadn't seen): shown in the tray, read-only, until it sends
     /// them. Each keeps the whole message, so one Stop clears from Hermes's queue comes back whole.
@@ -676,8 +680,7 @@ final class ConversationModel: Identifiable {
         if editingQueued != nil { return isWorking ? followUpPick ?? .sendNext : .sendNext }
         // A turn that can't take a note: what's typed waits for it in Up Next.
         if canQueue { return .sendNext }
-        // An approval in front, or a picture or a file while Hermes asks: it goes next unless
-        // another mode is picked (`composerNotAnswer`).
+        // An approval defaults to Send Next unless another mode is picked (`composerNotAnswer`).
         if followUpPick == nil, composerRoute.sendsNext { return .sendNext }
         let mode = followUpPick ?? FollowUpMode.preferredDefault
         return availableFollowUpModes.contains(mode) ? mode : .steer
@@ -2610,6 +2613,15 @@ final class ConversationModel: Identifiable {
         // field goes out until the comment is saved or cancelled.
         guard quoteEdit == nil else { return }
         guard allowsQuotedSend() else { return }
+        if (!attachments.isEmpty || !files.isEmpty), pickedHelperTarget != nil || draftCommand != nil {
+            addReceipt(String(localized: "Remove attachments before sending to a helper or running a command."), symbol: "info.circle")
+            return
+        }
+        if followUpPick == .steer, !attachments.isEmpty || !files.isEmpty, !canSendFollowUp {
+            addReceipt(String(localized: "This reply can’t take attachments now. Choose Send Next or send again as a new message."), symbol: "info.circle")
+            followUpPick = nil
+            return
+        }
         if let target = helperSteerTarget, hasDraftText {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             draft = ""
@@ -3645,14 +3657,19 @@ final class ConversationModel: Identifiable {
         let images = attachments
         let documents = files
         guard !parts.body.isEmpty || replyingTo.hasComments || !images.isEmpty || !documents.isEmpty else { return }
+        var picked = mode.flatMap { availableFollowUpModes.contains($0) ? $0 : nil } ?? followUpMode
+        if !isWorking { picked = .sendNext }
+        let hasAttachments = !images.isEmpty || !documents.isEmpty
+        if hasAttachments, picked != .sendNext, picked != .steer {
+            addReceipt(String(localized: "Choose Steer or Send Next to send attachments."), symbol: "info.circle")
+            return
+        }
+        if delivery != nil, !hasAttachments { picked = .sendNext }
         // The quotes go with it whichever way it goes; Steer and Redirect take text, so they
         // carry them as block quotes in front of the words.
         let localPassages = replyingTo.passages
         applyQuotes(to: &parts)
-        var picked = mode.flatMap { availableFollowUpModes.contains($0) ? $0 : nil } ?? followUpMode
-        if !isWorking { picked = .sendNext } // only a queued message being edited gets here idle
-        // The message before it hasn't reached Hermes yet: there's no turn to steer, so it's next.
-        if delivery != nil { picked = .sendNext }
+        let originalIndex = editingQueued?.index
         draft = ""
         draftReferences = []
         attachments = []
@@ -3684,9 +3701,10 @@ final class ConversationModel: Identifiable {
         case .sendNext:
             queue.append(item)
         case .steer, .redirect:
-            if item.hasAttachments || !item.skills.isEmpty {
-                // Hermes can only steer with text: anything else waits for the next turn.
-                holdForNextTurn(item)
+            if item.hasAttachments {
+                steerAttachments(item, at: originalIndex, whileQuestionWaits: route != .none && route != .message(.approvalFirst))
+            } else if !item.skills.isEmpty {
+                queue.append(item)
             } else if picked == .steer {
                 // While a question waits, Hermes reads it only after the answer
                 // (`followUpBubbleAfterAnswer`).
@@ -3926,80 +3944,94 @@ final class ConversationModel: Identifiable {
         }
     }
 
-    /// Images, files and skills can't be steered: the gateway holds the message for the next turn
-    /// (`prompt.submit {queued: true}`); over the API server it waits in the app's queue.
-    private func holdForNextTurn(_ item: QueuedFollowUp) {
-        guard turnUsesGateway, item.skills.isEmpty, let roster = gatewayRoster else {
-            queue.append(item)
+    /// Keep the full message held locally until the gateway takes it. A turn ending during
+    /// file.attach must never drain this item as a new prompt.
+    private func steerAttachments(_ item: QueuedFollowUp, at index: Int? = nil, whileQuestionWaits: Bool = false) {
+        guard attachmentSteers[item.id] == nil else { return }
+        var held = item
+        held.isHeld = true
+        if let existing = queue.firstIndex(where: { $0.id == item.id }) {
+            queue[existing] = held
+        } else {
+            queue.insert(held, at: min(index ?? queue.count, queue.count))
+        }
+        guard item.skills.isEmpty, turnUsesGateway, let roster = gatewayRoster,
+              let runtime = runtimeSessionID, let turn = live?.turn.id, let stored = sessionID,
+              !waitsForChat, !isStopping, !isFinishing, delivery == nil, isWorking else {
+            banner = .server(status: 0, code: nil, message: String(localized: "Steer with attachments needs a live gateway reply and no skills. Your message is in Up Next."))
             return
         }
-        holdOnGateway(item.line, item: item)
-        Task {
-            var staged = StagedImages()
-            var stagedOn: String?
-            var sent = false
+        let profile = gatewayProfile
+        let connection = reconnectGeneration
+        let original = executionFence.generation(for: turn)
+        attachmentSteers[item.id] = Task { [weak self] in
+            guard let self else { return }
+            defer { attachmentSteers[item.id] = nil }
+            var generation = original
+            @MainActor func current() -> Bool {
+                guard !Task.isCancelled, self.gatewayRoster === roster, self.gatewayProfile == profile,
+                      self.sessionID == stored, self.runtimeSessionID == runtime, self.reconnectGeneration == connection,
+                      self.turnUsesGateway, self.live?.turn.id == turn, self.live?.isFinished == false,
+                      !self.isStopping, !self.isFinishing, !self.waitsForChat, self.delivery == nil else { return false }
+                if let generation, let now = self.executionFence.generation(for: turn) { return generation == now }
+                return true
+            }
+            var wire: String?
+            var result: JSONValue?
+            var failure: (any Error)?
+            var compacting = false
             do {
-                let runtime = try await ensureRuntime()
-                guard try await roster.allowsPromptPhotos(item.images.count) else {
-                    expectedFromGateway.removeAll { $0.text == item.line }
-                    var held = item
-                    held.isHeld = true
-                    animateRows {
-                        gatewayHeld.release(item.line)
-                        queue.append(held)
+                guard current() else { throw AttachmentSteer.Failure.changedTurn }
+                let authority = try await roster.sessionAuthority()
+                guard current() else { throw AttachmentSteer.Failure.changedTurn }
+                if authority, generation == nil {
+                    generation = try await correctionGeneration(for: turn, runtime: runtime)
+                }
+                let large = item.files.contains { $0.data.count > FileUpload.olderHermesLimit }
+                    || item.images.contains { $0.jpegData.count > FileUpload.olderHermesLimit }
+                let version = large ? await roster.hermesVersion(waitingUpTo: .seconds(5)) : nil
+                let uploads = item.images.map { AttachmentSteer.Upload(data: $0.jpegData, mime: "image/jpeg", name: "photo.jpg", image: true) }
+                    + item.files.map { AttachmentSteer.Upload(data: $0.data, mime: $0.mimeType, name: $0.name) }
+                result = try await AttachmentSteer.send(text: item.text, uploads: uploads, runtime: runtime, profile: profile,
+                                                        authority: authority, generation: generation, version: version, current: current) { call in
+                    if call.method == "session.steer" {
+                        guard try await roster.sessionAuthority() == authority, current() else { throw AttachmentSteer.Failure.changedTurn }
+                        compacting = live?.isCompacting == true
+                        wire = call.params["text"]?.stringValue
+                        if let i = queue.firstIndex(where: { $0.id == item.id }) { queue[i].note = .mayHaveArrived }
                     }
-                    let refusal = PromptSubmitContract.photoLimitRefusal
-                    refusedNotice = RefusedNotice(line: refusal.errorDescription ?? "", heldItemID: held.id, offersRetry: refusal.refusalOffersRetry)
-                    return
-                }
-                stagedOn = runtime
-                for (index, image) in item.images.enumerated() {
-                    staged.staged(try await roster.request("image.attach_bytes", mediaParams(runtime: runtime, [
-                        "content_base64": .string(image.jpegData.base64EncodedString()),
-                        "filename": .string("image-\(index + 1).jpg"),
-                    ])))
-                }
-                if !item.images.isEmpty, let key = stableKey {
-                    workspace?.imageStore.remember(item.images, conversation: key, text: item.text)
-                }
-                var references: [String] = []
-                for file in item.files {
-                    references.append(try await attach(file, runtime: runtime, roster: roster, staged: &staged))
-                }
-                let prompt = ([item.text] + references).filter { !$0.isEmpty }.joined(separator: "\n")
-                await announceClient(runtime: runtime, text: prompt, roster: roster)
-                sent = true
-                // Its own id, so Hermes knows it again if it already has it; a stale session is
-                // resumed and the message sent again, once.
-                let submit = PromptSubmitContract(sessionID: runtime, text: prompt, queued: true,
-                                                  submissionID: item.id.uuidString, profile: gatewayProfile,
-                                                  images: staged)
-                let result = try await PromptSubmitContract.submittingOnce(submit) { submit in
-                    try await roster.submitPrompt(submit)
-                } resume: {
-                    runtimeSessionID = nil
-                    return try await ensureRuntime()
-                }
-                if SubmitAnswer(result: result).startedItsTurn {
-                    // The reply had ended: it started a turn of its own.
-                    animateRows { _ = gatewayHeld.release(item.line) }
+                    return try await roster.request(call.method, call.params, timeout: .seconds(120))
                 }
             } catch {
-                if sent, SendFailure.overSocket(error) == .mayHaveArrived {
-                    // The answer was lost: Hermes may hold it, so it stays in the tray, never sent
-                    // again by itself (its turn, or the next attach, says what became of it).
-                    return
+                failure = error
+            }
+            guard let i = queue.firstIndex(where: { $0.id == item.id }) else { return }
+            // Cancellation after dispatch cannot prove that Hermes did not take the note.
+            let outcome: SteerOutcome = failure is CancellationError ? .unknown
+                : SteerOutcome.steer(result: result, error: failure, compacting: compacting)
+            guard let wire, outcome != .nextMessage else {
+                queue[i].note = item.note
+                let reason: String
+                switch failure as? AttachmentSteer.Failure {
+                case .tooLarge?: reason = String(localized: "An attachment is too large for this gateway.")
+                case .tooManyPhotos?: reason = String(localized: "Hermes takes up to 10 photos per message.")
+                default: reason = String(localized: "Couldn’t steer this reply with attachments.")
                 }
-                // Hermes didn't take it: its photos would ride on the next message (`StagedImages`).
-                if let stagedOn, StagedImages.takeBack(after: error, promptSent: sent) {
-                    await takeBack(staged, runtime: stagedOn, roster: roster)
-                }
-                // It stays on this device and goes when the reply is done.
-                expectedFromGateway.removeAll { $0.text == item.line }
-                animateRows {
-                    gatewayHeld.release(item.line)
-                    queue.append(item)
-                }
+                banner = .server(status: 0, code: nil, message: reason + " " + String(localized: "Your message is in Up Next."))
+                return
+            }
+            if outcome == .unknown {
+                banner = .server(status: 0, code: nil, message: String(localized: "Hermes may have received your note. Check the chat before sending again."))
+                guard current() else { return }
+            }
+            queue.remove(at: i)
+            let summary = AttachmentSteer.summary(item.text, count: item.images.count + item.files.count)
+            if outcome == .heldByHermes, current() {
+                holdOnGateway(summary, item: item)
+            } else if current() {
+                let passages = openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages
+                let id = addSteer(summary, answerLost: outcome == .unknown, whileQuestionWaits: whileQuestionWaits, passages: passages)
+                steerOriginals[id] = (item, wire)
             }
         }
     }
@@ -4111,13 +4143,14 @@ final class ConversationModel: Identifiable {
     /// Send as Message: a missed steer goes as a message of its own.
     func sendMissed(_ record: FollowUpRecord) {
         followUps.removeAll { $0.id == record.id }
-        let item = QueuedFollowUp(text: record.text)
+        let item = steerOriginals.removeValue(forKey: record.id)?.item ?? QueuedFollowUp(text: record.text)
         let passages = openQuoted(record.text, localRowID: record.id).draft.passages
         QuoteMemory.bind(message: item.text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
         sendOrQueue(item)
     }
 
     func discardMissed(_ record: FollowUpRecord) {
+        steerOriginals[record.id] = nil
         followUps.removeAll { $0.id == record.id }
     }
 
@@ -4135,16 +4168,29 @@ final class ConversationModel: Identifiable {
         // message from the person stored since this turn's own, never an earlier one with the same words.
         let storedSince = Set(rawMessages.filter { message in
             message.role == "user" && !message.isWaitingInQueue && (message.id ?? 0) > (newest ?? Int.max)
-        }.map(\.content.text).dropFirst())
+        }.map { AttachmentSteer.display($0.content.text) }.dropFirst())
+        // Two photos can both read “1 attachment”. Match the actual uploaded paths for these
+        // notes so a previous one cannot settle another with the same caption.
+        @MainActor func stored(_ id: String, text: String, answerLost: Bool) -> Bool {
+            guard let original = self.steerOriginals[id] else {
+                return storedSteers.contains(text) || (answerLost && storedSince.contains(text))
+            }
+            return self.rawMessages.contains { row in
+                row.role == "user" && !row.isWaitingInQueue && (row.displayKind == "steer" || answerLost)
+                    && (row.displayContent == original.wire || row.content.text.contains(original.wire))
+            }
+        }
         // Shown as read but not in what Hermes stored: it never got there. Never lose one quietly.
-        for note in readLive where !storedSteers.contains(note.text) {
+        for note in readLive where !stored(note.id, text: note.text, answerLost: false) {
             let record = FollowUpRecord(text: note.text, state: .steerWaiting, turnID: nil)
+            steerOriginals[record.id] = steerOriginals.removeValue(forKey: note.id)
             let passages = openQuoted(note.text, localRowID: note.id).draft.passages
             QuoteMemory.bind(message: note.text, passages: passages, localRowID: record.id, chat: inboxKey)
             followUps.append(record)
         }
         // Read after all, by the stored transcript: the reply shows it in place.
-        followUps.removeAll { $0.isPending && (storedSteers.contains($0.text) || ($0.answerLost && storedSince.contains($0.text))) }
+        followUps.removeAll { $0.isPending && stored($0.id, text: $0.text, answerLost: $0.answerLost) }
+        steerOriginals = steerOriginals.filter { id, _ in followUps.contains { $0.id == id } }
         for index in followUps.indices where followUps[index].isPending {
             if stopped || !turnUsesGateway {
                 followUps[index].state = .steerMissed
@@ -4188,6 +4234,7 @@ final class ConversationModel: Identifiable {
             }
         }
         expectedFromGateway.removeAll { $0.caption == .steerAfterReply }
+        for record in followUps where record.state == .steerCarriedOver { steerOriginals[record.id] = nil }
         followUps.removeAll { $0.state == .steerCarriedOver }
         let texts = steers + held
         guard !texts.isEmpty else { return }
@@ -4221,6 +4268,7 @@ final class ConversationModel: Identifiable {
     /// Sends a queued message now, as the next turn (`prompt.submit {queued: true}`: the gateway
     /// never makes it a steer).
     func sendQueued(_ item: QueuedFollowUp) {
+        guard attachmentSteers[item.id] == nil else { return }
         guard UpNext.canSendNow(turnRunning: isWorking || isFinishing || isBotTurnOpen, waitsForChat: waitsForChat) else { return }
         captionsByText[item.text] = .fromQueue
         // The tray gives up the message as it appears in the chat, in one movement.
@@ -4250,23 +4298,29 @@ final class ConversationModel: Identifiable {
     }
 
     func removeQueued(_ item: QueuedFollowUp) {
+        guard attachmentSteers[item.id] == nil else { return }
         queue.removeAll { $0.id == item.id }
     }
 
     func clearQueue() {
-        queue = []
+        queue.removeAll { attachmentSteers[$0.id] == nil }
     }
 
     /// Steer Now: a queued message goes into the running turn as a steer.
     func steerNow(_ item: QueuedFollowUp) {
+        guard let item = queue.first(where: { $0.id == item.id }) else { return }
+        if item.hasAttachments {
+            steerAttachments(item)
+            return
+        }
         guard UpNext.canSendNow(turnRunning: false, waitsForChat: waitsForChat) else { return }
         guard isWorking else {
             sendQueued(item)
             return
         }
         queue.removeAll { $0.id == item.id }
-        if item.hasAttachments || !item.skills.isEmpty {
-            holdForNextTurn(item)
+        if !item.skills.isEmpty {
+            queue.append(item)
         } else {
             steer(item.text, passages: openQuoted(item.text, localRowID: "queue-\(item.id)").draft.passages)
         }
@@ -4274,6 +4328,7 @@ final class ConversationModel: Identifiable {
 
     /// Tapping a queued message puts it in the field; it leaves the queue until Send puts it back.
     func editQueued(_ item: QueuedFollowUp) {
+        guard attachmentSteers[item.id] == nil else { return }
         if editingQueued != nil { cancelEditingQueued() }
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         if hasDraftText || !replyingTo.isEmpty { stashedDraft = (draft, draftReferences, replyingTo) }
@@ -5762,6 +5817,7 @@ final class ConversationModel: Identifiable {
     }
 
     func cancelAll() {
+        for task in attachmentSteers.values { task.cancel() }
         deliveryWatch?.cancel()
         turnTask?.cancel()
         loadTask?.cancel()
@@ -5993,7 +6049,7 @@ extension ConversationModel {
                 executionFence.resumed(snapshot["execution_generation"]?.truncatedIntValue, turn: live?.turn.id)
             }
             // What Hermes holds for the next turn: the tray keeps this device's whole messages.
-            let head = GatewayQueue.queuedPrompt(in: snapshot).map { $0.isEmpty ? String(localized: "Photo") : $0 }
+            let head = GatewayQueue.queuedPrompt(in: snapshot).map { $0.isEmpty ? String(localized: "Photo") : AttachmentSteer.display($0) }
             let heldNone = gatewayHeld.isEmpty
             let dropped = gatewayHeld.attached(head: head)
             if let head, heldNone {

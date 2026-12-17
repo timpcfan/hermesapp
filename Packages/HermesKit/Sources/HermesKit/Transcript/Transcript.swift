@@ -1182,7 +1182,7 @@ public enum TranscriptBuilder {
             text = lines.joined(separator: "\n")
         }
         let cleaned = QuotedReply.isVersioned(text) ? text : text.trimmingCharacters(in: .whitespacesAndNewlines)
-        var entry = UserEntry(id: id, text: cleaned, timestamp: message.timestamp)
+        var entry = UserEntry(id: id, text: AttachmentSteer.display(cleaned), timestamp: message.timestamp)
         entry.isSteer = true
         return entry
     }
@@ -1191,7 +1191,7 @@ public enum TranscriptBuilder {
         var text = message.content.text
         // A request Hermes restated after a compaction is the person's message it replaced.
         if let restated = CompactionSummary.restatedRequest(text) { text = restated }
-        text = HermesScaffold.withoutMemoryContext(text)
+        text = AttachmentSteer.display(HermesScaffold.withoutMemoryContext(text))
         // Identify structured instructions before photo and context cleanup can touch them.
         let earlyInvocation = SkillInvocation.parse(text)
         if let earlyInvocation, QuotedReply.isVersioned(earlyInvocation.instruction) { text = earlyInvocation.instruction }

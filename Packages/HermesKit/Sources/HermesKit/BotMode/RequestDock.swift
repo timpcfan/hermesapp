@@ -259,10 +259,9 @@ public enum ComposerRoute: Sendable, Equatable {
         }
     }
 
-    /// The mode chip reads Send Next unless the person picks another: Hermes takes nothing
-    /// before the approval, and holds pictures and files for its next turn.
+    /// The approval comes first. Attachments use the chosen mode and never answer a question.
     public var sendsNext: Bool {
-        self == .message(.approvalFirst) || self == .message(.attachment)
+        self == .message(.approvalFirst)
     }
 
     /// The answer `text` gives the one question on show, the shape the card sends. `nil` when

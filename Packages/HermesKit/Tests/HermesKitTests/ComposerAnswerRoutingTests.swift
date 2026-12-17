@@ -76,10 +76,11 @@ struct ComposerAnswerRoutingTests {
         #expect(ComposerRoute.decide(shown: .approval(approval), draft: .init(isCommand: true)) == ComposerRoute.none)
     }
 
-    @Test func aPictureOrAFileSendsNext() {
+    @Test func attachmentUsesPickedModeWithoutAnsweringTheQuestion() {
         let route = ComposerRoute.decide(shown: clarify([stay]), draft: .init(hasAttachments: true))
         #expect(route == .message(.attachment))
-        #expect(route.sendsNext)
+        #expect(!route.answers)
+        #expect(!route.sendsNext)
         #expect(ComposerRoute.decide(shown: clarify(steps), draft: .init(hasAttachments: true, hasQuote: true)) == .message(.attachment))
     }
 

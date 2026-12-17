@@ -516,12 +516,24 @@ def lost_answer(r):
 PHOTO = os.path.join(REPO, ".github", "images", "app-icon.png")
 
 
+def photo_steer(r):
+    """The running turn reads the note together with its uploaded photo."""
+    mark = r.log_mark()
+    r.launch(["-HERMES_OPEN", "bot:default", "-HERMES_SEND", "marathon please", "-HERMES_SEND_AFTER", "6",
+              "-HERMES_FOLLOWUP_MODE", "steer", "-HERMES_FOLLOWUP", "photo-steer: check this",
+              "-HERMES_FOLLOWUP_SEND", "YES", "-HERMES_FOLLOWUP_AFTER", "4", "-HERMES_FOLLOWUP_IMAGE", PHOTO])
+    time.sleep(21)
+    labels = r.shot("photo-steer")
+    r.record("photo_steer", [("photoWhileBusy", "steer")], labels, r.log_since(mark),
+             expect=["photo-steer: check this", "1 attachment", "read after"],
+             forbid=FORBIDDEN + ["Up next", "[Hermes attachments v1]", "vision_analyze"])
+
+
 def photo_running(r):
-    """A photo sent while a turn runs: Hermes holds it for the next turn ("on <gateway>" in the tray),
-    and it runs once, as a turn of its own, after this one."""
+    """Explicit Send Next holds the photo for one later turn."""
     mark = r.log_mark()
     r.launch(["-HERMES_OPEN", "bot:default", "-HERMES_SEND", "slow walk through the logs", "-HERMES_SEND_AFTER", "6",
-              "-HERMES_FOLLOWUP", "photo-running: what is this?", "-HERMES_FOLLOWUP_SEND", "YES", "-HERMES_FOLLOWUP_AFTER", "4",
+              "-HERMES_FOLLOWUP_MODE", "sendNext", "-HERMES_FOLLOWUP", "photo-running: what is this?", "-HERMES_FOLLOWUP_SEND", "YES", "-HERMES_FOLLOWUP_AFTER", "4",
               "-HERMES_FOLLOWUP_IMAGE", PHOTO])
     time.sleep(16)
     labels = r.shot("photo-running")
@@ -532,7 +544,7 @@ def photo_running(r):
     time.sleep(4)
     labels_after = r.shot("photo-running-after")
     r.record("photo_running", [("photoWhileBusy", "turnRunning"), ("photoWhileBusy", "toolRunning")], labels + labels_after,
-             r.log_since(mark), expect=["on Hermes", "photo-running: what is this?"], stored=("photo-running: what is this?", 1))
+             r.log_since(mark), expect=["Up next", "photo-running: what is this?"], stored=("photo-running: what is this?", 1))
     # Once it ran, its bubble shows the photo, as one sent while Hermes was idle does.
     r.record("photo_running_thumbnail", [("photoWhileBusy", "turnRunning·ran")], labels_after, "",
              expect=[("Attached image", "attached image")], forbid=FORBIDDEN + ["@image:", "[Image attached", "Hermes app client", "1 image"])
@@ -727,12 +739,12 @@ def api_queue_full(r):
 
 SCENARIOS = {f.__name__: f for f in [
     idle_send, running_steer, running_upnext, starting_steer, stop_running, background_process, owner_busy, owner_forward,
-    owner_unconfirmed, slow_ack, lost_answer, photo_idle, photo_running, photo_owner_busy, another_bot, routine, limit, reconnecting_steer, offline_send, relaunch_queue, maybe_sent, queued_run,
+    owner_unconfirmed, slow_ack, lost_answer, photo_idle, photo_running, photo_steer, photo_owner_busy, another_bot, routine, limit, reconnecting_steer, offline_send, relaunch_queue, maybe_sent, queued_run,
     edit_resend, api_queue_full,
 ]}
 SHOTS = ["maybe_sent", "queued_run", "edit_resend"]
 LANE = ["idle_send", "running_steer", "running_upnext", "starting_steer", "stop_running", "background_process", "owner_busy",
-        "owner_forward", "owner_unconfirmed", "another_bot", "routine", "limit", "api_queue_full", "photo_idle", "photo_running", "photo_owner_busy"]
+        "owner_forward", "owner_unconfirmed", "another_bot", "routine", "limit", "api_queue_full", "photo_idle", "photo_running", "photo_steer", "photo_owner_busy"]
 WINDOW = ["offline_send", "reconnecting_steer", "slow_ack", "lost_answer"]
 
 
@@ -745,7 +757,15 @@ def main():
     parser.add_argument("--only", default="")
     parser.add_argument("--look", default="light")
     parser.add_argument("--tag", default="")
+    global BUNDLE
     args = parser.parse_args()
+    if not args.mac:
+        import plistlib
+        with open(os.path.join(args.app, "Info.plist"), "rb") as plist:
+            bundle = plistlib.load(plist)["CFBundleIdentifier"]
+        if bundle not in {BUNDLE, "site.timpcfan.hermesapp.dev"}:
+            parser.error("Use a Debug simulator build for the send matrix")
+        BUNDLE = bundle
     r = MacRun(args) if args.mac else Run(args)
     if args.mac:
         r.save_data()

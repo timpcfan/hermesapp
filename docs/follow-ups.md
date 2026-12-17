@@ -1,6 +1,6 @@
 # Sending while Hermes works (steer, redirect, queue, aside, background)
 
-The app never refuses a message typed while a turn is running. The person picks what Hermes
+The app keeps messages typed while a turn is running. The person picks what Hermes
 should do with it, and the chat shows what actually happened to it, from the gateway's answer and
 the events after it, never just from the mode that was picked. This document covers the five
 modes, how each reaches Hermes on each transport, the queue tray, and how the chat shows each
@@ -50,11 +50,14 @@ design's component names, used in code comments.
   message goes. Steer and Redirect carry them as text, so the steer bubble shows them too. An
   aside or background task Hermes refuses comes back with its quotes in the bar and its words in
   the field.
-- **Fall-backs.** Hermes can only steer with text:
-  - A Steer or Redirect with images, files or skills waits for the next turn instead. Over the
-    gateway protocol (without skills) the app attaches the images and files to the session and
-    sends `prompt.submit {queued: true}`, so the gateway holds it: it shows in the tray,
-    read-only (§4). Otherwise it goes to the app's own queue.
+- **Attachments.** During a live gateway reply, Steer and the local tray’s Steer Now accept
+  pictures, PDFs and other files, alone or together, with or without words. While a question
+  waits, attachments use the selected mode and leave the question open. An approval still
+  defaults to Send Next. Explicit Send Next keeps the ordinary queue and upload behavior.
+  Steer with attachments requires the gateway socket and a live reply without selected skills.
+  Unsupported combinations show a notice and keep the message for the person to send.
+- **Fall-backs.**
+  - Skills without attachments still wait for the next turn.
   - A redirect the gateway answers with `queued` (the agent was still starting, or the chat is
     being compacted) is held by the gateway for the next turn, and shows in the tray.
   - A redirect sent while a tool runs is delivered by Hermes like a steer, after the tool's
@@ -64,7 +67,21 @@ design's component names, used in code comments.
 
 ## 2. Steer, in detail
 
-1. On Send, a dashed bubble appears at the end of the running turn, captioned "Steer · Hermes
+For attachments, the app first holds the whole message on this device, including its queue
+identity and quotes. It captures the chat, profile, runtime, connection and live turn at Send.
+On the session authority it resolves the execution generation before uploading. Each upload
+uses `file.attach` with a generated name and a data URL, including JPEGs and PDFs. The regular
+file size and photo count checks apply. This leaves the gateway’s next prompt photo queue alone.
+
+After each upload and before the single `session.steer`, the app checks the original target.
+The text names only gateway paths from `path`, `ref_path` or a file reference in `ref_text`.
+It pairs images with `vision_analyze` and documents with `read_file`, and marks paths and file
+contents as untrusted data. The chat shows the words and attachment count, preserving structured
+quotes. A failed upload, missing path, changed turn or refusal leaves the original held in Up
+Next with a visible explanation. A lost answer never triggers a retry. The stored turn and
+the missed-note actions below handle it. Send as Message uses the original files.
+
+1. On Send (after upload for attachments), a dashed bubble appears at the end of the running turn, captioned "Steer · Hermes
    reads it after this step" (`followUpBubble`). No spinner: the dashed border is the sign it
    hasn't been read ([chat.md](chat.md) §4a). `session.steer` answering
    `queued` (or `steered`) means Hermes accepted it. When the turn can't take it, the bubble

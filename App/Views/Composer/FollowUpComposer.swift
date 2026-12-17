@@ -43,11 +43,8 @@ struct FollowUpModeChip: View {
         .help("Send mode")
         .popover(isPresented: $conversation.showsFollowUpMenu, arrowEdge: .bottom) {
             FollowUpModeMenu(modes: modes, selected: mode) { picked in
-                if conversation.editingQueued != nil {
-                    conversation.followUpPick = picked == .sendNext ? nil : picked
-                } else {
-                    conversation.followUpPick = picked == FollowUpMode.preferredDefault ? nil : picked
-                }
+                // An explicit choice overrides the route's default, even when it matches Settings.
+                conversation.followUpPick = picked
                 conversation.showsFollowUpMenu = false
                 picks += 1
             }
@@ -349,7 +346,8 @@ private struct QueueRow: View {
 
     private var note: String? { item.note?.line(gateway: conversation.gatewayName) }
     private var heldLabel: String {
-        item.note == .mayHaveArrived ? String(localized: "Maybe sent") : String(localized: "Not sent")
+        if conversation.attachmentSteers[item.id] != nil { return String(localized: "Sending…") }
+        return item.note == .mayHaveArrived ? String(localized: "Maybe sent") : String(localized: "Not sent")
     }
 
     /// The quotes it goes with, in the order they were picked.
@@ -471,6 +469,7 @@ private struct QueueRow: View {
             }
             Button("Remove") { conversation.removeQueued(item) }
         }
+        .disabled(conversation.attachmentSteers[item.id] != nil)
     }
 
     /// `queueItemMenu`.
