@@ -454,7 +454,7 @@ final class TurnActivityController {
     private func startActivity(gatewayID: UUID, workspace: BotWorkspace, initialState: TurnActivityState, token: String) {
         let session = initialState.focusSessionID ?? initialState.sessionID ?? ""
         guard !session.isEmpty else { return }
-        let attributes = TurnActivityAttributes(
+        var attributes = TurnActivityAttributes(
             gatewayID: gatewayID,
             gatewayName: workspace.bot.name,
             sessionID: session,
@@ -462,6 +462,9 @@ final class TurnActivityController {
             bot: initialState.bot,
             face: initialState.face
         )
+        let nonce = UUID()
+        attributes.displayNonce = nonce
+        center.shared.pinActivityDisplay(token: token, gateway: gatewayID, nonce: nonce)
         do {
             let activity = try Activity.request(
                 attributes: attributes,

@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import OSLog
 import Security
 import Synchronization
 
@@ -125,6 +127,7 @@ public final class PushShared: @unchecked Sendable {
     /// gateway's do, Push on or not: forgetting its list too dropped them until its next count put them
     /// back (`docs/notifications.md` §2 Badge). Stop Notifications keeps a stop as well (`stopPush`).
     public func leavePush(appID: UUID) {
+        defaults.removeObject(forKey: displayKey(appID))
         removeDeviceKeys(appID: appID)
         gateways = gateways.filter { $0.value.appID != appID }
         var counts = openCounts
@@ -688,11 +691,24 @@ public final class PushShared: @unchecked Sendable {
 
     // MARK: Live Activity
 
+    /// Report the numeric failure to the widget without logging the query, token or task.
+    public func activityTokenRead() -> (token: String?, status: OSStatus) {
+        do {
+            guard let data = try readKey(account: Self.activityTokenAccount) else { return (nil, errSecItemNotFound) }
+            return (String(decoding: data, as: UTF8.self), errSecSuccess)
+        } catch let error as KeyError {
+            return (nil, error.status)
+        } catch {
+            return (nil, errSecInternalComponent)
+        }
+    }
+
     /// Marks the activity states this app writes itself (`TurnActivityAttributes.ContentState`):
     /// random, in the shared Keychain, never sent anywhere. The app creates it; the widget only reads.
     public func activityToken(creating: Bool) -> String? {
-        if let data = (try? readKey(account: Self.activityTokenAccount)) ?? nil { return String(decoding: data, as: UTF8.self) }
-        guard creating else { return nil }
+        let read = activityTokenRead()
+        if let token = read.token { return token }
+        guard creating, read.status == errSecItemNotFound else { return nil }
         var bytes = [UInt8](repeating: 0, count: 32)
         guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
         let token = Data(bytes).base64EncodedString()
@@ -705,6 +721,57 @@ public final class PushShared: @unchecked Sendable {
     }
 
     static let activityTokenAccount = "activity.local-token"
+
+    /// Fresh installs may have no saved preferences. Never treat a corrupt or unknown
+    /// persisted privacy choice as permission to display a local snapshot.
+    private var allowsDisplayProof: Bool {
+        guard defaults.object(forKey: "push.preferences") != nil else { return true }
+        struct Policy: Decodable { let show_details: PushPreferences.ShowDetails }
+        guard let policy = decode(Policy.self, "push.preferences"), policy.show_details != .never,
+              let saved = decode(PushPreferences.self, "push.preferences") else { return false }
+        return saved.liveActivity
+    }
+
+    private func displayKey(_ gateway: UUID) -> String { "activity.display.v1.\(gateway.uuidString)" }
+
+    private func displayMessage(_ gateway: UUID, _ nonce: UUID) -> Data {
+        Data("pilot-display-v1/\(gateway.uuidString)/\(nonce.uuidString)".utf8)
+    }
+
+    private func displaySecret(_ token: String?) -> SymmetricKey? {
+        guard let token, token.utf8.count == 44, let data = Data(base64Encoded: token),
+              data.count == 32, data.base64EncodedString() == token else { return nil }
+        return SymmetricKey(data: data)
+    }
+
+    /// The app pins a verifier before Activity.request. Only the tag enters the App Group.
+    /// The nonce lives in immutable attributes, never in a remote content-state.
+    public func pinActivityDisplay(token: String, gateway: UUID, nonce: UUID) {
+        guard let key = displaySecret(token), allowsDisplayProof, !isPushStopped(appID: gateway) else {
+            defaults.removeObject(forKey: displayKey(gateway))
+            return
+        }
+        let tag = HMAC<SHA256>.authenticationCode(for: displayMessage(gateway, nonce), using: key)
+        defaults.set(Data(tag), forKey: displayKey(gateway))
+    }
+
+    /// Presentation only. Never use this result to resolve a pending request or authorize an intent.
+    public func readOnlyActivity(_ local: TurnActivityState?, token: String?, gateway: UUID, nonce: UUID?) -> TurnActivityState? {
+        guard var state = local, state.phase == .working || state.phase == .done,
+              let nonce, let key = displaySecret(token), allowsDisplayProof, !isPushStopped(appID: gateway),
+              let tag = defaults.data(forKey: displayKey(gateway)), tag.count == 32,
+              HMAC<SHA256>.isValidAuthenticationCode(tag, authenticating: displayMessage(gateway, nonce), using: key)
+        else { return nil }
+        state.openOnly = true
+        state.answerable = false
+        state.command = nil
+        state.question = nil
+        state.answer = nil
+        state.requestID = nil
+        state.requestKind = nil
+        state.expiresAt = nil
+        return state
+    }
 
     private func keyQuery(account: String) -> [String: Any] {
         var query: [String: Any] = [
@@ -723,6 +790,10 @@ public final class PushShared: @unchecked Sendable {
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if account == Self.activityTokenAccount && status != errSecSuccess {
+            Logger(subsystem: "site.timpcfan.hermesapp", category: "ActivityKeychain")
+                .notice("Local activity token read failed, OSStatus \(status, privacy: .public)")
+        }
         switch status {
         case errSecSuccess: return result as? Data
         case errSecItemNotFound: return nil

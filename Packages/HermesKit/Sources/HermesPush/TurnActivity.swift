@@ -470,6 +470,8 @@ public struct TurnActivityAttributes: ActivityAttributes {
     /// The chat's stored session id.
     public var sessionID: String
     public var chatTitle: String
+    /// Absent on cards created before display verification was added.
+    public var displayNonce: UUID?
     /// The Bot, in a Bot Chat.
     public var bot: String?
     /// The Bot's face, for the Island and the Lock Screen (`docs/bot-faces.md` §5.6).

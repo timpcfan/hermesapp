@@ -5,6 +5,51 @@ import Testing
 
 @Suite("Turn Activity Fusion 02")
 struct TurnActivityFusionTests {
+    @Test func displayProofIsLocalReadOnlyAndBoundToOneActivity() throws {
+        let suite = "pilot.display.\(UUID().uuidString)"
+        let app = PushShared(suiteName: suite)
+        defer { app.defaults.removePersistentDomain(forName: suite) }
+        let widget = PushShared(suiteName: suite)
+        let gateway = UUID(), nonce = UUID()
+        let token = Data((0..<32).map { _ in UInt8.random(in: 0...255) }).base64EncodedString()
+        let task = TurnActivityState(phase: .working, step: "Reading files", startedAt: base,
+                                     title: "Task", progress: .init(done: 2, total: 4), version: 2,
+                                     sessionID: "one", otherCount: 1)
+        func show(_ candidate: String?, _ value: TurnActivityState, _ id: UUID, _ challenge: UUID?) -> TurnActivityState? {
+            widget.readOnlyActivity(value, token: candidate, gateway: id, nonce: challenge)
+        }
+        #expect(show(token, task, gateway, nonce) == nil)
+        app.pinActivityDisplay(token: token, gateway: gateway, nonce: nonce)
+        let display = try #require(show(token, task, gateway, nonce))
+        #expect(display.title == task.title && display.step == task.step && display.startedAt == base)
+        #expect(display.openOnly == true && display.answerable == false && display.effectiveOtherCount == 1)
+        #expect(display.progress == task.progress)
+        #expect(show(nil, task, gateway, nonce) == nil)
+        #expect(show(Data(repeating: 0, count: 32).base64EncodedString(), task, gateway, nonce) == nil)
+        #expect(show(token, task, UUID(), nonce) == nil)
+        #expect(show(token, task, gateway, UUID()) == nil)
+        #expect(show(token, task, gateway, nil) == nil)
+        var request = task
+        request.phase = .needsYou
+        request.command = "private command"
+        #expect(show(token, request, gateway, nonce) == nil)
+        request.phase = .done
+        #expect(show(token, request, gateway, nonce)?.command == nil)
+        app.preferences.showDetails = .never
+        #expect(show(token, task, gateway, nonce) == nil)
+        app.defaults.set(Data([0xff]), forKey: "push.preferences")
+        #expect(show(token, task, gateway, nonce) == nil)
+        app.defaults.set(Data(#"{"show_details":"unknown"}"#.utf8), forKey: "push.preferences")
+        #expect(show(token, task, gateway, nonce) == nil)
+        app.preferences = PushPreferences()
+        let next = UUID()
+        app.pinActivityDisplay(token: token, gateway: gateway, nonce: next)
+        #expect(show(token, task, gateway, nonce) == nil)
+        #expect(show(token, task, gateway, next) != nil)
+        app.leavePush(appID: gateway)
+        #expect(show(token, task, gateway, next) == nil)
+    }
+
     @Test func liveActivityVerificationSeparatesFailuresWithoutTrustingUnverifiedContent() throws {
         let task = TurnActivityState(phase: .working, step: "Reading files", startedAt: base, sessionID: "one")
         let key = PushDeviceKey()

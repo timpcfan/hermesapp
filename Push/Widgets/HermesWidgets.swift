@@ -21,7 +21,7 @@ struct HermesWidgets: WidgetBundle {
 struct TurnActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TurnActivityAttributes.self) { context in
-            let state = DeviceKey.state(context.state, gateway: context.attributes.gatewayID)
+            let state = DeviceKey.state(context.state, attributes: context.attributes)
             let showsDetails = DeviceKey.showsDetails()
             let face = DeviceKey.face(gateway: context.attributes.gatewayID, state: state, attributes: context.attributes)
             let otherFaces = DeviceKey.otherFaces(gateway: context.attributes.gatewayID, others: state.others ?? [])
@@ -38,7 +38,7 @@ struct TurnActivityWidget: Widget {
             .activityBackgroundTint(.clear)
             .widgetURL(Self.primaryLink(attributes: context.attributes, state: state))
         } dynamicIsland: { context in
-            let state = DeviceKey.state(context.state, gateway: context.attributes.gatewayID)
+            let state = DeviceKey.state(context.state, attributes: context.attributes)
             let attributes = context.attributes
             let showsDetails = DeviceKey.showsDetails()
             let face = DeviceKey.face(gateway: attributes.gatewayID, state: state, attributes: attributes)
@@ -126,21 +126,33 @@ struct TurnActivityWidget: Widget {
 
 /// Device keys, cached Bot faces and privacy preference from the shared App Group / Keychain.
 enum DeviceKey {
-    static func state(_ content: TurnActivityAttributes.ContentState, gateway: UUID) -> TurnActivityState {
+    static func state(_ content: TurnActivityAttributes.ContentState, attributes: TurnActivityAttributes) -> TurnActivityState {
+        let gateway = attributes.gatewayID
         // A locked Keychain or a recently rotated device key must not poison subsequent updates.
         let shared = PushShared.current
         let keys = content.sealed == nil ? [] : shared.keys(for: gateway)
-        let expected = content.local == nil ? nil : shared.activityToken(creating: false)
+        let read = content.local == nil ? nil : shared.activityTokenRead()
+        let expected = read?.token
         switch TurnActivityVerification.open(local: content.local, token: content.token, expected: expected,
                                              sealed: content.sealed, keys: keys) {
         case .success(let state): return state
         case .failure(let failure):
+            // Only a missing Keychain read can use the app-pinned local proof. A known
+            // mismatch, a sealed update and a request always keep their strict path.
+            if failure == .tokenUnavailable, expected == nil, content.sealed == nil,
+               content.local?.phase == content.phase,
+               let display = shared.readOnlyActivity(content.local, token: content.token,
+                                                     gateway: gateway, nonce: attributes.displayNonce) {
+                return display
+            }
             // A failed snapshot may refer to a different chat. Do not reuse the launch chat,
             // avatar or any action. Keep the diagnostic local to the presentation layer.
             let message: String
             switch failure {
             case .missingToken: message = ActivityTone.label("Local proof missing", "本地更新缺少校验码")
-            case .tokenUnavailable: message = ActivityTone.label("Local key unavailable", "暂时读不到本地校验码")
+            case .tokenUnavailable:
+                let code = read.map { " (\($0.status))" } ?? ""
+                message = ActivityTone.label("Local key unavailable", "本地校验码不可用") + code
             case .tokenMismatch: message = ActivityTone.label("Local proof changed", "本地校验码不匹配")
             case .empty: message = ActivityTone.label("No update data", "未收到进度内容")
             case .keyUnavailable:

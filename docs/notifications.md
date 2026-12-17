@@ -601,6 +601,14 @@ Rules:
   makes itself carry the state as is (`local`) with this installation's token
   (`PushShared.activityToken`, random, in the shared Keychain, never sent anywhere); a `local` state
   without it, as a push through the relay would be, is ignored.
+- Before starting an activity the app derives a verifier from its Keychain token with
+  HMAC-SHA256 over a domain label, gateway UUID and fresh random UUID in immutable attributes.
+  Only the verifier goes to the App Group. One verifier per gateway is replaced on the next
+  start and cleared on leaving push. If the widget cannot read the Keychain token, a matching
+  verifier permits read-only display of local working/done states under the privacy preference.
+  This checks the token, not a signature over the payload. It cannot authorize an answer.
+  Explicit token mismatches, mixed or sealed updates, older cards without a nonce and pending
+  requests never use this path. A failed local key read logs only the numeric OSStatus.
 - States (`TurnActivityState`):
   - **Working:** header with Bot face/identity and system elapsed timer; title, prominent current
     sanitized step (never raw tool output, arguments, paths, tokens or reasoning), optional recent
