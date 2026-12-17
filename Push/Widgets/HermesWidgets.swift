@@ -34,6 +34,7 @@ struct TurnActivityWidget: Widget {
                 face: face,
                 otherFaces: otherFaces
             )
+            .activityBackgroundTint(.clear)
             .widgetURL(Self.primaryLink(attributes: context.attributes, state: state))
         } dynamicIsland: { context in
             let state = DeviceKey.state(context.state, gateway: context.attributes.gatewayID)
@@ -124,14 +125,11 @@ struct TurnActivityWidget: Widget {
 
 /// Device keys, cached Bot faces and privacy preference from the shared App Group / Keychain.
 enum DeviceKey {
-    nonisolated(unsafe) private static var cached: [UUID: [PushDeviceKey]] = [:]
-    nonisolated(unsafe) private static var token: String?
-
     static func state(_ content: TurnActivityAttributes.ContentState, gateway: UUID) -> TurnActivityState {
-        let keys = cached[gateway] ?? PushShared.current.keys(for: gateway)
-        cached[gateway] = keys
-        if token == nil { token = PushShared.current.activityToken(creating: false) }
-        return content.state(keys: keys, token: token)
+        // A locked Keychain or a recently rotated device key must not poison subsequent updates.
+        let shared = PushShared.current
+        return content.state(keys: content.sealed == nil ? [] : shared.keys(for: gateway),
+                             token: content.local == nil ? nil : shared.activityToken(creating: false))
     }
 
     static func showsDetails() -> Bool {
@@ -198,13 +196,36 @@ private enum ActivityTone {
         }
     }
 
-    static func doneLine(for state: TurnActivityState) -> String {
-        let result = state.result?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if state.ok == false {
-            return result.isEmpty ? String(localized: "Didn’t finish. Tap to see why.") : result
+    static func label(_ english: String, _ chinese: String) -> String {
+        Locale.preferredLanguages.first?.hasPrefix("zh") == true ? chinese : english
+    }
+
+    static func duration(_ interval: TimeInterval) -> String {
+        if interval < 1 { return label("<1 s", "不到 1 秒") }
+        return Duration.seconds(interval).formatted(.time(pattern: interval >= 3600 ? .hourMinuteSecond : .minuteSecond))
+    }
+
+    static func action(_ value: String?) -> String {
+        let verb = value ?? "Working"
+        let translations = ["Working": "处理中", "Thinking": "思考中", "Searching": "搜索中", "Reading": "读取中",
+            "Writing": "撰写中", "Running": "执行中", "Planning": "规划中", "Editing": "编辑中", "Sending": "发送中",
+            "Reading files": "正在读取文件", "Editing files": "正在编辑文件", "Searching files": "正在搜索文件",
+            "Running code": "正在运行代码", "Running a command": "正在执行命令", "Searching the web": "正在搜索网页",
+            "Loading a skill": "正在读取技能", "Browsing": "浏览中", "Delegating": "分派中", "Checking": "检查中"]
+        if verb.hasPrefix("Completed step "), let done = verb.split(separator: " ").dropFirst(2).first {
+            return label(verb, "已完成第 \(done) 步")
         }
-        if result.isEmpty { return String(localized: "Done. Tap to view.") }
-        return result
+        return label(verb, translations[verb] ?? verb)
+    }
+
+    static func doneLine(for state: TurnActivityState) -> String {
+        if let result = TurnActivityState.sanitizedSummary(state.result, maxBytes: 120),
+           !["Done.", "Done", "Stopped.", "Didn't finish.", "Didn’t finish", "Nothing to report.", "[SILENT]", "NO_REPLY"].contains(result) {
+            return result
+        }
+        if state.ok == false { return label("Open the chat to check the issue", "打开会话查看中断原因") }
+        if let step = state.lastStep, !step.isEmpty { return label("Last update · ", "最近动态 · ") + action(step) }
+        return label("No text summary", "本轮没有文字摘要")
     }
 }
 
@@ -235,9 +256,9 @@ struct TurnActivityView: View {
         state.isOverride != true && state.resolvedSessionID(fallback: attributes.sessionID) == attributes.sessionID
     }
     private var displayedTitle: String {
-        let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let title, !title.isEmpty { return title }
-        return matchesOriginalSession ? attributes.chatTitle : String(localized: "Chat")
+        TurnActivityState.usefulTitle(state.title)
+            ?? (matchesOriginalSession ? TurnActivityState.usefulTitle(attributes.chatTitle) : nil)
+            ?? ActivityTone.label("Pilot task", "Pilot 任务")
     }
     private var displayedBot: String {
         if let bot = state.bot, !bot.isEmpty { return bot }
@@ -246,108 +267,69 @@ struct TurnActivityView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            // Header: Bot Face/identity + elapsed/countdown/status
-            HStack(alignment: .center, spacing: 6) {
-                ActivityBadge(face: hidesDetails ? nil : face, state: state, isStale: isStale, size: 22)
-                if hidesDetails {
-                    Text("Hermes")
-                        .font(.footnote.weight(.semibold))
-                        .lineLimit(1)
-                } else if state.phase == .needsYou {
-                    Text(ActivityTone.needsYouTitle(for: state))
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(Palette.warning)
-                        .lineLimit(1)
-                } else {
-                    HStack(spacing: 4) {
-                        Text(displayedBot)
-                            .font(.footnote.weight(.semibold))
-                            .lineLimit(1)
-                        Text("· \(attributes.gatewayName)")
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(hidesDetails ? "Hermes Pilot" : displayedBot)
+                    .font(.footnote.bold()).lineLimit(1)
+                if !hidesDetails && state.phase == .needsYou {
+                    Text(ActivityTone.needsYouTitle(for: state)).font(.caption.bold()).foregroundStyle(Palette.warning).lineLimit(1)
                 }
-                Spacer(minLength: 8)
+                Spacer(minLength: 4)
+                if !hidesDetails && state.phase == .done, let start = state.startedAt, let end = state.endedAt, end >= start {
+                    Text(ActivityTone.duration(end.timeIntervalSince(start)))
+                        .font(.caption.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                }
                 HeaderTrailingStatus(state: state, isStale: isStale, onDark: onDark)
             }
-            .frame(minHeight: 22)
-
             if hidesDetails {
                 PrivacyRedactedBody(state: state, isStale: isStale, onDark: onDark)
+            } else if state.phase == .needsYou {
+                NeedsYouBody(activityID: activityID, attributes: attributes, state: state,
+                             title: displayedTitle, isStale: isStale, onDark: onDark)
             } else {
-                contentBody
+                HStack(spacing: 10) {
+                    ActivityBadge(face: face, state: state, isStale: isStale, size: 30)
+                        .frame(width: 38, height: 38).background(.primary.opacity(0.10), in: Circle())
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(displayedTitle).font(.subheadline.bold()).lineLimit(1)
+                        Text(detail).font(.footnote).foregroundStyle(.secondary)
+                            .lineLimit(state.phase == .done && typeSize < .xxxLarge ? 2 : 1)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                    if state.hasPlan, let progress = state.progress, state.phase != .done {
+                        ProgressRing(done: progress.done, total: progress.total, tint: accent,
+                                     onDark: onDark, size: 38, lineWidth: 3, showsCount: true)
+                    } else if state.effectiveOtherCount > 0 {
+                        Text("+\(state.effectiveOtherCount)").font(.footnote.bold()).monospacedDigit()
+                            .frame(minWidth: 36, minHeight: 36).background(.primary.opacity(0.10), in: Circle())
+                    }
+                }
+                if state.effectiveOtherCount > 0 {
+                    MultiTaskFooterBar(gatewayID: attributes.gatewayID, otherCount: state.effectiveOtherCount,
+                                       others: state.others ?? [], otherFaces: otherFaces, onDark: onDark)
+                }
             }
         }
         .padding(.horizontal, 15)
-        // Keep the parallel task row inside the Lock Screen budget without shrinking its text.
-        .padding(.vertical, typeSize >= .xxxLarge && state.effectiveOtherCount > 0 && state.phase != .needsYou ? 6 : 11)
-        .frame(maxWidth: .infinity, minHeight: 84, alignment: .leading)
+        .padding(.vertical, typeSize >= .xxxLarge ? 7 : 12)
+        .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.6) }
         .accessibilityElement(children: .contain)
     }
 
-    @ViewBuilder
-    private var contentBody: some View {
-        switch state.phase {
-        case .needsYou:
-            NeedsYouBody(
-                activityID: activityID,
-                attributes: attributes,
-                state: state,
-                title: displayedTitle,
-                isStale: isStale,
-                onDark: onDark
-            )
-        case .done:
-            VStack(alignment: .leading, spacing: 3) {
-                Text(displayedTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
-                Text(ActivityTone.doneLine(for: state))
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
+    private var detail: String {
+        if state.phase == .done {
+            let summary = ActivityTone.doneLine(for: state)
+            if let progress = state.progress, state.hasPlan {
+                return summary + ActivityTone.label(" · Plan ", " · 计划 ") + "\(progress.done)/\(progress.total)"
             }
-            if state.effectiveOtherCount > 0 {
-                MultiTaskFooterBar(
-                    gatewayID: attributes.gatewayID,
-                    otherCount: state.effectiveOtherCount,
-                    others: state.others ?? [],
-                    otherFaces: otherFaces,
-                    onDark: onDark
-                )
-            }
-        case .working:
-            if isStale {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(displayedTitle)
-                        .font(.subheadline.weight(.semibold))
-                        .lineLimit(1)
-                    Text("No recent updates. Tap to check status.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
-            } else {
-                WorkingFocusRow(
-                    title: displayedTitle,
-                    state: state,
-                    accent: accent,
-                    onDark: onDark
-                )
-            }
-            if state.effectiveOtherCount > 0 {
-                MultiTaskFooterBar(
-                    gatewayID: attributes.gatewayID,
-                    otherCount: state.effectiveOtherCount,
-                    others: state.others ?? [],
-                    otherFaces: otherFaces,
-                    onDark: onDark
-                )
-            }
+            return summary
         }
+        if isStale { return ActivityTone.label("Check progress in chat", "进度暂未更新，打开会话查看") }
+        if state.startedAt == nil && state.step == nil { return ActivityTone.label("Check status in Pilot", "打开 Pilot 查看最新进度") }
+        let current = ActivityTone.action(state.step)
+        if let last = state.lastStep, !last.isEmpty, last != state.step { return current + " · " + ActivityTone.action(last) }
+        return current
     }
 }
 
@@ -405,7 +387,7 @@ private struct HeaderTrailingStatus: View {
             HStack(spacing: 4) {
                 Image(systemName: state.ok == false ? "xmark.circle.fill" : "checkmark.circle.fill")
                     .font(.caption.weight(.semibold))
-                Text(state.ok == false ? "Didn’t finish" : "Done")
+                Text(state.ok == false ? ActivityTone.label("Interrupted", "已中断") : ActivityTone.label("Done", "已完成"))
                     .font(.caption.weight(.semibold))
             }
             .foregroundStyle(state.ok == false ? Palette.danger : Palette.success)
@@ -427,7 +409,7 @@ private struct WorkingFocusRow: View {
                     .font(.footnote.weight(.medium))
                     .foregroundStyle(onDark ? Color.white.opacity(0.70) : Color.secondary)
                     .lineLimit(1)
-                Text(state.step ?? String(localized: "Working"))
+                Text(ActivityTone.action(state.step))
                     .font(.headline.weight(.semibold))
                     .foregroundStyle(onDark ? Color.white : Color.primary)
                     .lineLimit(1)
@@ -438,7 +420,7 @@ private struct WorkingFocusRow: View {
                             .font(.caption2.weight(.semibold))
                             .foregroundStyle(Palette.success)
                             .accessibilityHidden(true)
-                        Text(lastStep)
+                        Text(ActivityTone.action(lastStep))
                             .font(.caption)
                             .foregroundStyle(onDark ? Color.white.opacity(0.72) : Color.secondary)
                             .lineLimit(1)
@@ -640,8 +622,8 @@ private struct MultiTaskFooterBar: View {
                 .padding(.top, 2)
             Link(destination: TurnActivityWidget.taskListLink(gateway: gatewayID)) {
                 HStack(spacing: 6) {
-                    OtherFacesPair(faces: otherFaces, onDark: onDark)
-                    Text("\(otherCount) more")
+                    OtherFacesPair(faces: Array(otherFaces.prefix(otherCount)), onDark: onDark)
+                    Text(ActivityTone.label("\(otherCount) more", "另有 \(otherCount) 项"))
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(onDark ? Color.white : Color.primary)
                         .fixedSize()
@@ -670,9 +652,9 @@ private struct MultiTaskFooterBar: View {
         guard !others.isEmpty else { return "" }
         let parts = others.prefix(2).map { item in
             let verb = item.needsYou == true ? String(localized: "Waiting") : item.shortAction
-            return "\(item.title) · \(verb)"
+            return TurnActivityState.usefulTitle(item.title) ?? ActivityTone.action(verb)
         }
-        let joined = parts.joined(separator: "  ")
+        let joined = parts.joined(separator: "  ·  ")
         return otherCount > 2 ? "\(joined) …" : joined
     }
 }
@@ -896,9 +878,9 @@ private struct IslandExpandedBody: View {
         state.isOverride != true && state.resolvedSessionID(fallback: attributes.sessionID) == attributes.sessionID
     }
     private var displayedTitle: String {
-        let title = state.title?.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let title, !title.isEmpty { return title }
-        return matchesOriginalSession ? attributes.chatTitle : String(localized: "Chat")
+        TurnActivityState.usefulTitle(state.title)
+            ?? (matchesOriginalSession ? TurnActivityState.usefulTitle(attributes.chatTitle) : nil)
+            ?? ActivityTone.label("Pilot task", "Pilot 任务")
     }
 
     var body: some View {
@@ -1052,7 +1034,7 @@ private struct CompactTrailingView: View {
                     .foregroundStyle(.white.opacity(0.70))
                     .lineLimit(1)
             } else if !hidesDetails, let short = state.shortAction, !short.isEmpty {
-                Text(short)
+                Text(state.effectiveOtherCount > 0 ? "+\(state.effectiveOtherCount)" : ActivityTone.action(short))
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(accent)
                     .lineLimit(1)

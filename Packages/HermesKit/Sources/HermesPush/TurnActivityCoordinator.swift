@@ -198,6 +198,8 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
             return false
         }
         var task = incoming
+        if TurnActivityState.usefulTitle(task.title) == nil, let existing = tasks[incoming.key],
+           existing.startedAt == task.startedAt { task.title = existing.title }
         // Preserve previously known verified lastStep if the incoming update omits it.
         if task.lastStep == nil, let existing = tasks[incoming.key], existing.startedAt == incoming.startedAt {
             task.lastStep = existing.lastStep
@@ -309,7 +311,7 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
 
         let summary = TerminalSummary(
             key: key,
-            title: title ?? removedTask?.title ?? "",
+            title: TurnActivityState.usefulTitle(title) ?? TurnActivityState.usefulTitle(removedTask?.title) ?? "",
             bot: bot ?? removedTask?.bot,
             face: face ?? removedTask?.face,
             startedAt: startedAt ?? removedTask?.startedAt ?? now,
@@ -332,6 +334,7 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
             phase: .done,
             startedAt: summary.startedAt,
             title: summary.title.isEmpty ? nil : summary.title,
+            progress: removedTask?.progress,
             result: summary.result,
             ok: summary.ok,
             endedAt: summary.endedAt,
@@ -344,6 +347,8 @@ public struct TurnActivityGatewayState: Sendable, Equatable {
             focusSessionID: summary.key.sessionID,
             focusProfile: summary.key.optionalProfile,
             isOverride: false,
+            lastStep: removedTask?.lastStep,
+            lastStepAt: removedTask?.lastStepAt,
             otherCount: 0,
             others: nil,
             pendingCount: 0,

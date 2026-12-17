@@ -5,6 +5,21 @@ import Testing
 
 @Suite("Turn Activity Fusion 02")
 struct TurnActivityFusionTests {
+    @Test("A late placeholder cannot erase a task, last success or measured progress")
+    func terminalKeepsTaskEvidence() {
+        var gateway = TurnActivityGatewayState(gatewayName: "Test")
+        let key = TurnActivityTaskKey(profile: "p", sessionID: "one")
+        gateway.upsertTask(.init(key: key, title: "整理相册", startedAt: base, step: "Working", shortAction: "Working",
+                                 lastStep: "已读取照片", lastStepAt: base, progress: .init(done: 2, total: 3)), now: base)
+        gateway.upsertTask(.init(key: key, title: "New Chat", startedAt: base, step: "Working", shortAction: "Working"), now: base)
+        let end = gateway.finishTask(key, ok: true, result: nil, title: "New Chat", now: base.addingTimeInterval(92))
+        guard case .endActivity(let card) = end else { Issue.record("missing terminal"); return }
+        #expect(card.title == "整理相册")
+        #expect(card.lastStep == "已读取照片")
+        #expect(card.progress?.done == 2)
+        #expect(card.result == nil)
+    }
+
     private let base = Date(timeIntervalSince1970: 1_792_000_000)
 
     @Test("A v2 approval missing the displayed session must never borrow the original activity session")

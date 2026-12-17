@@ -14,8 +14,9 @@ final class TurnActivityController {
     struct TrackedConversation {
         weak var conversation: ConversationModel?
         var gatewayID: UUID
-        var key: TurnActivityTaskKey
+        var key: TurnActivityTaskKey?
         var startedAt: Date
+        let generation = UUID()
     }
 
     struct ActiveTaskRow: Identifiable, Hashable {
@@ -60,11 +61,12 @@ final class TurnActivityController {
     // MARK: - Turns & Requests
 
     func turnStarted(in conversation: ConversationModel, gatewayID: UUID, at date: Date) {
-        guard let workspace = center.model?.workspaces[gatewayID],
-              let key = taskKey(for: conversation) else { return }
+        guard let workspace = center.model?.workspaces[gatewayID] else { return }
+        let key = taskKey(for: conversation)
         conversations[ObjectIdentifier(conversation)] = TrackedConversation(
             conversation: conversation, gatewayID: gatewayID, key: key, startedAt: date
         )
+        guard let key else { scheduleStart(); return }
         var state = gatewayState(for: gatewayID, workspace: workspace)
         let task = buildTask(from: conversation, key: key, workspace: workspace, startedAt: date, now: .now)
         state.upsertTask(task, now: .now)
@@ -78,13 +80,45 @@ final class TurnActivityController {
         scheduleStart()
     }
 
-    func turnFinished(in conversation: ConversationModel, ok: Bool, result: String?) {
+    func finishWhenReady(in conversation: ConversationModel, turn: AssistantTurn?, ok: Bool) {
+        let id = ObjectIdentifier(conversation)
+        let finished = Date.now
+        let session = conversation.sessionID
+        let initial = turn.map { PushCenter.firstLine($0.previewText) } ?? ""
+        guard ok, initial.isEmpty, let generation = conversations[id]?.generation, let turnID = turn?.id else {
+            turnFinished(in: conversation, ok: ok, result: ok ? initial : nil, at: finished)
+            return
+        }
+        Task { [weak self, weak conversation] in
+            for _ in 0..<6 {
+                try? await Task.sleep(for: .milliseconds(250))
+                guard let self, let conversation, self.conversations[id]?.generation == generation,
+                      !conversation.isWorking, conversation.sessionID == session else { return }
+                if let stored = conversation.latestAssistantTurn, stored.id == turnID {
+                    let result = PushCenter.firstLine(stored.previewText)
+                    if !result.isEmpty {
+                        self.turnFinished(in: conversation, ok: ok, result: result, at: finished)
+                        return
+                    }
+                }
+            }
+            self?.finishIfCurrent(id, generation: generation, at: finished)
+        }
+    }
+
+    private func finishIfCurrent(_ id: ObjectIdentifier, generation: UUID, at date: Date) {
+        guard let entry = conversations[id], entry.generation == generation,
+              let conversation = entry.conversation, !conversation.isWorking else { return }
+        turnFinished(in: conversation, ok: true, result: nil, at: date)
+    }
+
+    private func turnFinished(in conversation: ConversationModel, ok: Bool, result: String?, at finished: Date) {
         let tracked = conversations.removeValue(forKey: ObjectIdentifier(conversation))
         guard let gatewayID = tracked?.gatewayID ?? center.workspace(of: conversation)?.id,
               let key = tracked?.key ?? taskKey(for: conversation) else { return }
         guard let workspace = center.model?.workspaces[gatewayID] else { return }
         var state = gatewayState(for: gatewayID, workspace: workspace)
-        let title = center.chatTitle(of: conversation, in: workspace)
+        let title = activityTitle(for: conversation, in: workspace)
         let face = faceLook(for: conversation, in: workspace)
         let outcome = state.finishTask(
             key,
@@ -94,7 +128,7 @@ final class TurnActivityController {
             bot: botDisplayName(for: conversation, in: workspace),
             face: face,
             startedAt: tracked?.startedAt,
-            now: .now
+            now: finished
         )
         gateways[gatewayID] = state
         center.shared.setActivityFocus(state.focus, gateway: gatewayID)
@@ -139,7 +173,7 @@ final class TurnActivityController {
                 requestID: reqID,
                 key: key,
                 kind: .approval,
-                title: center.chatTitle(of: conversation, in: workspace),
+                title: activityTitle(for: conversation, in: workspace),
                 bot: botDisplayName(for: conversation, in: workspace),
                 face: faceLook(for: conversation, in: workspace),
                 command: approval.command,
@@ -183,7 +217,7 @@ final class TurnActivityController {
                     requestID: req.id,
                     key: key,
                     kind: kind,
-                    title: center.chatTitle(of: conversation, in: workspace),
+                    title: activityTitle(for: conversation, in: workspace),
                     bot: botDisplayName(for: conversation, in: workspace),
                     face: faceLook(for: conversation, in: workspace),
                     question: prompt,
@@ -268,7 +302,7 @@ final class TurnActivityController {
         let rows = state.orderedTasks(now: .now).map { task in
             ActiveTaskRow(
                 key: task.key,
-                title: task.title.isEmpty ? String(localized: "New Chat") : task.title,
+                title: task.title.isEmpty ? String(localized: "Pilot") : task.title,
                 bot: task.bot,
                 face: task.face,
                 step: task.step,
@@ -369,7 +403,9 @@ final class TurnActivityController {
     /// already-active activity for the same gateway; updates it in place instead.
     private func startDue() -> Double? {
         guard enabled else { return nil }
-        var nextWait: Double?
+        // New chats often receive a session ID after the working notification.
+        let awaitingID = conversations.values.contains { $0.key == nil && $0.conversation?.isWorking == true }
+        var nextWait: Double? = awaitingID ? 1 : nil
         let now = Date.now
 
         for (gatewayID, workspace) in center.model?.workspaces ?? [:] {
@@ -416,7 +452,7 @@ final class TurnActivityController {
             gatewayID: gatewayID,
             gatewayName: workspace.bot.name,
             sessionID: session,
-            chatTitle: initialState.title ?? String(localized: "New Chat"),
+            chatTitle: initialState.title ?? String(localized: "Pilot"),
             bot: initialState.bot,
             face: initialState.face
         )
@@ -518,6 +554,7 @@ final class TurnActivityController {
                 continue
             }
             guard conv.isWorking, let key = taskKey(for: conv) else { continue }
+            if entry.key == nil { conversations[id]?.key = key }
             let task = buildTask(from: conv, key: key, workspace: workspace, startedAt: entry.startedAt, now: .now)
             if state.upsertTask(task, now: .now) { any = true }
             syncApprovalAndRequests(in: conv, gatewayID: gatewayID, workspace: workspace, into: &state)
@@ -531,7 +568,7 @@ final class TurnActivityController {
     /// multi-task counts and Pilot's Active Tasks sheet see sessions started elsewhere too.
     private func syncRemoteActiveTasks(gatewayID: UUID, workspace: BotWorkspace) {
         var state = gatewayState(for: gatewayID, workspace: workspace)
-        let attachedKeys = Set(conversations.values.filter { $0.gatewayID == gatewayID }.map(\.key))
+        let attachedKeys = Set(conversations.values.filter { $0.gatewayID == gatewayID }.compactMap(\.key))
         var any = false
         for (rowKey, line) in workspace.activity.lines where line.isLive {
             guard let key = taskKey(forInboxKey: rowKey, in: workspace), !attachedKeys.contains(key) else { continue }
@@ -562,7 +599,7 @@ final class TurnActivityController {
         startedAt: Date,
         now: Date
     ) -> TurnActivityTask {
-        let title = center.chatTitle(of: conversation, in: workspace)
+        let title = activityTitle(for: conversation, in: workspace)
         let line = LiveActivity.line(for: conversation)
         let (step, short) = Self.sanitizedAction(from: line, fallbackStatus: conversation.liveStatus)
 
@@ -633,7 +670,7 @@ final class TurnActivityController {
                 requestID: reqID,
                 key: key,
                 kind: .approval,
-                title: center.chatTitle(of: conversation, in: workspace),
+                title: activityTitle(for: conversation, in: workspace),
                 bot: botDisplayName(for: conversation, in: workspace),
                 face: faceLook(for: conversation, in: workspace),
                 command: approval.command,
@@ -834,6 +871,25 @@ final class TurnActivityController {
 
     // MARK: - Identity Helpers
 
+    private func activityTitle(for conversation: ConversationModel, in workspace: BotWorkspace) -> String {
+        if !conversation.isBotChat, let title = TurnActivityState.usefulTitle(center.chatTitle(of: conversation, in: workspace)) {
+            return title
+        }
+        // Only the most recent user row can label this turn. Do not skip a hidden or automated
+        // message to find a previous person's prompt.
+        var latest = conversation.shownPendingUser
+        if latest == nil {
+            for item in conversation.rows.reversed() {
+                if case .user(let entry) = item { latest = entry; break }
+            }
+        }
+        guard let entry = latest, entry.isFromPerson, !entry.isHidden, !entry.isSteer,
+              let line = entry.text.split(whereSeparator: { $0.isNewline }).first,
+              let text = TurnActivityState.usefulTitle(String(line)),
+              !["<", "[", "{", "/", "```", "MEDIA:", "::"].contains(where: { text.hasPrefix($0) }) else { return "" }
+        return text
+    }
+
     private func taskKey(for conversation: ConversationModel) -> TurnActivityTaskKey? {
         guard let session = conversation.sessionID, !session.isEmpty else { return nil }
         return TurnActivityTaskKey(profile: conversation.chatProfile, sessionID: session)
@@ -858,7 +914,7 @@ final class TurnActivityController {
             return workspace.roster?.bot(named: name)?.title ?? name
         }
         if let title = workspace.session(forKey: rowKey)?.title, !title.isEmpty { return title }
-        return String(localized: "New Chat")
+        return String(localized: "Pilot")
     }
 
     private func botNameForInboxKey(_ rowKey: String, in workspace: BotWorkspace) -> String? {

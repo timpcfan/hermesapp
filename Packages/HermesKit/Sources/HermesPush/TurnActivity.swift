@@ -320,6 +320,12 @@ public struct TurnActivityState: Codable, Sendable, Hashable {
     }
 
     /// Whether a real plan exists (never show a progress ring without one).
+    public static func usefulTitle(_ raw: String?) -> String? {
+        guard let text = sanitizedSummary(raw, maxBytes: 120),
+              !["new chat", "chat", "untitled", "new conversation", "新聊天", "新对话", "新会话", "未命名"].contains(text.lowercased()) else { return nil }
+        return text
+    }
+
     public var hasPlan: Bool {
         guard let progress else { return false }
         return progress.total > 0 && progress.done >= 0

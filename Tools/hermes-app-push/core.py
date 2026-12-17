@@ -22,7 +22,7 @@ from .relay import DEAD_TOKEN_REASONS, Delivery, Relay
 from .store import WAITING_KINDS, Store, recent_reads
 
 logger = logging.getLogger("hermes_app_push")
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 DEFAULT_PREFERENCES = {
     "approvals": True,          # approvals and questions
@@ -559,7 +559,10 @@ class Push:
                 )
                 if snap is None:
                     continue
-                urgent_or_end = snap_event == "end" or snap.get("phase") == "needsYou"
+                # A change in the number of live sessions must reach the device even when
+                # the next tool update is minutes away. Keep ordinary tool traffic throttled.
+                membership_changed = activity.get("last_other_count") != snap.get("other_count", 0)
+                urgent_or_end = event == "end" or snap_event == "end" or snap.get("phase") == "needsYou" or membership_changed
                 with self._lock:
                     if not force and not urgent_or_end and now - self._activity_sent.get(key, 0) < ACTIVITY_MIN_INTERVAL:
                         continue
@@ -571,6 +574,7 @@ class Push:
                 else:
                     # Mutate only the live locked record in place: never overwrite concurrent focus
                     # switches or rotated tokens, and never resurrect a removed activity.
+                    activity["last_other_count"] = snap.get("other_count", 0)
                     activity["revision"] = snap.get("revision", int(activity.get("revision") or 0) + 1)
                     if updated_focus is not None:
                         activity["focus_profile"], activity["focus_session"] = updated_focus
@@ -607,6 +611,12 @@ class Push:
                 self._live_sessions[tkey] = self._live_sessions.get(tkey, 0) + 1
         if reports and session_id:
             title = self.chat_title(session_id)
+            if title.strip().casefold() in {"", "new chat", "untitled", "chat", "新聊天", "新对话", "新会话"}:
+                title = ""
+                if isinstance(user_message, str) and _origin(user_message) == "person":
+                    line = user_message.strip().partition("\n")[0].strip()
+                    if line and not line.startswith(("<", "[", "{", "/", "```", "MEDIA:", "::")):
+                        title = live_activity.sanitize_summary(line, 80)
             bot = _profile_title(prof) if prof else ""
             self.store.upsert_live_task(tkey, {
                 "session_id": session_id, "profile": prof, "bot": bot, "title": title,
@@ -664,11 +674,14 @@ class Push:
             result = "Stopped." if interrupted else "Didn't finish."
         tkey = turn.get("tkey") or live_activity.task_key(prof, session)
         if live_remaining == 0:
-            self.store.remove_live_task(tkey)
+            finished_task = self.store.remove_live_task(tkey) or {}
             self._activity_state.pop(session, None)
             v1_state = {"phase": "done", "result": result, "title": chat, "started_at": turn["start"],
                         "ended_at": now, "ok": bool(completed)}
-            terminal = {"session_id": session, "profile": prof, "bot": bot, "title": chat,
+            terminal = {"session_id": session, "profile": prof, "bot": bot,
+                        "title": finished_task.get("title") or chat,
+                        "progress": finished_task.get("progress"), "last_step": finished_task.get("last_step"),
+                        "last_step_at": finished_task.get("last_step_at"),
                         "started_at": turn["start"], "ended_at": now, "ok": bool(completed), "result": result}
             self._dispatch_activity(changed_session=session, changed_profile=prof, v1_state=v1_state,
                                     terminal=terminal, event="end", force=True)
@@ -800,7 +813,7 @@ class Push:
             return
         started_at = existing_task.get("started_at") or (self._activity_state.get(session_id) or {}).get("started_at") or now
         task_update: dict[str, Any] = {
-            "session_id": session_id, "profile": prof, "bot": bot, "title": title or existing_task.get("title") or "",
+            "session_id": session_id, "profile": prof, "bot": bot, "title": existing_task.get("title") or title or "",
             "step": step, "short_action": short_action, "started_at": started_at, "updated_at": now,
         }
         if progress:

@@ -146,6 +146,40 @@ def env(monkeypatch, tmp_path):
     return mods, state, push, relay
 
 
+def test_live_task_evidence_from_hooks(env):
+    mods, state, push, relay = env
+    key, _ = _register_device(push, "evidence")
+    state["titles"]["s"] = "New Chat"
+    push.activity({"device_id": "dev-evidence", "token": os.urandom(36).hex(), "protocol": 2,
+                   "session_id": "s", "focus_session_id": "s", "activity_id": "activity"})
+    def latest():
+        return _open_activity(mods["crypto"], key, relay.live_for("dev-evidence")[-1])
+    push.on_pre_llm_call(session_id="s", turn_id="round", user_message="整理相册\n第二行不应显示")
+    assert latest()["title"] == "整理相册"
+    push.on_post_llm_call(turn_id="round", assistant_response="已整理 42 张照片。\n详细内容")
+    push.on_session_end(session_id="s", turn_id="round", completed=True)
+    assert latest()["title"] == "整理相册" and latest()["result"] == "已整理 42 张照片。"
+
+
+def test_parallel_membership_bypasses_tool_throttle(env):
+    mods, state, push, relay = env
+    key, _ = _register_device(push, "fast")
+    push.activity({"device_id": "dev-fast", "token": os.urandom(36).hex(), "protocol": 2,
+                   "session_id": "a", "focus_session_id": "a", "activity_id": "parallel"})
+    def latest():
+        return _open_activity(mods["crypto"], key, relay.live_for("dev-fast")[-1])
+    for index, session in enumerate(("a", "b", "c")):
+        push.on_pre_llm_call(session_id=session, turn_id="turn-" + session)
+        assert latest()["session_id"] == "a"
+        assert latest()["other_count"] == index
+    push.on_session_end(session_id="a", turn_id="turn-a", completed=True)
+    assert latest()["phase"] == "working" and latest()["other_count"] == 1
+    push.on_session_end(session_id="c", turn_id="turn-c", completed=True)
+    assert latest()["session_id"] == "b" and latest()["other_count"] == 0
+    push.on_session_end(session_id="b", turn_id="turn-b", completed=True)
+    assert latest()["phase"] == "done"
+
+
 def test_legacy_v1_client_never_receives_other_sessions_or_overrides(env):
     mods, state, push, relay = env
     crypto = mods["crypto"]
