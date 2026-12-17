@@ -66,6 +66,16 @@ private enum AppProbe {
 
 @Suite("App behavior probes")
 struct AppBehaviorProbeTests {
+    // The host composites wallpaper only with a clear tint and no full-size material.
+    // Keep this guard alongside system Lock Screen A/B screenshots for rendering changes.
+    @Test func turnActivityLeavesWallpaperToLockScreen() throws {
+        let source = try AppProbe.source("Push/Widgets/HermesWidgets.swift")
+        let configuration = try AppProbe.declaration(in: source, signature: "struct TurnActivityWidget: Widget")
+        let card = try AppProbe.declaration(in: source, signature: "struct TurnActivityView: View")
+        #expect(configuration.contains(".activityBackgroundTint(.clear)"))
+        #expect(!card.contains(".background(.ultraThinMaterial"), "Full-card material rendered solid black on the Lock Screen")
+    }
+
     @Test func phonePickerUsesOnlyThisChatsAvailableRoutesAndEfforts() throws {
         let picker = try AppProbe.source("App/Views/Chat/ModelPicker.swift")
         let models = "Packages/HermesKit/Sources/HermesKit/Models/"

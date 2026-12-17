@@ -34,6 +34,7 @@ struct TurnActivityWidget: Widget {
                 face: face,
                 otherFaces: otherFaces
             )
+            // Let the Lock Screen composite the wallpaper. A full-card SwiftUI Material renders black here.
             .activityBackgroundTint(.clear)
             .widgetURL(Self.primaryLink(attributes: context.attributes, state: state))
         } dynamicIsland: { context in
@@ -312,8 +313,6 @@ struct TurnActivityView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, typeSize >= .xxxLarge ? 7 : 12)
         .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .overlay { RoundedRectangle(cornerRadius: 24, style: .continuous).strokeBorder(.white.opacity(0.20), lineWidth: 0.6) }
         .accessibilityElement(children: .contain)
     }
 
