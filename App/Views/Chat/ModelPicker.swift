@@ -287,10 +287,7 @@ private extension ConversationModel {
         return PhoneFavorite.key(bot: workspace.bot.id, profile: modelProfile ?? workspace.bot.profileName ?? "default")
     }
 
-    var useProfileDefaults: String {
-        let profile = ChatHeader.profile(of: modelProfile, home: workspace?.bot.profileName)
-        return pickerText("Use defaults for \(profile)")
-    }
+    var useProfileDefaults: String { "Restore Defaults" }
 }
 
 /// Both presentations share the last manual level and the same selection path. The chat
@@ -573,6 +570,7 @@ private struct PhoneFavoritesManager: View {
     @State private var items: [PhoneFavorite]
     @State private var editing: PhoneFavorite?
     @State private var original: PhoneFavorite?
+    @State private var reordering = false
 
     init(conversation: ConversationModel, picker: PhoneModelPicker) {
         self.conversation = conversation
@@ -610,7 +608,7 @@ private struct PhoneFavoritesManager: View {
                     .onMove { items.move(fromOffsets: $0, toOffset: $1) }
                     .onDelete { items.remove(atOffsets: $0) }
                 } footer: {
-                    Text("Drag to reorder. Swipe to delete. Favorites are saved on this device for this profile.")
+                    Text("Favorites are saved on this device for this profile.")
                 }
                 Button {
                     let current = conversation.phonePickerModel.selection
@@ -624,7 +622,17 @@ private struct PhoneFavoritesManager: View {
                 }
                 .disabled(routes.isEmpty)
                 .accessibilityIdentifier("favorites.add")
+                .disabled(reordering)
+                if items.count > 1 || reordering {
+                    Button {
+                        withAnimation { reordering.toggle() }
+                    } label: {
+                        Label(reordering ? "Finish Reordering" : "Reorder Favorites", systemImage: "arrow.up.arrow.down")
+                    }
+                    .accessibilityIdentifier("favorites.reorder")
+                }
             }
+            .environment(\.editMode, .constant(reordering ? .active : .inactive))
             .navigationTitle("Favorites")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
