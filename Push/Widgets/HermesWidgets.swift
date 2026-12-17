@@ -373,16 +373,18 @@ private struct HeaderTrailingStatus: View {
                 .foregroundStyle(onDark ? Color.white.opacity(0.68) : Color.secondary)
                 .lineLimit(1)
             } else if let started = state.startedAt {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock")
-                        .font(.caption2.weight(.medium))
-                    Text(timerInterval: started...Date.distantFuture, countsDown: false)
-                        .font(.footnote.monospacedDigit().weight(.medium))
-                        .multilineTextAlignment(.trailing)
-                        .frame(maxWidth: 64, alignment: .trailing)
+                let elapsed = Text(timerInterval: started...Date.distantFuture, countsDown: false)
+                // WidgetKit can render an inline symbol black. Tint the clock and digits as one run.
+                let clock = Text(Image(systemName: "clock")).font(.caption).baselineOffset(-1)
+                let run = Text("\(clock)\u{2009}\(elapsed)")
+                    .font(.footnote.monospacedDigit().weight(.medium))
+                    .multilineTextAlignment(.trailing)
+                    .lineLimit(1)
+                run.hidden().overlay {
+                    (onDark ? Color.white.opacity(0.75) : Color.secondary).mask(run)
                 }
-                .foregroundStyle(onDark ? Color.white.opacity(0.75) : Color.secondary)
-                .lineLimit(1)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(elapsed)
             }
         case .needsYou:
             HStack(spacing: 4) {

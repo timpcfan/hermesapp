@@ -99,6 +99,15 @@ struct AppBehaviorProbeTests {
         #expect(output.trimmingCharacters(in: .whitespacesAndNewlines) == "[true]")
     }
 
+    @Test func liveActivityClockSharesTheElapsedTextRun() throws {
+        let source = try AppProbe.source("Push/Widgets/HermesWidgets.swift")
+        let status = try AppProbe.declaration(in: source, signature: "struct HeaderTrailingStatus: View")
+        // A trailing-aligned timer in a separate flexible frame leaves a gap after the clock.
+        #expect(status.contains(#"Text(Image(systemName: "clock"))"#))
+        #expect(status.contains(#"\(clock)\u{2009}\(elapsed)"#))
+        #expect(status.contains("Text(timerInterval: started...Date.distantFuture, countsDown: false)"))
+    }
+
     // The host composites wallpaper only with a clear tint and no full-size material.
     // Keep this guard alongside system Lock Screen A/B screenshots for rendering changes.
     @Test func turnActivityLeavesWallpaperToLockScreen() throws {
