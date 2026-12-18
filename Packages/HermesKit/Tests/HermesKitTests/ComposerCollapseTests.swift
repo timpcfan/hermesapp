@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import HermesKit
 
@@ -137,6 +138,10 @@ struct ComposerCollapseTests {
         var expanded = base
         expanded.userExpanded = true
         #expect(ComposerCollapse.decide(expanded) == false)
+
+        var interacting = base
+        interacting.isInteracting = true
+        #expect(ComposerCollapse.decide(interacting) == false)
     }
 
     @Test func debounceHoldsCollapseForFirst120msOfDrag() {
@@ -215,5 +220,286 @@ struct ComposerCollapseTests {
             hasDraftText: false, hasAttachments: false, hasFiles: false, hasSkills: false,
             isWorking: false, hasQuotes: false, hasDraftCommand: false, isEditing: false, hasQueued: true
         ) == true)
+    }
+
+    // MARK: - Expansion & Picker Lifecycle Regressions
+
+    private func decideAwayFromBottom(
+        _ expansion: ComposerCollapse.Expansion,
+        isCollapsed: Bool = false,
+        isPhoneCompact: Bool = true,
+        effectiveDistance: Double = 500,
+        scrollElapsedMs: Int? = nil
+    ) -> Bool {
+        ComposerCollapse.decide(ComposerCollapse.State(
+            isCollapsed: isCollapsed,
+            isPhoneCompact: isPhoneCompact,
+            fillsScreen: true,
+            isEmpty: false,
+            settled: true,
+            effectiveDistance: effectiveDistance,
+            keyboardUp: expansion.keyboardUp,
+            scrollElapsedMs: scrollElapsedMs,
+            userExpanded: expansion.userExpanded,
+            isInteracting: expansion.isInteracting
+        ))
+    }
+
+    @Test func explicitKeyboardDismissalFoldsInEveryKeyboardEventOrdering() {
+        // Order A: focus lost -> keyboardDidHide.
+        var orderA = ComposerCollapse.Expansion()
+        orderA.expandAndFocus()
+        orderA.keyboardWillShow()
+        #expect(decideAwayFromBottom(orderA) == false)
+        orderA.focusChanged(false)
+        #expect(decideAwayFromBottom(orderA) == false)
+        orderA.keyboardDidHide()
+        #expect(orderA.userExpanded == false)
+        #expect(decideAwayFromBottom(orderA) == true)
+
+        // Order B: keyboardDidHide -> focus lost (interactive drag dismiss).
+        var orderB = ComposerCollapse.Expansion()
+        orderB.expandAndFocus()
+        orderB.keyboardWillShow()
+        orderB.keyboardDidHide()
+        #expect(decideAwayFromBottom(orderB) == false)
+        orderB.focusChanged(false)
+        #expect(orderB.userExpanded == false)
+        #expect(decideAwayFromBottom(orderB) == true)
+
+        // Order C: hardware keyboard (keyboardWillShow never fires).
+        var hardware = ComposerCollapse.Expansion()
+        hardware.expandAndFocus()
+        #expect(decideAwayFromBottom(hardware) == false)
+        hardware.focusChanged(false)
+        #expect(hardware.userExpanded == false)
+        #expect(decideAwayFromBottom(hardware) == true)
+    }
+
+    @Test func quickPickProtectsComposerAcrossTransientKeyboardHideHandoffsAndRefocus() {
+        var expansion = ComposerCollapse.Expansion()
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+
+        // Tap model chip -> interaction starts synchronously before dropping focus.
+        expansion.interactionChanged(true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+        #expect(expansion.userExpanded == true)
+        #expect(expansion.isInteracting == true)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Popover closes -> dismissal animation before onDisappear / restoreFocus.
+        expansion.interactionChanged(false)
+        #expect(expansion.userExpanded == true)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Focus restores after Quick Pick / Search / Favorites completes.
+        expansion.focusChanged(true)
+        expansion.keyboardWillShow()
+        #expect(expansion.hadTransientKeyboardDismissal == false)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Subsequent explicit dismissal folds cleanly (never stuck expanded).
+        expansion.explicitDismiss()
+        #expect(decideAwayFromBottom(expansion) == false)
+        expansion.keyboardDidHide()
+        #expect(expansion.userExpanded == false)
+        #expect(decideAwayFromBottom(expansion) == true)
+    }
+
+    @Test func quickPickSurvivesReverseAndLateKeyboardHideOrderings() {
+        // Ordering 1: keyboardDidHide arrives BEFORE focusChanged(false).
+        var reverse = ComposerCollapse.Expansion()
+        reverse.expandAndFocus()
+        reverse.keyboardWillShow()
+        reverse.interactionChanged(true)
+        reverse.keyboardDidHide()
+        reverse.focusChanged(false)
+        #expect(reverse.userExpanded == true)
+        #expect(decideAwayFromBottom(reverse) == false)
+
+        // Ordering 2: picker ends BEFORE delayed keyboardDidHide arrives.
+        var lateHide = ComposerCollapse.Expansion()
+        lateHide.expandAndFocus()
+        lateHide.keyboardWillShow()
+        lateHide.interactionChanged(true)
+        lateHide.focusChanged(false)
+        lateHide.interactionChanged(false)
+        lateHide.keyboardDidHide()
+        #expect(lateHide.userExpanded == true)
+        #expect(decideAwayFromBottom(lateHide) == false)
+    }
+
+    @Test func photosPickerSurvivesDismissBeforeSelectionAndImportsExactlyOnce() {
+        let chatA = UUID()
+        var expansion = ComposerCollapse.Expansion()
+        var photos = ComposerCollapse.PickerSession()
+
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+
+        // Tap + -> Photos: opens picker, keyboard transiently hides.
+        photos.open(for: chatA)
+        expansion.interactionChanged(true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // PhotosUI dismisses (isPresented = false) BEFORE selection arrives on the next turn.
+        photos.isPresented = false
+        expansion.interactionChanged(false)
+        #expect(expansion.userExpanded == true)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Late selection arrives and is consumed exactly once.
+        #expect(photos.consume(itemCount: 2, activeConversationID: chatA) == chatA)
+        #expect(photos.consume(itemCount: 2, activeConversationID: chatA) == nil)
+
+        // Async import runs with interaction active, then finishes leaving composer expanded.
+        expansion.interactionChanged(true)
+        #expect(decideAwayFromBottom(expansion) == false)
+        expansion.interactionChanged(false)
+        #expect(expansion.userExpanded == true)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Explicit tap on transcript folds the bar cleanly.
+        #expect(expansion.allowsExplicitTapDismiss == true)
+        expansion.explicitDismiss()
+        #expect(expansion.userExpanded == false)
+        #expect(decideAwayFromBottom(expansion) == true)
+    }
+
+    @Test func photosPickerSelectionBeforeDismissAndCancelThenRenewedScroll() {
+        let chatA = UUID()
+        var expansion = ComposerCollapse.Expansion()
+        var photos = ComposerCollapse.PickerSession()
+
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+
+        // Selection arrives BEFORE isPresented turns false.
+        photos.open(for: chatA)
+        expansion.interactionChanged(true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+        #expect(photos.consume(itemCount: 1, activeConversationID: chatA) == chatA)
+        photos.isPresented = false
+        expansion.interactionChanged(false)
+        #expect(photos.consume(itemCount: 1, activeConversationID: chatA) == nil)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Reopen and cancel (0 items).
+        photos.open(for: chatA)
+        expansion.interactionChanged(true)
+        photos.isPresented = false
+        expansion.interactionChanged(false)
+        #expect(photos.consume(itemCount: 0, activeConversationID: chatA) == nil)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        // Renewed scrolling clears userExpanded and allows normal auto-collapse.
+        expansion.renewedScroll()
+        #expect(expansion.userExpanded == false)
+        #expect(decideAwayFromBottom(expansion, scrollElapsedMs: 120) == true)
+    }
+
+    @Test func pickerOpenedAfterScrollingUpWithKeyboardProtectsPresenter() {
+        // Started at bottom (userExpanded == false), raised keyboard, scrolled up while typing,
+        // then tapped Photos/Model chip.
+        var expansion = ComposerCollapse.Expansion()
+        expansion.focusChanged(true)
+        expansion.keyboardWillShow()
+        #expect(expansion.userExpanded == false)
+
+        expansion.interactionChanged(true)
+        #expect(expansion.userExpanded == true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        expansion.interactionChanged(false)
+        #expect(decideAwayFromBottom(expansion) == false)
+
+        expansion.renewedScroll()
+        #expect(decideAwayFromBottom(expansion) == true)
+    }
+
+    @Test func explicitDismissAndRenewedScrollAreIgnoredWhileInteractingOrTyping() {
+        var expansion = ComposerCollapse.Expansion()
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+        expansion.interactionChanged(true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+
+        #expect(expansion.allowsExplicitTapDismiss == false)
+        expansion.explicitDismiss()
+        expansion.renewedScroll()
+        expansion.reachedBottom()
+        #expect(expansion.userExpanded == true)
+        #expect(expansion.isInteracting == true)
+
+        // Renewed scroll while keyboard is up does not drop userExpanded.
+        expansion.interactionChanged(false)
+        expansion.focusChanged(true)
+        expansion.keyboardWillShow()
+        expansion.renewedScroll()
+        #expect(expansion.userExpanded == true)
+    }
+
+    @Test func conversationSwitchIsolatesPickerSessionsAndResetsExpansion() {
+        let chatA = UUID()
+        let chatB = UUID()
+        var expansion = ComposerCollapse.Expansion()
+        var photos = ComposerCollapse.PickerSession()
+        var files = ComposerCollapse.PickerSession()
+
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+        photos.open(for: chatA)
+        files.open(for: chatA)
+        expansion.interactionChanged(true)
+
+        // Switch from chatA to chatB while pickers are in flight.
+        expansion.resetForConversationSwitch()
+        photos.reset()
+        files.reset()
+
+        #expect(expansion.userExpanded == false)
+        #expect(expansion.composerFocused == false)
+        #expect(expansion.isInteracting == false)
+        #expect(expansion.hadTransientKeyboardDismissal == false)
+        #expect(photos.isPresented == false)
+        #expect(photos.consume(itemCount: 1, activeConversationID: chatB) == nil)
+        #expect(files.consumeFailure(activeConversationID: chatB) == false)
+
+        // Even if a picker wasn't reset before a stale delivery arrived for chatB, origin check rejects it.
+        var stale = ComposerCollapse.PickerSession()
+        stale.open(for: chatA)
+        #expect(stale.consume(itemCount: 1, activeConversationID: chatB) == nil)
+        var staleFailure = ComposerCollapse.PickerSession()
+        staleFailure.open(for: chatA)
+        #expect(staleFailure.consumeFailure(activeConversationID: chatB) == false)
+    }
+
+    @Test func reachedBottomAtEndAndNonCompactPlatformsStayPreserved() {
+        var expansion = ComposerCollapse.Expansion()
+        expansion.expandAndFocus()
+        expansion.keyboardWillShow()
+        expansion.interactionChanged(true)
+        expansion.focusChanged(false)
+        expansion.keyboardDidHide()
+        expansion.interactionChanged(false)
+
+        // At bottom: never collapses, and returning to bottom clears userExpanded so scrolling
+        // away later auto-collapses normally.
+        #expect(decideAwayFromBottom(expansion, effectiveDistance: 0) == false)
+        expansion.reachedBottom()
+        #expect(expansion.userExpanded == false)
+        #expect(decideAwayFromBottom(expansion, effectiveDistance: 0) == false)
+        #expect(decideAwayFromBottom(expansion, effectiveDistance: 500, scrollElapsedMs: 120) == true)
+
+        // iPad and Mac (isPhoneCompact == false) never collapse in any state.
+        #expect(decideAwayFromBottom(expansion, isPhoneCompact: false, effectiveDistance: 500) == false)
     }
 }

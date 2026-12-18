@@ -28,8 +28,8 @@ struct FollowUpModeChip: View {
     var body: some View {
         Button {
             refocus = focused.wrappedValue
-            focused.wrappedValue = false
             conversation.showsFollowUpMenu = true
+            focused.wrappedValue = false
         } label: {
             ChipLabel(title: mode.title, symbol: mode.symbol, isActive: true, showsChevron: !isLocked)
         }

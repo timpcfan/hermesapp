@@ -1242,6 +1242,70 @@ struct AppBehaviorProbeTests {
         let output = try AppProbe.run(program)
         #expect(output.contains("connect socket identity ok"))
     }
+
+    @Test func phoneQuickPickDoesNotCollapseComposerOrLoopKeyboardOnTransientKeyboardHide() throws {
+        let chat = try AppProbe.source("App/Views/Chat/ChatScreen.swift")
+        let transcript = try AppProbe.source("App/Views/Chat/TranscriptView.swift")
+        let modelPicker = try AppProbe.source("App/Views/Chat/ModelPicker.swift")
+        let collapse = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/ComposerCollapse.swift")
+
+        // Production collapse state machine must gate active composer interactions and govern
+        // keyboard/focus/explicit-dismiss/renewed-scroll lifecycle.
+        #expect(collapse.contains("public var isInteracting: Bool"))
+        #expect(collapse.contains("public struct Expansion: Equatable, Sendable"))
+        #expect(collapse.contains("!state.isInteracting"))
+
+        // ChatScreen must route CollapseKeyboardBehaviour through ComposerCollapse.Expansion
+        // rather than unconditionally clearing userExpanded when focus drops / keyboard hides.
+        let behaviour = try AppProbe.declaration(in: chat, signature: "private struct CollapseKeyboardBehaviour: ViewModifier")
+        #expect(!behaviour.contains("if !composerFocused { userExpandedComposer = false }"))
+        #expect(!behaviour.contains("if !focused, !keyboardVisible, userExpandedComposer { userExpandedComposer = false }"))
+        #expect(behaviour.contains("keyboardWillShow()"))
+        #expect(behaviour.contains("keyboardDidHide()"))
+        #expect(chat.contains("collapseExpansion.explicitDismiss()"))
+        #expect(chat.contains("collapseExpansion.renewedScroll()"))
+
+        // TranscriptView must forward isInteracting into ComposerCollapse.State and report
+        // renewed scrolling / bottom return so userExpanded never gets stuck.
+        #expect(transcript.contains("isInteracting: collapseContext.isInteracting"))
+        #expect(transcript.contains("onRenewedScroll"))
+
+        // PhoneModelPickerAnchor must report active interaction across Quick Pick, Search/Favorites
+        // handoffs, and pending refocus before dropping keyboard focus, and guard host teardown.
+        let anchor = try AppProbe.declaration(in: modelPicker, signature: "struct PhoneModelPickerAnchor: ViewModifier")
+        #expect(anchor.contains("onInteractionChange"))
+        #expect(anchor.contains("picker.isInteracting || refocus"))
+        #expect(anchor.contains("isAnchorMounted"))
+    }
+
+    @Test func phoneSplitMediaPickersSurviveTransientKeyboardHideAndImportOnce() throws {
+        let composer = try AppProbe.source("App/Views/Composer/ComposerView.swift")
+        let followUp = try AppProbe.source("App/Views/Composer/FollowUpComposer.swift")
+        let collapse = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/ComposerCollapse.swift")
+
+        // Keep split Photos (.images) and Videos (.videos) presenters from f6c2243f/6debfc5c.
+        let libraryPickers = try AppProbe.declaration(in: composer, signature: "private var libraryPickers: some View")
+        #expect(libraryPickers.contains("matching: .images"))
+        #expect(libraryPickers.contains("matching: .videos"))
+        #expect(libraryPickers.contains("maxSelectionCount: 4"))
+        #expect(libraryPickers.contains("preferredItemEncoding: .current"))
+
+        // Picker sessions must protect late selection delivery, import at most once, and isolate
+        // conversations across Photos, Videos, Files, and Camera.
+        #expect(collapse.contains("public struct PickerSession: Equatable, Sendable"))
+        #expect(composer.contains("photoPickerSession"))
+        #expect(composer.contains("videoPickerSession"))
+        #expect(composer.contains("fileImporterSession"))
+        #expect(composer.contains("cameraSession"))
+        #expect(composer.contains("hasActivePresentation"))
+        #expect(composer.contains("onInteractionChange"))
+
+        // Follow-up mode chip must mark its menu active before releasing keyboard focus.
+        let modeChip = try AppProbe.declaration(in: followUp, signature: "struct FollowUpModeChip: View")
+        let showIdx = try #require(modeChip.range(of: "conversation.showsFollowUpMenu = true")?.lowerBound)
+        let focusIdx = try #require(modeChip.range(of: "focused.wrappedValue = false")?.lowerBound)
+        #expect(showIdx < focusIdx)
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")

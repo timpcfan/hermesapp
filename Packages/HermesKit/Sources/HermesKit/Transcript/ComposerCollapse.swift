@@ -46,6 +46,8 @@ public enum ComposerCollapse {
         public var scrollElapsedMs: Int?
         /// The person explicitly expanded the composer (for example by tapping Reply).
         public var userExpanded: Bool
+        /// A composer-hosted picker, sheet, popover, trim queue, alert, or attachment import is active.
+        public var isInteracting: Bool
 
         public init(
             isCollapsed: Bool = false,
@@ -65,7 +67,8 @@ public enum ComposerCollapse {
             isDictatingOrRecording: Bool = false,
             isLandingOrGliding: Bool = false,
             scrollElapsedMs: Int? = nil,
-            userExpanded: Bool = false
+            userExpanded: Bool = false,
+            isInteracting: Bool = false
         ) {
             self.isCollapsed = isCollapsed
             self.isPhoneCompact = isPhoneCompact
@@ -85,6 +88,165 @@ public enum ComposerCollapse {
             self.isLandingOrGliding = isLandingOrGliding
             self.scrollElapsedMs = scrollElapsedMs
             self.userExpanded = userExpanded
+            self.isInteracting = isInteracting
+        }
+    }
+
+    /// Tracks explicit composer expansion on iPhone across keyboard event orderings,
+    /// active composer pickers/sheets/imports, explicit dismissal, and renewed scrolling.
+    public struct Expansion: Equatable, Sendable {
+        public var userExpanded: Bool
+        public var composerFocused: Bool
+        public var keyboardVisible: Bool
+        public var isInteracting: Bool
+        /// True when focus loss or keyboard dismissal began because a composer interaction
+        /// (picker, sheet, popover, trim queue, or async import) took over, so a late
+        /// `keyboardDidHide` or `focusChanged(false)` from that transient dismissal never folds
+        /// the composer before selection delivery or focus restoration finishes.
+        public var hadTransientKeyboardDismissal: Bool
+
+        public init(
+            userExpanded: Bool = false,
+            composerFocused: Bool = false,
+            keyboardVisible: Bool = false,
+            isInteracting: Bool = false,
+            hadTransientKeyboardDismissal: Bool = false
+        ) {
+            self.userExpanded = userExpanded
+            self.composerFocused = composerFocused
+            self.keyboardVisible = keyboardVisible
+            self.isInteracting = isInteracting
+            self.hadTransientKeyboardDismissal = hadTransientKeyboardDismissal
+        }
+
+        public var keyboardUp: Bool {
+            composerFocused || keyboardVisible
+        }
+
+        /// Whether tapping the transcript should explicitly dismiss the keyboard or expanded bar.
+        public var allowsExplicitTapDismiss: Bool {
+            composerFocused || (userExpanded && !isInteracting)
+        }
+
+        /// User explicitly opened the composer (tapped collapsed Reply, Quote, or Edit).
+        public mutating func expandAndFocus() {
+            userExpanded = true
+            composerFocused = true
+            hadTransientKeyboardDismissal = false
+        }
+
+        /// Active composer presentation, handoff, or async attachment import changed.
+        public mutating func interactionChanged(_ active: Bool) {
+            let wasActive = isInteracting
+            isInteracting = active
+            if active, !wasActive {
+                if userExpanded || keyboardUp {
+                    userExpanded = true
+                }
+                if keyboardUp {
+                    hadTransientKeyboardDismissal = true
+                }
+            }
+        }
+
+        /// Composer text field focus changed.
+        public mutating func focusChanged(_ focused: Bool) {
+            composerFocused = focused
+            if focused {
+                hadTransientKeyboardDismissal = false
+            } else if isInteracting {
+                hadTransientKeyboardDismissal = true
+            } else if !keyboardVisible, !hadTransientKeyboardDismissal {
+                userExpanded = false
+            }
+        }
+
+        /// `UIResponder.keyboardWillShowNotification`.
+        public mutating func keyboardWillShow() {
+            keyboardVisible = true
+            if composerFocused {
+                hadTransientKeyboardDismissal = false
+            }
+        }
+
+        /// `UIResponder.keyboardDidHideNotification`.
+        public mutating func keyboardDidHide() {
+            keyboardVisible = false
+            if isInteracting {
+                hadTransientKeyboardDismissal = true
+            } else if !composerFocused, !hadTransientKeyboardDismissal {
+                userExpanded = false
+            }
+        }
+
+        /// User explicitly tapped the transcript to dismiss the keyboard or expanded bar.
+        public mutating func explicitDismiss() {
+            guard !isInteracting else { return }
+            composerFocused = false
+            hadTransientKeyboardDismissal = false
+            if !keyboardVisible {
+                userExpanded = false
+            }
+        }
+
+        /// User resumed intentional transcript scrolling while idle.
+        public mutating func renewedScroll() {
+            guard !isInteracting, !keyboardUp else { return }
+            userExpanded = false
+            hadTransientKeyboardDismissal = false
+        }
+
+        /// Transcript returned to the bottom while idle; normal at-bottom rules keep the bar open.
+        public mutating func reachedBottom() {
+            guard !isInteracting, !keyboardUp else { return }
+            userExpanded = false
+            hadTransientKeyboardDismissal = false
+        }
+
+        /// Conversation switched: clear chat-scoped expansion, focus, and interaction state.
+        public mutating func resetForConversationSwitch() {
+            userExpanded = false
+            composerFocused = false
+            isInteracting = false
+            hadTransientKeyboardDismissal = false
+        }
+    }
+
+    /// Tracks one presentation of a composer media, file, or camera picker so late selection
+    /// delivery after sheet dismissal imports at most once and never leaks across conversations.
+    public struct PickerSession: Equatable, Sendable {
+        public var isPresented: Bool
+        public var originConversationID: UUID?
+
+        public init(isPresented: Bool = false, originConversationID: UUID? = nil) {
+            self.isPresented = isPresented
+            self.originConversationID = originConversationID
+        }
+
+        public mutating func open(for conversationID: UUID) {
+            originConversationID = conversationID
+            isPresented = true
+        }
+
+        /// Consumes a non-empty picker delivery at most once per opening, verifying it still
+        /// belongs to `activeConversationID`.
+        public mutating func consume(itemCount: Int, activeConversationID: UUID) -> UUID? {
+            guard itemCount > 0, let origin = originConversationID else { return nil }
+            originConversationID = nil
+            guard origin == activeConversationID else { return nil }
+            return origin
+        }
+
+        /// Consumes a picker failure at most once per opening for `activeConversationID`.
+        public mutating func consumeFailure(activeConversationID: UUID) -> Bool {
+            guard let origin = originConversationID else { return false }
+            originConversationID = nil
+            return origin == activeConversationID
+        }
+
+        public mutating func reset() {
+            isPresented = false
+            originConversationID = nil
         }
     }
 
@@ -155,7 +317,8 @@ public enum ComposerCollapse {
     /// Pure collapse decision: `true` folds the bottom bar into the two round buttons.
     public static func decide(_ state: State) -> Bool {
         // Hard gates: non-iPhone, unsettled, empty, short chat, keyboard, blocking cards,
-        // active Listen/dictation/voice recording, sending glide, or explicit user expansion.
+        // active Listen/dictation/voice recording, sending glide, explicit user expansion,
+        // or active composer interaction/picker/import.
         guard state.isPhoneCompact,
               state.settled,
               !state.isEmpty,
@@ -165,7 +328,8 @@ public enum ComposerCollapse {
               !state.isListening,
               !state.isDictatingOrRecording,
               !state.isLandingOrGliding,
-              !state.userExpanded
+              !state.userExpanded,
+              !state.isInteracting
         else { return false }
 
         // Back at the end: always expand.

@@ -324,6 +324,10 @@ private extension ConversationModel {
     var openingFavorites = false
     var managing = false
 
+    var isInteracting: Bool {
+        quick || all || managing || openingList || openingFavorites
+    }
+
     func manage() {
         openingFavorites = true
         quick = false
@@ -364,17 +368,29 @@ struct PhoneModelPickerAnchor: ViewModifier {
     let conversation: ConversationModel
     let workspace: BotWorkspace
     let focused: Binding<Bool>
+    var onInteractionChange: ((Bool) -> Void)? = nil
 
     @Environment(\.composerCeiling) private var ceiling
     @State private var picker = PhoneModelPicker()
     @State private var refocus = false
+    @State private var isAnchorMounted = true
     @State private var detent = PresentationDetent.large
+
+    private var isInteracting: Bool {
+        picker.isInteracting || refocus
+    }
 
     func body(content: Content) -> some View {
         if Device.isPhone {
             @Bindable var picker = picker
             content
                 .environment(picker)
+                .onAppear { isAnchorMounted = true }
+                .onDisappear {
+                    isAnchorMounted = false
+                    refocus = false
+                    onInteractionChange?(false)
+                }
                 .backgroundPreferenceValue(ModelChipBounds.self) { bounds in
                     GeometryReader { panel in
                         if let bounds {
@@ -412,12 +428,17 @@ struct PhoneModelPickerAnchor: ViewModifier {
                 .onChange(of: picker.quick) { _, open in
                     guard open else { return }
                     refocus = focused.wrappedValue
+                    onInteractionChange?(true)
                     if refocus { focused.wrappedValue = false }
+                }
+                .onChange(of: isInteracting, initial: true) { _, active in
+                    onInteractionChange?(active)
                 }
                 .onChange(of: conversation.id) { reset() }
                 .onChange(of: conversation.modelProfile) { reset() }
                 .onChange(of: conversation.modelConfirmation) { _, confirmation in
                     if confirmation != nil {
+                        refocus = false
                         picker.managing = false
                         picker.openingFavorites = false
                         picker.openingList = false
@@ -433,9 +454,14 @@ struct PhoneModelPickerAnchor: ViewModifier {
     private func reset() {
         refocus = false
         picker = PhoneModelPicker()
+        onInteractionChange?(false)
     }
 
     private func quickClosed() {
+        guard isAnchorMounted else {
+            refocus = false
+            return
+        }
         // Wait for the popover to leave before presenting a sheet from the same panel.
         if picker.openingFavorites {
             picker.openingFavorites = false
@@ -450,7 +476,10 @@ struct PhoneModelPickerAnchor: ViewModifier {
     }
 
     private func restoreFocus() {
-        guard refocus else { return }
+        guard isAnchorMounted, refocus else {
+            refocus = false
+            return
+        }
         refocus = false
         focused.wrappedValue = true
     }

@@ -42,7 +42,7 @@ nonisolated final class CollapseProbe: @unchecked Sendable {
         let raw = state.rawDistance ?? -9999
         let line = String(
             format: "%@ site=%@ was=%@ eff=%.4f delta=%.4f later=%@ elapsed=%@ "
-                + "phone=%@ settled=%@ empty=%@ fills=%@ kb=%@ card=%@ listen=%@ dict=%@ glide=%@ user=%@ "
+                + "phone=%@ settled=%@ empty=%@ fills=%@ kb=%@ card=%@ listen=%@ dict=%@ glide=%@ user=%@ inter=%@ "
                 + "raw=%.4f inset=%.4f cont=%.4f working=%@ -> %@",
             Date.now.formatted(.iso8601), callSite, state.isCollapsed ? "collapsed" : "expanded",
             state.effectiveDistance, state.collapseDelta,
@@ -52,6 +52,7 @@ nonisolated final class CollapseProbe: @unchecked Sendable {
             state.keyboardUp ? "1" : "0", state.hasBlockingCard ? "1" : "0",
             state.isListening ? "1" : "0", state.isDictatingOrRecording ? "1" : "0",
             state.isLandingOrGliding ? "1" : "0", state.userExpanded ? "1" : "0",
+            state.isInteracting ? "1" : "0",
             raw, state.inset, state.container,
             isWorking ? "1" : "0",
             decided ? "COLLAPSE" : "expand"

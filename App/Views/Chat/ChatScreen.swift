@@ -12,7 +12,6 @@ struct ChatScreen: View {
     @Environment(WindowRouter.self) private var router: WindowRouter?
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     @AppStorage(PreferenceKey.haptics) private var hapticsEnabled = true
-    @State private var composerFocused = false
     /// The in-flight list, from the count above the composer.
     @State private var showsInflight = false
     /// The request opened from that list, after the list has gone.
@@ -57,8 +56,8 @@ struct ChatScreen: View {
     @State private var isComposerCollapsed = false
     @State private var collapsedUnreadCount = 0
     @State private var collapsedJumpTrigger = 0
-    @State private var userExpandedComposer = false
-    @State private var keyboardVisible = false
+    @State private var collapseExpansion = ComposerCollapse.Expansion()
+    @State private var composerPresentationActive = false
     @State private var expandedBarHeight: CGFloat = 0
     /// The collapsed buttons float over the chat, so the bar itself takes no room at the bottom.
     private let collapsedBarHeight: CGFloat = 0
@@ -72,8 +71,35 @@ struct ChatScreen: View {
         #endif
     }
 
+    private var isComposerInteracting: Bool {
+        composerPresentationActive
+            || conversation.showsFollowUpMenu
+            || conversation.pendingAttachmentImports > 0
+    }
+
+    private var composerFocused: Bool {
+        get { collapseExpansion.composerFocused }
+        nonmutating set { setComposerFocused(newValue) }
+    }
+
+    private func setComposerFocused(_ focused: Bool) {
+        let active = isComposerInteracting
+        if collapseExpansion.isInteracting != active {
+            collapseExpansion.interactionChanged(active)
+        }
+        guard collapseExpansion.composerFocused != focused else { return }
+        collapseExpansion.focusChanged(focused)
+    }
+
+    private var composerFocusedBinding: Binding<Bool> {
+        Binding(
+            get: { collapseExpansion.composerFocused },
+            set: { setComposerFocused($0) }
+        )
+    }
+
     private var keyboardUp: Bool {
-        composerFocused || keyboardVisible
+        collapseExpansion.keyboardUp
     }
 
     private var hasBlockingCollapseCard: Bool {
@@ -98,7 +124,8 @@ struct ChatScreen: View {
             && !ListenPlayer.shared.isActive
             && !conversation.isDictating
             && !conversation.isRecordingVoice
-            && !userExpandedComposer
+            && !collapseExpansion.userExpanded
+            && !isComposerInteracting
     }
 
     private var collapseContext: ComposerCollapseContext {
@@ -108,7 +135,8 @@ struct ChatScreen: View {
             hasBlockingCard: hasBlockingCollapseCard,
             isListening: ListenPlayer.shared.isActive,
             isDictatingOrRecording: conversation.isDictating || conversation.isRecordingVoice,
-            userExpanded: userExpandedComposer,
+            userExpanded: collapseExpansion.userExpanded,
+            isInteracting: isComposerInteracting,
             collapseDelta: estimatedCollapseDelta
         )
     }
@@ -122,10 +150,9 @@ struct ChatScreen: View {
 
     private func expandAndFocusComposer() {
         withAnimation(collapseAnimation) {
-            userExpandedComposer = true
+            collapseExpansion.expandAndFocus()
             isComposerCollapsed = false
         }
-        composerFocused = true
     }
 
     private var isWide: Bool {
@@ -374,15 +401,18 @@ struct ChatScreen: View {
         }
         .onChange(of: conversation.id) {
             // Another chat in the same screen: nothing of the last one's carries over.
-            composerFocused = false
+            collapseExpansion.resetForConversationSwitch()
+            composerPresentationActive = false
             showsPermissions = false
             isComposerCollapsed = false
-            userExpandedComposer = false
             collapsedUnreadCount = 0
             chipsHeight = 0
             #if os(macOS)
             isScrolledUnderTitleBar = false
             #endif
+        }
+        .onChange(of: isComposerInteracting) { _, active in
+            collapseExpansion.interactionChanged(active)
         }
         .onChange(of: showsCollapsedBar) { _, collapsed in
             if !collapsed, isComposerCollapsed { isComposerCollapsed = false }
@@ -390,9 +420,7 @@ struct ChatScreen: View {
         .modifier(CollapseKeyboardBehaviour(
             conversation: conversation,
             allowsCollapse: allowsComposerCollapse,
-            composerFocused: $composerFocused,
-            keyboardVisible: $keyboardVisible,
-            userExpandedComposer: $userExpandedComposer,
+            collapseExpansion: $collapseExpansion,
             onExpandAndFocus: expandAndFocusComposer
         ))
         .onDrop(of: [.image, .fileURL], isTargeted: nil) { providers in
@@ -647,7 +675,7 @@ struct ChatScreen: View {
                         conversation: conversation,
                         workspace: workspace,
                         centersComposer: centersComposer,
-                        composerFocused: $composerFocused
+                        composerFocused: composerFocusedBinding
                     )
                 } else {
                     ChatSkeleton()
@@ -661,15 +689,17 @@ struct ChatScreen: View {
             } else {
                 Group {
                     #if os(iOS)
-                    // A tap on the chat puts the keyboard away, as dragging it down does.
+                    // A tap on the chat puts the keyboard or expanded bar away, as dragging does.
                     TranscriptView(
                         conversation: conversation,
                         workspace: workspace,
-                        onTap: composerFocused ? { composerFocused = false } : nil,
+                        onTap: collapseExpansion.allowsExplicitTapDismiss ? { collapseExpansion.explicitDismiss() } : nil,
                         collapseContext: collapseContext,
                         isComposerCollapsed: collapsedBinding,
                         collapsedUnreadCount: $collapsedUnreadCount,
-                        collapsedJumpTrigger: collapsedJumpTrigger
+                        collapsedJumpTrigger: collapsedJumpTrigger,
+                        onRenewedScroll: { collapseExpansion.renewedScroll() },
+                        onReachedBottom: { collapseExpansion.reachedBottom() }
                     )
                     #else
                     TranscriptView(
@@ -752,11 +782,22 @@ struct ChatScreen: View {
                     // iPhone and iPad portrait: the Inspector's pill (`inspectorPill`) above the
                     // composer, with the in-flight count at the right end of the same row.
                     inspectorAndInflight
-                    ComposerView(conversation: conversation, workspace: workspace, focused: $composerFocused, onVoiceMode: voiceModeAction)
+                    ComposerView(
+                        conversation: conversation,
+                        workspace: workspace,
+                        focused: composerFocusedBinding,
+                        onVoiceMode: voiceModeAction,
+                        onInteractionChange: { active in
+                            composerPresentationActive = active
+                            collapseExpansion.interactionChanged(
+                                active || conversation.showsFollowUpMenu || conversation.pendingAttachmentImports > 0
+                            )
+                        }
+                    )
                         .glassEffectID("composer", in: bottomGlass)
                         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { composerHeight = $0 }
                     if centersComposer, let roster, let name = conversation.botName {
-                        BotSuggestionChips(roster: roster, botName: name, conversation: conversation, focused: $composerFocused, centered: true)
+                        BotSuggestionChips(roster: roster, botName: name, conversation: conversation, focused: composerFocusedBinding, centered: true)
                             .padding(.top, 6)
                             .onGeometryChange(for: CGFloat.self) { $0.size.height + 16 } action: { chipsHeight = $0 }
                             .transition(ComposerView.rowAppears)
@@ -1409,9 +1450,7 @@ private struct HelperPresentation: ViewModifier {
 private struct CollapseKeyboardBehaviour: ViewModifier {
     let conversation: ConversationModel
     let allowsCollapse: Bool
-    @Binding var composerFocused: Bool
-    @Binding var keyboardVisible: Bool
-    @Binding var userExpandedComposer: Bool
+    @Binding var collapseExpansion: ComposerCollapse.Expansion
     let onExpandAndFocus: () -> Void
 
     func body(content: Content) -> some View {
@@ -1425,14 +1464,12 @@ private struct CollapseKeyboardBehaviour: ViewModifier {
             .onChange(of: conversation.replyingTo.passages.last?.id) { _, id in
                 if id != nil, allowsCollapse { onExpandAndFocus() }
             }
-            .onChange(of: composerFocused) { _, focused in
-                if !focused, !keyboardVisible, userExpandedComposer { userExpandedComposer = false }
-            }
             #if os(iOS)
-            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardVisible = true }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+                collapseExpansion.keyboardWillShow()
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
-                keyboardVisible = false
-                if !composerFocused { userExpandedComposer = false }
+                collapseExpansion.keyboardDidHide()
             }
             #endif
     }

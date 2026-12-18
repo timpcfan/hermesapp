@@ -27,6 +27,7 @@ struct ComposerCollapseContext: Equatable {
     var isListening = false
     var isDictatingOrRecording = false
     var userExpanded = false
+    var isInteracting = false
     var collapseDelta: CGFloat = 0
 
     static let disabled = ComposerCollapseContext()
@@ -41,6 +42,10 @@ struct TranscriptView: View {
     var isComposerCollapsed: Binding<Bool> = .constant(false)
     var collapsedUnreadCount: Binding<Int> = .constant(0)
     var collapsedJumpTrigger = 0
+    /// Fires when the reader starts a real scroll drag while idle so an expanded composer can fold.
+    var onRenewedScroll: (() -> Void)?
+    /// Fires when the transcript returns to the end while idle so normal auto-collapse resumes.
+    var onReachedBottom: (() -> Void)?
     /// Fires when content scrolls past the top edge (used on macOS to fade in the title-bar hairline).
     var onTopScrolledChange: ((Bool) -> Void)?
 
@@ -173,6 +178,8 @@ struct TranscriptView: View {
         isComposerCollapsed: Binding<Bool> = .constant(false),
         collapsedUnreadCount: Binding<Int> = .constant(0),
         collapsedJumpTrigger: Int = 0,
+        onRenewedScroll: (() -> Void)? = nil,
+        onReachedBottom: (() -> Void)? = nil,
         onTopScrolledChange: ((Bool) -> Void)? = nil
     ) {
         self.conversation = conversation
@@ -182,6 +189,8 @@ struct TranscriptView: View {
         self.isComposerCollapsed = isComposerCollapsed
         self.collapsedUnreadCount = collapsedUnreadCount
         self.collapsedJumpTrigger = collapsedJumpTrigger
+        self.onRenewedScroll = onRenewedScroll
+        self.onReachedBottom = onReachedBottom
         self.onTopScrolledChange = onTopScrolledChange
         _settled = State(initialValue: conversation.pendingUser != nil || conversation.isWorking)
     }
@@ -498,6 +507,11 @@ struct TranscriptView: View {
             // the next page of earlier messages, from memory or from the gateway.
             let fillsScreen = new.height > new.container
             edge.fillsScreen = fillsScreen
+            if !isScrolledByHand, !edge.landing,
+               collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting,
+               ComposerCollapse.isAtEnd(effectiveDistance: Double(effectiveDistance), hasLaterRows: lastShownKey != nil) {
+                onReachedBottom?()
+            }
             evaluateComposerCollapse(site: "scrollGeometry")
             // Near the top of the rows shown (below any room left by rows gone above).
             let nearTop = new.visibleTop < 20 + aboveRoom + Self.nearEdge
@@ -837,6 +851,9 @@ struct TranscriptView: View {
             // (The end of the window isn't the end of the chat while reading far back.)
             let atEnd = ComposerCollapse.isAtEnd(effectiveDistance: Double(edge.effectiveDistance), hasLaterRows: lastShownKey != nil)
             if isScrolledByHand, isFollowing != atEnd { isFollowing = atEnd }
+            if atEnd, collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
+                onReachedBottom?()
+            }
             // Scrolled down to the end of a reply longer than the screen: follow it from here.
             if isScrolledByHand, holdsTurn, runway == 0, atEnd {
                 holdsTurn = false
@@ -862,6 +879,9 @@ struct TranscriptView: View {
         edge.collapseDebounceTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(ComposerCollapse.debounceMilliseconds))
             guard !Task.isCancelled else { return }
+            if collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
+                onRenewedScroll?()
+            }
             evaluateComposerCollapse(site: "debounceTask")
         }
     }
@@ -878,6 +898,9 @@ struct TranscriptView: View {
                 edge.suppressedBriefTapMs = elapsedMs
                 return
             }
+        }
+        if collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
+            onRenewedScroll?()
         }
         edge.suppressedBriefTapMs = nil
         evaluateComposerCollapse(site: "debounceEnd")
@@ -916,7 +939,8 @@ struct TranscriptView: View {
             isDictatingOrRecording: collapseContext.isDictatingOrRecording,
             isLandingOrGliding: edge.landing || isGliding,
             scrollElapsedMs: elapsedMs,
-            userExpanded: collapseContext.userExpanded
+            userExpanded: collapseContext.userExpanded,
+            isInteracting: collapseContext.isInteracting
         )
         let next = ComposerCollapse.decide(state)
         // Every decision, changed or not, with every gate: a decision that keeps returning the same

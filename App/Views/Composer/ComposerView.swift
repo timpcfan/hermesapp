@@ -17,6 +17,9 @@ struct ComposerView: View {
     /// Prompt-history completion runs only in the main chat composer (including new chats), never
     /// on helper-steering subpages.
     var allowsPromptHistory = true
+    /// Reports when any composer-hosted picker, popover, sheet, alert, or import is active so
+    /// iPhone collapse never unmounts the presenter mid-interaction.
+    var onInteractionChange: ((Bool) -> Void)? = nil
     #if DEBUG
     /// `-HERMES_ATTACH` attaches once per launch: removing a launch argument from UserDefaults
     /// doesn't clear it, so a later draft's composer would attach the files again.
@@ -32,11 +35,12 @@ struct ComposerView: View {
     @Environment(\.verticalSizeClass) private var verticalSizeClass
     #endif
     @State private var photoSelection: [PhotosPickerItem] = []
-    @State private var showsPhotoPicker = false
+    @State private var photoPickerSession = ComposerCollapse.PickerSession()
     @State private var videoSelection: [PhotosPickerItem] = []
-    @State private var showsVideoPicker = false
-    @State private var showsFileImporter = false
-    @State private var showsCamera = false
+    @State private var videoPickerSession = ComposerCollapse.PickerSession()
+    @State private var fileImporterSession = ComposerCollapse.PickerSession()
+    @State private var cameraSession = ComposerCollapse.PickerSession()
+    @State private var modelPickerInteracting = false
     /// Camera access was turned off: the system camera would open black.
     @State private var showsCameraDenied = false
     @State private var dictation = DictationController()
@@ -149,6 +153,25 @@ struct ComposerView: View {
         }
     }
 
+    private var hasActivePresentation: Bool {
+        photoPickerSession.isPresented
+            || videoPickerSession.isPresented
+            || fileImporterSession.isPresented
+            || cameraSession.isPresented
+            || showsCameraDenied
+            || trimQueue?.isActive == true
+            || attachError != nil
+            || recordingFailure != nil
+            || showsMicrophoneDenied
+            || peek != nil
+            || skillPeek != nil
+            || modelPickerInteracting
+    }
+
+    private func syncInteraction(_ overrideActive: Bool? = nil) {
+        onInteractionChange?(overrideActive ?? hasActivePresentation)
+    }
+
     private func composerContent(sections: [SlashMenu.Section]) -> some View {
         VStack(spacing: 8) {
             if !sections.isEmpty {
@@ -174,7 +197,15 @@ struct ComposerView: View {
             }
             panel
                 #if os(iOS)
-                .modifier(PhoneModelPickerAnchor(conversation: conversation, workspace: workspace, focused: focused))
+                .modifier(PhoneModelPickerAnchor(
+                    conversation: conversation,
+                    workspace: workspace,
+                    focused: focused,
+                    onInteractionChange: { active in
+                        modelPickerInteracting = active
+                        syncInteraction(active || hasActivePresentation)
+                    }
+                ))
                 #endif
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop.update($0) }
         }
@@ -182,29 +213,34 @@ struct ComposerView: View {
         .modifier(QuoteCommentEditor(conversation: conversation, atSelection: false))
         #endif
         .background { libraryPickers }
-        .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
+        .fileImporter(isPresented: $fileImporterSession.isPresented, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
-                Task { await attachFiles(urls) }
+                guard let originID = fileImporterSession.consume(itemCount: urls.count, activeConversationID: conversation.id) else { return }
+                startFileImport(urls, forSession: originID)
             case .failure(let error):
                 // The picker couldn't hand the file over: said, never dropped (`docs/composer.md` §2).
+                guard fileImporterSession.consumeFailure(activeConversationID: conversation.id) else { return }
                 if (error as? CocoaError)?.code != .userCancelled {
                     attachError = String(localized: "What you picked couldn't be opened. Try picking it again.")
                 }
             }
         }
         #if os(iOS)
-        .fullScreenCover(isPresented: $showsCamera) {
-            CameraPicker { data in
-                Task {
-                    if let attachment = await ImageAttachment.make(from: data) {
-                        conversation.attachments.append(attachment)
-                    }
-                }
+        .fullScreenCover(isPresented: $cameraSession.isPresented) {
+            CameraPicker { image in
+                guard let originID = cameraSession.consume(itemCount: 1, activeConversationID: conversation.id) else { return }
+                startCameraImport(image, forSession: originID)
             }
             .ignoresSafeArea()
         }
         #endif
+        .onChange(of: hasActivePresentation, initial: true) { _, active in
+            onInteractionChange?(active)
+        }
+        .onDisappear {
+            onInteractionChange?(false)
+        }
     }
 
     var body: some View {
@@ -408,9 +444,16 @@ struct ComposerView: View {
             skillPeek = nil
             dismissedPromptHistoryDraft = nil
             attachError = nil
+            photoPickerSession.reset()
+            videoPickerSession.reset()
+            fileImporterSession.reset()
+            cameraSession.reset()
+            showsCameraDenied = false
+            modelPickerInteracting = false
             photoSelection = []
             videoSelection = []
             cancelAllPendingTrims()
+            onInteractionChange?(false)
         }
         .onChange(of: field.query) { _, query in
             slashSelection = nil
@@ -993,7 +1036,7 @@ struct ComposerView: View {
             Color.clear
                 .allowsHitTesting(false)
                 .photosPicker(
-                    isPresented: $showsPhotoPicker,
+                    isPresented: $photoPickerSession.isPresented,
                     selection: $photoSelection,
                     maxSelectionCount: 4,
                     matching: .images,
@@ -1002,7 +1045,7 @@ struct ComposerView: View {
             Color.clear
                 .allowsHitTesting(false)
                 .photosPicker(
-                    isPresented: $showsVideoPicker,
+                    isPresented: $videoPickerSession.isPresented,
                     selection: $videoSelection,
                     maxSelectionCount: 4,
                     matching: .videos,
@@ -1012,22 +1055,111 @@ struct ComposerView: View {
         .onChange(of: photoSelection) { _, items in
             guard !items.isEmpty else { return }
             photoSelection = []
-            Task { await attachPhotos(items) }
+            guard let originID = photoPickerSession.consume(itemCount: items.count, activeConversationID: conversation.id) else { return }
+            startPhotoImport(items, forSession: originID)
         }
         .onChange(of: videoSelection) { _, items in
             guard !items.isEmpty else { return }
             videoSelection = []
-            Task { await attachVideos(items) }
+            guard let originID = videoPickerSession.consume(itemCount: items.count, activeConversationID: conversation.id) else { return }
+            startVideoImport(items, forSession: originID)
         }
     }
 
-    private func attachPhotos(_ items: [PhotosPickerItem]) async {
+    private func openPhotoPicker() {
+        photoSelection = []
+        photoPickerSession.open(for: conversation.id)
+        syncInteraction(true)
+    }
+
+    private func openVideoPicker() {
+        videoSelection = []
+        videoPickerSession.open(for: conversation.id)
+        syncInteraction(true)
+    }
+
+    private func openFileImporter() {
+        fileImporterSession.open(for: conversation.id)
+        syncInteraction(true)
+    }
+
+    #if os(iOS)
+    private func openCamera() {
+        let access = AVCaptureDevice.authorizationStatus(for: .video)
+        if access == .denied || access == .restricted {
+            showsCameraDenied = true
+        } else {
+            cameraSession.open(for: conversation.id)
+        }
+        syncInteraction(true)
+    }
+
+    private func startCameraImport(_ image: UIImage, forSession sessionID: UUID) {
         let targetConversation = conversation
-        let targetSessionID = targetConversation.id
+        guard targetConversation.id == sessionID else { return }
         targetConversation.pendingAttachmentImports += 1
+        syncInteraction(true)
+        Task {
+            await attachCameraImage(image, to: targetConversation, sessionID: sessionID)
+        }
+    }
+
+    private func attachCameraImage(_ image: UIImage, to targetConversation: ConversationModel, sessionID targetSessionID: UUID) async {
         defer { targetConversation.pendingAttachmentImports -= 1 }
         guard targetConversation.supportsImages else {
-            attachError = String(localized: "This chat can't send pictures without a connected Hermes server.")
+            if conversation.id == targetSessionID {
+                attachError = String(localized: "This chat can't send pictures without a connected Hermes server.")
+            }
+            return
+        }
+        // Encoded off the main thread, so the camera's dismissal doesn't hitch.
+        let data = await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.9) }.value
+        guard conversation.id == targetSessionID else { return }
+        if let data, let attachment = await ImageAttachment.make(from: data) {
+            guard conversation.id == targetSessionID else { return }
+            targetConversation.attachments.append(attachment)
+        } else {
+            attachError = String(localized: "The photo couldn't be opened. Try taking it again.")
+        }
+    }
+    #endif
+
+    private func startPhotoImport(_ items: [PhotosPickerItem], forSession sessionID: UUID) {
+        let targetConversation = conversation
+        guard targetConversation.id == sessionID else { return }
+        targetConversation.pendingAttachmentImports += 1
+        syncInteraction(true)
+        Task {
+            await attachPhotos(items, to: targetConversation, sessionID: sessionID)
+        }
+    }
+
+    private func startVideoImport(_ items: [PhotosPickerItem], forSession sessionID: UUID) {
+        let targetConversation = conversation
+        guard targetConversation.id == sessionID else { return }
+        targetConversation.pendingAttachmentImports += 1
+        syncInteraction(true)
+        Task {
+            await attachVideos(items, to: targetConversation, sessionID: sessionID)
+        }
+    }
+
+    private func startFileImport(_ urls: [URL], forSession sessionID: UUID) {
+        let targetConversation = conversation
+        guard targetConversation.id == sessionID else { return }
+        targetConversation.pendingAttachmentImports += 1
+        syncInteraction(true)
+        Task {
+            await attachFiles(urls, to: targetConversation, sessionID: sessionID)
+        }
+    }
+
+    private func attachPhotos(_ items: [PhotosPickerItem], to targetConversation: ConversationModel, sessionID targetSessionID: UUID) async {
+        defer { targetConversation.pendingAttachmentImports -= 1 }
+        guard targetConversation.supportsImages else {
+            if conversation.id == targetSessionID {
+                attachError = String(localized: "This chat can't send pictures without a connected Hermes server.")
+            }
             return
         }
         var problems: [String] = []
@@ -1050,13 +1182,12 @@ struct ComposerView: View {
         if !problems.isEmpty { attachError = problems.joined(separator: "\n") }
     }
 
-    private func attachVideos(_ items: [PhotosPickerItem]) async {
-        let targetConversation = conversation
-        let targetSessionID = targetConversation.id
-        targetConversation.pendingAttachmentImports += 1
+    private func attachVideos(_ items: [PhotosPickerItem], to targetConversation: ConversationModel, sessionID targetSessionID: UUID) async {
         defer { targetConversation.pendingAttachmentImports -= 1 }
         guard targetConversation.usesGateway else {
-            attachError = FileAttachment.LoadError.videoNeedsGateway.localizedDescription
+            if conversation.id == targetSessionID {
+                attachError = FileAttachment.LoadError.videoNeedsGateway.localizedDescription
+            }
             return
         }
         var stagedVideos: [VideoTrimQueue.Item] = []
@@ -1115,6 +1246,10 @@ struct ComposerView: View {
         let targetConversation = conversation
         let targetSessionID = targetConversation.id
         targetConversation.pendingAttachmentImports += 1
+        await attachFiles(urls, to: targetConversation, sessionID: targetSessionID)
+    }
+
+    private func attachFiles(_ urls: [URL], to targetConversation: ConversationModel, sessionID targetSessionID: UUID) async {
         defer { targetConversation.pendingAttachmentImports -= 1 }
         var stagedVideos: [VideoTrimQueue.Item] = []
         var problems: [String] = []
@@ -1451,17 +1586,14 @@ struct ComposerView: View {
     private var attachMenu: some View {
         Menu {
             Section {
-                Button("Photos", systemImage: "photo.on.rectangle") { showsPhotoPicker = true }
+                Button("Photos", systemImage: "photo.on.rectangle") { openPhotoPicker() }
                     .disabled(!conversation.supportsImages)
-                Button("Videos", systemImage: "video") { showsVideoPicker = true }
+                Button("Videos", systemImage: "video") { openVideoPicker() }
                     .disabled(!conversation.usesGateway)
                 #if os(iOS)
                 if DeviceCamera.isAvailable {
-                    Button("Camera", systemImage: "camera") {
-                        let access = AVCaptureDevice.authorizationStatus(for: .video)
-                        if access == .denied || access == .restricted { showsCameraDenied = true } else { showsCamera = true }
-                    }
-                    .disabled(!conversation.supportsImages)
+                    Button("Camera", systemImage: "camera") { openCamera() }
+                        .disabled(!conversation.supportsImages)
                 }
                 #endif
             } header: {
@@ -1472,7 +1604,7 @@ struct ComposerView: View {
                     Text("Connect to a Hermes server to send videos")
                 }
             }
-            Button("Files", systemImage: "folder") { showsFileImporter = true }
+            Button("Files", systemImage: "folder") { openFileImporter() }
             if !conversation.isBotChat, conversation.usesGateway {
                 Button("File on Gateway…", systemImage: "externaldrive.connected.to.line.below") {
                     let draft = conversation.draft
@@ -1994,7 +2126,7 @@ nonisolated enum AttachmentLoader {
 #if os(iOS)
 /// The system camera, for snapping a photo to send.
 struct CameraPicker: UIViewControllerRepresentable {
-    let onCapture: (Data) -> Void
+    let onCapture: (UIImage) -> Void
     @Environment(\.dismiss) private var dismiss
 
     func makeUIViewController(context: Context) -> UIImagePickerController {
@@ -2015,12 +2147,7 @@ struct CameraPicker: UIViewControllerRepresentable {
 
         func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
             if let image = info[.originalImage] as? UIImage {
-                let onCapture = parent.onCapture
-                Task { @MainActor in
-                    // Encoded off the main thread, so the camera's dismissal doesn't hitch.
-                    let data = await Task.detached(priority: .userInitiated) { image.jpegData(compressionQuality: 0.9) }.value
-                    if let data { onCapture(data) }
-                }
+                parent.onCapture(image)
             }
             parent.dismiss()
         }
