@@ -13,6 +13,17 @@ struct ChatModelFollowTests {
         ModelProvider(slug: "openai-codex", name: "OpenAI Codex", isCurrent: false, models: ["gpt-6-sol"]),
     ], model: "anthropic/claude-sonnet-4.6", provider: "openrouter")
 
+    @Test("Restore Defaults picks a concrete model and the configured effort, even from Auto")
+    func restoreExplicitDefault() {
+        let expected = RunSettings(model: sonnet, effort: .medium)
+        #expect(RunSettings.restoring(options, configured: .medium, current: .high) == expected)
+        #expect(RunSettings.restoring(options, configured: .medium, current: nil) == expected)
+        #expect(RunSettings.restoring(options, configured: nil, current: .high)?.effort == .high)
+        var unavailable = options
+        unavailable.provider = "missing"
+        #expect(RunSettings.restoring(unavailable, configured: .medium, current: .high) == nil)
+    }
+
     private func report(_ selection: ModelSelection) -> ChatModelFollow.Report {
         .init(model: selection.model, provider: selection.provider)
     }

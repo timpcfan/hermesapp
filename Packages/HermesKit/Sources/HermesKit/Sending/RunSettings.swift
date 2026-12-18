@@ -10,6 +10,28 @@ public struct RunSettings: Equatable, Sendable {
     /// implicit reset (or make an inherited default look like a pick to write).
     public var effortKnown: Bool
 
+    /// Resolve a reset to a concrete route so a resumed chat cannot shadow it with its old model.
+    public static func restoring(_ options: ModelOptions, configured: ReasoningEffort?, current: ReasoningEffort?) -> Self? {
+        guard let id = options.model, !id.isEmpty else { return nil }
+        let owners = options.usableProviders.filter { $0.models.contains(id) && !$0.isUnavailable(id) }
+        let owner: ModelProvider?
+        if let name = options.provider, !name.isEmpty {
+            owner = owners.first { $0.matches(provider: name) }
+        } else {
+            owner = owners.count == 1 ? owners.first : owners.first { $0.isCurrent }
+        }
+        guard let owner else { return nil }
+        let route = ModelSelection(provider: owner.slug, model: id)
+        let support = options.reasoningSupport(for: id, provider: owner.slug)
+        guard support.isSupported else { return Self(model: route) }
+        let declared = options.declaredEfforts(for: route)
+        var level = (configured ?? current)?.clamped(to: declared)
+        if level == .off && !support.canDisable {
+            level = ReasoningEffort.offered(declared: declared).first { $0 != .off }
+        }
+        return Self(model: route, effort: level)
+    }
+
     public init(model: ModelSelection? = nil, effort: ReasoningEffort? = nil, effortKnown: Bool = true) {
         self.model = model
         self.effort = effort

@@ -285,7 +285,24 @@ private struct PhoneFavorite: Codable, Hashable {
     }
 }
 
+private struct PickerDefaults: DynamicProperty {
+    @State private var loaded: (key: String, effort: ReasoningEffort?)?
+
+    @MainActor func settings(for chat: ConversationModel) -> RunSettings? {
+        guard let loaded, loaded.key == chat.resetKey, let options = chat.modelOptions else { return nil }
+        return RunSettings.restoring(options, configured: loaded.effort, current: chat.reasoningEffort)
+    }
+
+    @MainActor func load(_ chat: ConversationModel, workspace: BotWorkspace) async {
+        let key = chat.resetKey
+        guard let id = chat.modelOptions?.model else { return }
+        let level = try? await workspace.roster?.backendClient.defaultEffort(profile: chat.modelProfile, model: id)
+        if !Task.isCancelled && key == chat.resetKey { loaded = (key, level) }
+    }
+}
+
 private extension ConversationModel {
+    var resetKey: String { favoritesKey + ":" + (modelOptions?.model ?? "") }
     var phonePickerModel: PhonePickerModel { PhonePickerModel(chipModel, options: modelOptions) }
 
     var favoritesKey: String {
@@ -326,9 +343,6 @@ private extension ConversationModel {
         if let favorite {
             chat.pickEffort(favorite.effort)
             if let effort = favorite.effort { lastLevel = effort }
-        } else if selection == nil {
-            lastLevel = .medium
-            chat.pickEffort(nil)
         } else {
             chat.pickEffort(chat.phonePickerModel.effort(chat.reasoningEffort))
         }
@@ -446,7 +460,9 @@ private struct PhoneQuickPicker: View {
     let conversation: ConversationModel
     let workspace: BotWorkspace
     let picker: PhoneModelPicker
-    @State private var defaultLevel: ReasoningEffort?
+    private var defaults = PickerDefaults()
+    private var resetSettings: RunSettings? { defaults.settings(for: conversation) }
+    private var defaultLevel: ReasoningEffort? { resetSettings?.effort }
     @State private var contentHeight: CGFloat = 306
 
     private var defaultDetail: String {
@@ -464,7 +480,9 @@ private struct PhoneQuickPicker: View {
                 PhoneReasoningControls(conversation: conversation, picker: picker)
                 Divider().padding(.top, 4)
                 Button {
-                    picker.select(nil, in: conversation, workspace: workspace)
+                    guard let resetSettings, let route = resetSettings.model else { return }
+                    picker.select(route, in: conversation, workspace: workspace,
+                                  favorite: PhoneFavorite(model: route, effort: resetSettings.effort))
                 } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.counterclockwise")
@@ -479,6 +497,7 @@ private struct PhoneQuickPicker: View {
                         .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                         .contentShape(Rectangle())
                 }
+                .disabled(resetSettings == nil)
                 .accessibilityIdentifier("modelPicker.reset")
             }
             .buttonStyle(.plain)
@@ -490,13 +509,7 @@ private struct PhoneQuickPicker: View {
         }
         .scrollBounceBehavior(.basedOnSize)
         .frame(idealHeight: contentHeight, maxHeight: contentHeight)
-        .task(id: conversation.modelOptions?.model) {
-            defaultLevel = nil
-            guard let id = conversation.modelOptions?.model,
-                  let client = workspace.roster?.backendClient else { return }
-            let level = try? await client.defaultEffort(profile: conversation.modelProfile, model: id)
-            if !Task.isCancelled { defaultLevel = level }
-        }
+        .task(id: conversation.resetKey) { await defaults.load(conversation, workspace: workspace) }
     }
 
     private var currentModel: some View {
@@ -846,6 +859,9 @@ struct ModelPickerView: View {
     #endif
     @State private var query = ""
     @State private var expandedProviders: Set<String> = []
+    private var defaults = PickerDefaults()
+    private var resetSettings: RunSettings? { defaults.settings(for: conversation) }
+    private var defaultLevel: ReasoningEffort? { resetSettings?.effort }
 
     /// This chat's profile's list (`docs/inbox.md` §9), not the gateway's own.
     private var options: ModelOptions? { conversation.modelOptions }
@@ -879,6 +895,7 @@ struct ModelPickerView: View {
             listBody
             #endif
         }
+        .task(id: conversation.resetKey) { await defaults.load(conversation, workspace: workspace) }
         .sheet(item: $addingKeyFor) { provider in
             ProviderKeySheet(problem: ProviderProblem(kind: .key(envVar: nil), provider: provider.slug, providerLabel: provider.name),
                              gatewayName: workspace.bot.name) { key in
@@ -914,7 +931,6 @@ struct ModelPickerView: View {
     @State private var key = ""
     @State private var editing: PhoneFavorite?
     @State private var original: PhoneFavorite?
-    @State private var defaultLevel: ReasoningEffort?
     @State private var lastManual: ReasoningEffort = .medium
     @State private var cursor: ModelSelection?
     @State private var quickHeight: CGFloat = 330
@@ -958,12 +974,6 @@ struct ModelPickerView: View {
             page = .quick
         }
         .task(id: conversation.modelProfile) { await workspace.loadModelOptions(for: conversation.modelProfile) }
-        .task(id: conversation.favoritesKey + ":" + (options?.model ?? "")) {
-            defaultLevel = nil
-            guard let id = options?.model, let client = workspace.roster?.backendClient else { return }
-            let value = try? await client.defaultEffort(profile: conversation.modelProfile, model: id)
-            if !Task.isCancelled { defaultLevel = value }
-        }
     }
     private var macQuick: some View {
         ScrollView {
@@ -1003,7 +1013,10 @@ struct ModelPickerView: View {
                     macLevels
                 }
                 Divider()
-                Button { apply(nil) } label: {
+                Button {
+                    guard let resetSettings, let route = resetSettings.model else { return }
+                    apply(route, reset: resetSettings)
+                } label: {
                     HStack(spacing: 10) {
                         Image(systemName: "arrow.counterclockwise").font(.title3)
                         VStack(alignment: .leading, spacing: 3) {
@@ -1015,7 +1028,7 @@ struct ModelPickerView: View {
                         }
                         Spacer()
                     }.contentShape(Rectangle())
-                }.disabled(conversation.model == nil && conversation.reasoningEffort == nil)
+                }.disabled(resetSettings == nil)
                     .accessibilityIdentifier("modelPicker.reset")
             }
             .buttonStyle(.plain).padding(17)
@@ -1032,12 +1045,15 @@ struct ModelPickerView: View {
             return .handled
         }
     }
-    private func apply(_ route: ModelSelection?, favorite: PhoneFavorite? = nil) {
+    private func apply(_ route: ModelSelection, favorite: PhoneFavorite? = nil, reset: RunSettings? = nil) {
         guard conversation.modelConfirmation == nil else { return }
-        if let route, options?.offers(route) != true { return }
+        guard options?.offers(route) == true else { return }
         conversation.pickModel(route)
         if let favorite { conversation.pickEffort(favorite.effort) }
-        else { conversation.pickEffort(route == nil ? nil : current.effort(conversation.reasoningEffort)) }
+        else if let reset {
+            conversation.pickEffort(reset.effort)
+            if let level = reset.effort { lastManual = level }
+        } else { conversation.pickEffort(current.effort(conversation.reasoningEffort)) }
         workspace.rememberModelChoice(route, effort: conversation.reasoningEffort, profile: conversation.modelProfile)
         if favorite != nil { onDone() } else { page = .quick }
     }
@@ -1336,9 +1352,19 @@ struct ModelPickerView: View {
                         row(
                             title: defaultTitle,
                             subtitle: defaultModelName,
-                            isSelected: conversation.model == nil && (!Device.isPhone || conversation.reasoningEffort == nil)
+                            isSelected: resetSettings != nil && conversation.model == resetSettings?.model && conversation.reasoningEffort == defaultLevel,
+                            isDisabled: resetSettings == nil
                         ) {
-                            select(nil)
+                            guard let resetSettings, let route = resetSettings.model else { return }
+                            #if os(iOS)
+                            if let phonePicker {
+                                phonePicker.select(route, in: conversation, workspace: workspace,
+                                                   favorite: PhoneFavorite(model: route, effort: resetSettings.effort))
+                                return
+                            }
+                            #endif
+                            conversation.pickEffort(resetSettings.effort)
+                            select(route)
                         }
                     }
                 }
