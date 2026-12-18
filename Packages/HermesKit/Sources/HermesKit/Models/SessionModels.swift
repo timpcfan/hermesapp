@@ -534,6 +534,16 @@ public struct SessionTranscript: Sendable {
         return incomingID < heldID
     }
 
+    /// Whether a fetched transcript page must be dropped because newer rows landed while it was
+    /// in flight (either during the network fetch or while folding off the main thread). Dropping
+    /// a stale page prevents an older snapshot ending at a tool result from rolling back a
+    /// completed reply into a mid-turn "Thinking…".
+    public func isStale(rowsChangedSinceFetch: Bool, heldNewest: SessionMessage?, heldSessionID: String?) -> Bool {
+        guard rowsChangedSinceFetch else { return false }
+        if let heldSessionID, heldSessionID != sessionID { return false }
+        return isBehind(heldNewest)
+    }
+
     /// Whether the reply a notification announced (sent at `sentAt`) is in these rows: the newest
     /// is Hermes's, stored no earlier than 15 s before the notice went out (Hermes stamps a row as
     /// it stores it, and notifies as the turn ends). Without a send time: any reply newer than the

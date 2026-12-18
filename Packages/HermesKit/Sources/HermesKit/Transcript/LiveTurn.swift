@@ -27,6 +27,8 @@ public struct LiveTurn: Sendable, Equatable {
     /// The steps still running when it ended unheard (`settleUnheard`): the calls and helpers a
     /// Reload may find cut off (`AssistantTurn.settledAfterLoss`).
     public private(set) var cutOff: Set<String> = []
+    /// An explicit empty replacement (`.finalText("")`) cleared the in-flight answer.
+    public private(set) var answerRetracted = false
 
     /// The steps with their rewrites related, as `snapshot` draws them.
     private let relatedSteps = RelatedSteps()
@@ -105,6 +107,7 @@ public struct LiveTurn: Sendable, Equatable {
 
         case .textDelta(let delta):
             pendingText += delta
+            if !delta.isEmpty { answerRetracted = false }
             status = nil
             isCompacting = false
 
@@ -186,6 +189,7 @@ public struct LiveTurn: Sendable, Equatable {
 
         case .finalText(let text):
             pendingText = text
+            answerRetracted = text.isEmpty
 
         case .sessionChanged(let id):
             sessionID = id
@@ -503,6 +507,7 @@ public struct LiveTurn: Sendable, Equatable {
         turn.audio += media.audio
         turn.attachments += ReplyAttachment.parse(media.text)
         pendingText = ""
+        answerRetracted = false
         approval = nil
         status = nil
         for index in turn.steps.indices {
@@ -544,6 +549,7 @@ public struct LiveTurn: Sendable, Equatable {
     private mutating func flushNarration() {
         let text = pendingText.trimmingCharacters(in: .whitespacesAndNewlines)
         pendingText = ""
+        answerRetracted = false
         appendNarration(text)
     }
 
@@ -573,6 +579,7 @@ public struct LiveTurn: Sendable, Equatable {
             && lhs.persisted == rhs.persisted
             && lhs.endedUnheard == rhs.endedUnheard
             && lhs.cutOff == rhs.cutOff
+            && lhs.answerRetracted == rhs.answerRetracted
     }
 }
 

@@ -258,6 +258,11 @@ stored after the newest row from before the turn. Never by words, and never by b
   `session.resume` carries no `turn_started_at`, so a joined turn counts from the time of the
   last stored message or notice it answers (`LiveTurn.joinedStart`), never from when this device
   joined.
+- A live reply row never drops an already-readable streaming answer back to "Thinking…" on a
+  transient snapshot miss, outline fallback, or stale transcript page (`LiveReadingContinuity`,
+  `SessionTranscript.isStale`). Transitions into tool narration or new steps, shorter authoritative
+  corrections, explicit empty retractions, stops, failures, retries, new turns and session switches
+  always take effect immediately without carrying text across turns or chats.
 
 Mock: `--late-store 20` with "upgrade" in a Bot Chat (the turn behind this rule, with its review),
 `POST /api/mock/drop-sockets` and `POST /api/mock/restart-gateway` during it.

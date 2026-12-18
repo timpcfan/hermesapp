@@ -53,7 +53,11 @@ final class ConversationModel: Identifiable {
             return liveStorage
         }
         set {
-            withMutation(keyPath: \.live) { liveStorage = newValue }
+            withMutation(keyPath: \.live) {
+                liveStorage = newValue
+                liveVersion &+= 1
+                liveSnapshot = nil
+            }
             // Cleared outside a turn's finish (a refusal, a send given back): the next turn's
             // events held meanwhile never wait for a finish that won't come.
             if newValue == nil, nextTurn.isHolding, !isFinishing {
@@ -61,7 +65,6 @@ final class ConversationModel: Identifiable {
             }
             wordsRedraw?.cancel()
             wordsRedraw = nil
-            liveVersion &+= 1
             syncDerivedState()
         }
     }
@@ -70,6 +73,15 @@ final class ConversationModel: Identifiable {
     @ObservationIgnored private var wordsRedraw: Task<Void, Never>?
     @ObservationIgnored private var liveVersion = 0
     @ObservationIgnored private var liveSnapshot: (version: Int, row: AssistantTurn?)?
+    /// Keeps an already-readable streaming reply visible for the same turn if a live row's
+    /// snapshot is transiently unavailable or regresses to an empty working state (`docs/chat.md` §2).
+    @ObservationIgnored private var readingContinuity = LiveReadingContinuity()
+    @ObservationIgnored private var lastReadingAnomaly: (turnID: String, anomaly: LiveReadingContinuity.Anomaly)?
+
+    private func resetReadingContinuity() {
+        readingContinuity.reset()
+        lastReadingAnomaly = nil
+    }
 
     /// The live turn as drawn. Its snapshot cleans the whole streamed text and relates its edits:
     /// made at most once per change to the turn, when something reads it, rather than on each of
@@ -1480,7 +1492,7 @@ final class ConversationModel: Identifiable {
         // Not thinking before Hermes has the message (`delivery`).
         let mood: BotMood = working && deliveryNote == nil ? (live?.isUsingTool == true ? .working : .thinking) : .idle
         if mood != turnMood { turnMood = mood }
-        let replying = working && live?.turn.answer.isEmpty == false
+        let replying = working && live.map { !$0.pendingText.isEmpty || !$0.turn.answer.isEmpty } ?? false
         if replying != isReplying { isReplying = replying }
         if working, isResting { isResting = false }
         if working != isWorking {
@@ -1589,10 +1601,11 @@ final class ConversationModel: Identifiable {
             // What this device saw last shows at once; the gateway's copy is asked for meanwhile,
             // not once the kept one is on screen.
             let kept = opening ? await keptTranscript() : nil
-            async let shown: Void = opening ? showKept(kept) : ()
+            async let shown: Bool = opening ? showKept(kept) : false
             do {
+                var fetchGeneration = rowsGeneration
                 let page = try await fetchLatest(sessionID, holding: kept?.messages)
-                await shown
+                if await shown { fetchGeneration += 1 }
                 let transcript = try await latest(page, overKept: kept, id: sessionID)
                 LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
                 guard !Task.isCancelled else { return }
@@ -1600,7 +1613,7 @@ final class ConversationModel: Identifiable {
                     await showHistoryUnderTurn(transcript)
                     return
                 }
-                await applyLoaded(transcript)
+                await applyLoaded(transcript, startedAt: fetchGeneration)
                 LoadTrace.mark(stableKey, "applied \(items.count) items")
                 loadState = .loaded
                 settleOutbox()
@@ -1629,7 +1642,7 @@ final class ConversationModel: Identifiable {
             } catch is CancellationError {
             } catch {
                 // Offline or refused: the kept copy still goes up.
-                await shown
+                _ = await shown
                 guard !Task.isCancelled else { return }
                 if retriesQuietly(after: error) { return }
                 let isMissingSession: Bool = {
@@ -1676,6 +1689,7 @@ final class ConversationModel: Identifiable {
     /// Adopts the session's latest live id (after a compression rotation elsewhere).
     func adoptSessionID(_ id: String) {
         guard !isWorking, !isFinishing, id != sessionID else { return }
+        resetReadingContinuity()
         sessionID = id
     }
 
@@ -1748,7 +1762,12 @@ final class ConversationModel: Identifiable {
     /// `apply` for a transcript being opened: the rows are folded into turns and the newest
     /// replies' Markdown parsed off the main thread, so the main thread (and the push or window
     /// animating meanwhile) only takes the result.
-    private func applyLoaded(_ transcript: SessionTranscript) async {
+    private func applyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async {
+        if let fetchGeneration,
+           transcript.isStale(rowsChangedSinceFetch: fetchGeneration != rowsGeneration, heldNewest: rawMessages.last, heldSessionID: sessionID) {
+            ConnectionLog.logger.notice("chat: dropped stale transcript page before merge (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
+            return
+        }
         guard let merged = merge(transcript) else { return }
         var generation = rowsGeneration
         var rows = merged
@@ -1762,7 +1781,10 @@ final class ConversationModel: Identifiable {
         // page's newest rows still belong after them rather than waiting for the next load. A
         // page behind the rows now held is stale and must not roll them back.
         if generation != rowsGeneration {
-            guard !transcript.isBehind(rawMessages.last) else { return }
+            guard !transcript.isStale(rowsChangedSinceFetch: true, heldNewest: rawMessages.last, heldSessionID: sessionID) else {
+                ConnectionLog.logger.notice("chat: dropped stale transcript page after prepare (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
+                return
+            }
             guard let remerged = merge(transcript) else { return }
             rows = remerged
             generation = rowsGeneration
@@ -1955,9 +1977,10 @@ final class ConversationModel: Identifiable {
     private func lookAtStoredMidTurn(within limit: TimeInterval) async -> TurnRecovery.Look {
         guard let sessionID else { return .gone }
         do {
+            let fetchGeneration = rowsGeneration
             let page = try await fetchLatest(sessionID, within: limit)
             guard live == nil else { return .running }
-            await applyLoaded(page)
+            await applyLoaded(page, startedAt: fetchGeneration)
         } catch {
             return TurnRecovery.look(after: error)
         }
@@ -2039,6 +2062,7 @@ final class ConversationModel: Identifiable {
         midTurnWatch = nil
         midTurnRecovery?.cancel()
         animateRows {
+            resetReadingContinuity()
             let joined = LiveTurn.joining(items, sessionID: sessionID, startedAt: nil)
             if joined.rest.count != items.count { items = joined.rest }
             live = joined.live
@@ -2127,18 +2151,21 @@ final class ConversationModel: Identifiable {
     }
 
     /// The transcript this device saw last, while the gateway's copy is on its way. Also under a
-    /// message that went out before anything showed (`historyUnderTurn`).
-    private func showKept(_ cached: TranscriptCache.Entry?) async {
-        guard let cached else { return }
+    /// message that went out before anything showed (`historyUnderTurn`). Returns whether it
+    /// rebuilt `items`.
+    @discardableResult
+    private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool {
+        guard let cached else { return false }
         let messages = turnInFlight ? historyUnderTurn(cached.messages) : cached.messages
-        guard !messages.isEmpty else { return }
+        guard !messages.isEmpty else { return false }
         let built = await Self.prepare(messages, hasEarlier: cached.hasEarlier, hidesSilence: botName != nil)
         await preloadImages(for: built)
-        guard items.isEmpty, !isFinishing, !Task.isCancelled else { return }
+        guard items.isEmpty, !isFinishing, !Task.isCancelled else { return false }
         hasEarlierMessages = cached.hasEarlier
         rebuild(from: messages, built: built)
         loadState = .loaded
         LoadTrace.mark(stableKey, "showed cache (\(messages.count) rows\(turnInFlight ? ", under a turn" : ""))")
+        return true
     }
 
     /// A message of yours is on its way or being answered.
@@ -2731,6 +2758,7 @@ final class ConversationModel: Identifiable {
     private func waitForChat(_ item: QueuedFollowUp, hold: ChatHold?, holder: ChatHolder? = nil) {
         endDelivery()
         pendingUser = nil
+        resetReadingContinuity()
         live = nil
         isStopping = false
         // It was going: first in line, with its skills and mentions.
@@ -2764,6 +2792,7 @@ final class ConversationModel: Identifiable {
             // itself (retrying every few minutes only repeated the refusal).
             endDelivery()
             pendingUser = nil
+            resetReadingContinuity()
             live = nil
             isStopping = false
             var item = sentItem(text: text, images: images, files: files, note: .refused(refusal))
@@ -2824,6 +2853,7 @@ final class ConversationModel: Identifiable {
             animateRows {
                 pendingUser = nil
                 redirectedParts = []
+                resetReadingContinuity()
                 live = nil
             }
             if !isFetching { reload() }
@@ -3610,6 +3640,29 @@ final class ConversationModel: Identifiable {
         return row
     }
 
+    /// The turn `TurnRow` draws for a live row (`isLive == true`): reads `liveTurn` (keeping the
+    /// row subscribed to `\.live`) and protects an already-readable streaming answer for the same
+    /// turn against falling back to the body-less `liveOutline` or a stale empty working snapshot.
+    func displayedLiveTurn(for listed: AssistantTurn) -> AssistantTurn {
+        let current = liveTurn
+        let resolved = readingContinuity.resolve(
+            listed: listed,
+            liveTurn: current,
+            explicitlyCleared: liveStorage?.answerRetracted == true
+        )
+        if let anomaly = resolved.anomaly {
+            if lastReadingAnomaly?.turnID != listed.id || lastReadingAnomaly?.anomaly != anomaly {
+                lastReadingAnomaly = (listed.id, anomaly)
+                ConnectionLog.logger.notice(
+                    "chat: live answer continuity guard (\(anomaly.kind.rawValue, privacy: .public), prevLen=\(anomaly.previousAnswerLength, privacy: .public), inLen=\(anomaly.incomingAnswerLength, privacy: .public), prevSteps=\(anomaly.previousStepCount, privacy: .public), inSteps=\(anomaly.incomingStepCount, privacy: .public))"
+                )
+            }
+        } else if lastReadingAnomaly?.turnID == listed.id {
+            lastReadingAnomaly = nil
+        }
+        return resolved.turn
+    }
+
     /// What the turn whose row folds by `key` did to files (`docs/chat.md` §1): the running one's
     /// from its mirror, a stored one's from its steps. Once stored, the stored copy wins: it has
     /// each call's arguments and full result, which live events don't carry.
@@ -3936,6 +3989,7 @@ final class ConversationModel: Identifiable {
         // Still one turn on screen: its stored rows start where they did.
         if let baseline = turnBaseline { turnBaseline = (next.turn.id, baseline.newest, baseline.rows) }
         animateRows {
+            resetReadingContinuity()
             redirectedParts += [.assistant(part), .user(entry)]
             live = next
             for index in followUps.indices where followUps[index].turnID == current.turn.id {
@@ -4499,6 +4553,7 @@ final class ConversationModel: Identifiable {
             settleHeldTurn()
         }
         animateRows {
+            resetReadingContinuity()
             pendingUser = entry
             redirectedParts = []
             live = LiveTurn(id: "live-\(UUID().uuidString)", sessionID: sessionID)
@@ -4995,9 +5050,10 @@ final class ConversationModel: Identifiable {
     private func lookAtHeldTurn(within limit: TimeInterval) async -> TurnRecovery.Look {
         guard let sessionID else { return .gone }
         do {
+            let fetchGeneration = rowsGeneration
             let page = try await fetchLatest(sessionID, within: limit)
             guard heldOver != nil, live == nil else { return live == nil ? .stored : .running }
-            await applyLoaded(page)
+            await applyLoaded(page, startedAt: fetchGeneration)
         } catch {
             return TurnRecovery.look(after: error)
         }
@@ -5129,6 +5185,7 @@ final class ConversationModel: Identifiable {
         // `syncDerivedState()` (which recomputes `TurnFileEdits.paths`, `TurnChanges.of`, outline
         // and plan on every token).
         if isResting { isResting = false }
+        if !isReplying, liveStorage?.pendingText.isEmpty == false { isReplying = true }
         let status = connectionNote ?? liveStorage?.status
         if status != liveStatus { liveStatus = status }
         guard wordsRedraw == nil else { return }
@@ -5617,6 +5674,7 @@ final class ConversationModel: Identifiable {
     private func restoreDraft(text: String, images: [ImageAttachment], files: [FileAttachment], error: any Error) {
         endDelivery()
         pendingUser = nil
+        resetReadingContinuity()
         live = nil
         isStopping = false
         var heldID: UUID?
@@ -5855,6 +5913,7 @@ final class ConversationModel: Identifiable {
         botTurnDone?.resume()
         botTurnDone = nil
         // The chat is going: its browser is given back and closed (`docs/web.md` §6.5).
+        resetReadingContinuity()
         inspectorStore?.browserIfLoaded?.tearDown()
         // Nor does its turn excuse a slow Mac any longer (`docs/connecting-and-voice.md` §3).
         (workspace ?? roster?.workspace)?.ownTurnCutOff(self)
@@ -5901,7 +5960,8 @@ extension ConversationModel {
             defer { if fetchToken == token { fetchToken = nil } }
             // The kept copy goes up while the gateway's is asked for (`reload`).
             let kept = opening ? await keptTranscript() : nil
-            async let shown: Void = opening ? showKept(kept) : ()
+            var fetchGeneration = rowsGeneration
+            async let shown: Bool = opening ? showKept(kept) : false
             do {
                 let stored: String?
                 if !roster.isConnected, roster.bot(named: botName)?.canonicalSession == nil {
@@ -5909,7 +5969,7 @@ extension ConversationModel {
                     // had, else the kept copy's. Without either, the roster calls back once online.
                     stored = sessionID ?? kept?.sessionID
                     guard stored != nil else {
-                        await shown
+                        _ = await shown
                         return
                     }
                 } else {
@@ -5921,7 +5981,7 @@ extension ConversationModel {
                         sessionID = stored
                     }
                     let page = try await fetchLatest(stored, holding: kept?.messages)
-                    await shown
+                    if await shown { fetchGeneration += 1 }
                     let transcript = try await latest(page, overKept: kept, id: stored)
                     LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
                     guard !Task.isCancelled else { return }
@@ -5929,10 +5989,10 @@ extension ConversationModel {
                         await showHistoryUnderTurn(transcript)
                         return
                     }
-                    await applyLoaded(transcript)
+                    await applyLoaded(transcript, startedAt: fetchGeneration)
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                 }
-                await shown
+                _ = await shown
                 let bot = roster.bot(named: botName)
                 seenActivity = bot?.activitySession?.lastActive
                 seenChat = bot?.canonicalSession.map(BotChatMark.init)
@@ -5952,7 +6012,7 @@ extension ConversationModel {
             } catch is CancellationError {
             } catch {
                 // Offline: what the device kept stays up, and the roster reloads once it's back.
-                await shown
+                _ = await shown
                 guard !Task.isCancelled, connected || roster.isConnected else { return }
                 if retriesQuietly(after: error) { return }
                 if items.isEmpty {
@@ -6465,7 +6525,10 @@ extension ConversationModel {
             isBotTurnOpen = false
             isRemoteTurn = false
             turnGate = TurnSettleGate()
-            animateRows { live = nil }
+            animateRows {
+                resetReadingContinuity()
+                live = nil
+            }
         }
     }
 
@@ -6573,6 +6636,7 @@ extension ConversationModel {
         apply(.status(String(localized: "Compacting context…")))
         let result = try await roster.request("session.compress", ["session_id": .string(runtime)], timeout: .seconds(300))
         let headline = result["summary"]?["headline"]?.stringValue ?? String(localized: "Compacted the conversation.")
+        resetReadingContinuity()
         live = nil
         if let botName, let stored = sessionID, let transcript = try? await roster.transcript(storedSessionID: stored, profile: botName) {
             guard await apply(transcript) else { return }
@@ -7666,6 +7730,7 @@ extension ConversationModel {
         if !continuingStored { settleStoredTurn() }
         reopenHeldTurn()
         animateRows {
+            resetReadingContinuity()
             let joined = LiveTurn.joining(items, sessionID: sessionID, startedAt: startedAt)
             if joined.rest.count != items.count { items = joined.rest }
             live = joined.live
@@ -7901,12 +7966,32 @@ extension ConversationModel {
         }
         isRemoteTurn = false
         if live != nil || pendingUser != nil {
+            let surviving = live
+            let shownUser = shownPendingUser
+            let parts = redirectedParts
+            let receipts = turnReceipts
+            let baseline = turnBaseline
+            let shouldHold = surviving.map { !$0.snapshot.answer.isEmpty } ?? false
             endDelivery()
             animateRows {
+                if shouldHold, let surviving {
+                    let reply = surviving.heldTurn
+                    let shown = (shownUser.map { [TranscriptItem.user($0)] } ?? []) + parts + [.assistant(reply)]
+                    let after = baseline?.turnID == surviving.turn.id ? baseline?.newest : newestBefore
+                    let before = baseline?.turnID == surviving.turn.id ? baseline?.rows : nil
+                    heldOver = HeldTurn(shown: shown, after: after, before: before, persisted: surviving.persisted,
+                                         endUnheard: surviving.endedUnheard, cutOff: surviving.cutOff)
+                    heldReceipts = receipts
+                    turnReceipts = []
+                    items = TurnPlacement.place(shown, userRowID: surviving.persisted?.userRowID, after: after, in: items, messages: rawMessages) + heldReceipts
+                    needsReconcile = true
+                    ConnectionLog.logger.notice("chat: stuck turn settle preserved readable answer in heldOver (len=\(reply.answer.count, privacy: .public), steps=\(reply.steps.count, privacy: .public))")
+                }
                 pendingUser = nil
                 redirectedParts = []
                 live = nil
             }
+            if shouldHold { awaitStoredReply() }
         }
         finishingTurn = nil
         pendingRemoteTurn = nil

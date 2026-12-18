@@ -97,20 +97,21 @@ public enum GatewayTurnDecoder {
                 failed: !["completed", "complete", "ok", "success"].contains(status)
             )]
         case "message.complete":
-            let text = payload["text"]?.stringValue ?? payload["rendered"]?.stringValue ?? ""
+            let explicitText = payload["text"]?.stringValue ?? payload["rendered"]?.stringValue
+            let textEvent: [TurnEvent] = explicitText.map { [.finalText($0)] } ?? []
             let usage = decodeNested(TokenUsage.self, payload["usage"])
             // Where Hermes stored the turn, before its end: the chat finds its rows by these ids.
             let receipt: [TurnEvent] = PersistedTurn(payload["persisted_turn"]).map { [.persisted($0)] } ?? []
             let before: [TurnEvent] = receipt + (nonEmpty(payload["warning"]?.stringValue).map { [.warning($0)] } ?? [])
             switch payload["status"]?.stringValue {
             case "interrupted":
-                events = before + [.finalText(text), .cancelled]
+                events = before + textEvent + [.cancelled]
             case "error":
                 let message = nonEmpty(payload["error"]?.stringValue) ?? nonEmpty(payload["failure_reason"]?.stringValue)
                 let problem: [TurnEvent] = ProviderProblem.from(surface: payload["error_surface"]).map { [.providerProblem($0)] } ?? []
-                events = before + [.finalText(text)] + problem + [.failed(message)]
+                events = before + textEvent + problem + [.failed(message)]
             default:
-                events = before + [.finalText(text), .completed(output: text, usage: usage, runtime: nil)]
+                events = before + textEvent + [.completed(output: explicitText, usage: usage, runtime: nil)]
             }
         case "session.info":
             events = payload["running"]?.boolValue == false ? [.settled] : []

@@ -2103,7 +2103,7 @@ struct TranscriptView: View {
         }
 
         var body: some View {
-            let turn = isLive ? conversation.liveTurn ?? listed : listed
+            let turn = isLive ? conversation.displayedLiveTurn(for: listed) : listed
             // Every chat, a Bot's included, shows the header's live line from the moment the
             // message goes: no typing bubble, never an empty gap. Until Hermes has the message it
             // says so ("Waiting for MacBook Pro…"), then "Thinking…" (`docs/chat.md` §4, §4a).
