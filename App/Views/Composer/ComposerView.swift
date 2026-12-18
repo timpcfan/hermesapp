@@ -149,9 +149,7 @@ struct ComposerView: View {
         }
     }
 
-    var body: some View {
-        // Matched once per update: it walks every skill and command.
-        let sections = slashSections
+    private func composerContent(sections: [SlashMenu.Section]) -> some View {
         VStack(spacing: 8) {
             if !sections.isEmpty {
                 SlashMenu(
@@ -183,40 +181,7 @@ struct ComposerView: View {
         #if os(macOS)
         .modifier(QuoteCommentEditor(conversation: conversation, atSelection: false))
         #endif
-        // Separate stable presenter views keep each filter fixed so PhotosUI never reuses a
-        // stale configuration across photo and video picks.
-        .background {
-            ZStack {
-                Color.clear
-                    .allowsHitTesting(false)
-                    .photosPicker(
-                        isPresented: $showsPhotoPicker,
-                        selection: $photoSelection,
-                        maxSelectionCount: 4,
-                        matching: .images,
-                        preferredItemEncoding: .current
-                    )
-                Color.clear
-                    .allowsHitTesting(false)
-                    .photosPicker(
-                        isPresented: $showsVideoPicker,
-                        selection: $videoSelection,
-                        maxSelectionCount: 4,
-                        matching: .videos,
-                        preferredItemEncoding: .current
-                    )
-            }
-        }
-        .onChange(of: photoSelection) { _, items in
-            guard !items.isEmpty else { return }
-            photoSelection = []
-            Task { await attachPhotos(items) }
-        }
-        .onChange(of: videoSelection) { _, items in
-            guard !items.isEmpty else { return }
-            videoSelection = []
-            Task { await attachVideos(items) }
-        }
+        .background { libraryPickers }
         .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
             case .success(let urls):
@@ -240,6 +205,12 @@ struct ComposerView: View {
             .ignoresSafeArea()
         }
         #endif
+    }
+
+    var body: some View {
+        // Matched once per update: it walks every skill and command.
+        let sections = slashSections
+        composerContent(sections: sections)
         // The words land at the caret as they're heard, the newest lighter (`docs/voice.md` §5).
         .onChange(of: dictation.transcript) {
             guard dictation.isActive else { return }
@@ -1014,6 +985,41 @@ struct ComposerView: View {
     }
 
     // MARK: Files
+
+    private var libraryPickers: some View {
+        // Separate stable presenter views keep each filter fixed so PhotosUI never reuses a
+        // stale configuration across photo and video picks.
+        ZStack {
+            Color.clear
+                .allowsHitTesting(false)
+                .photosPicker(
+                    isPresented: $showsPhotoPicker,
+                    selection: $photoSelection,
+                    maxSelectionCount: 4,
+                    matching: .images,
+                    preferredItemEncoding: .current
+                )
+            Color.clear
+                .allowsHitTesting(false)
+                .photosPicker(
+                    isPresented: $showsVideoPicker,
+                    selection: $videoSelection,
+                    maxSelectionCount: 4,
+                    matching: .videos,
+                    preferredItemEncoding: .current
+                )
+        }
+        .onChange(of: photoSelection) { _, items in
+            guard !items.isEmpty else { return }
+            photoSelection = []
+            Task { await attachPhotos(items) }
+        }
+        .onChange(of: videoSelection) { _, items in
+            guard !items.isEmpty else { return }
+            videoSelection = []
+            Task { await attachVideos(items) }
+        }
+    }
 
     private func attachPhotos(_ items: [PhotosPickerItem]) async {
         let targetConversation = conversation
