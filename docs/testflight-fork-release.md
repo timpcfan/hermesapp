@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-18: 版本 `1.0`，构建号 `2612181542`，commit `f63da54ff878d58f970469b343bb0cc5d9bbb7ec`，Delivery `5b7d255f-113a-4db6-8c6f-d67f675b8797`（将默认应用图标换成黑底米色派蒙）
+
 - 2026-12-18: 版本 `1.0`，构建号 `2612181517`，commit `3e2d475b615a2257339dfe2c5bb614ea143e1c5f`，Delivery `e6133e57-4c4d-45ab-b85e-6b9f39ab5a28`（Choose videos from Photos or Files, preview and trim a clip locally before sending.）
 
 - 2026-12-18: 版本 `1.0`，构建号 `2612181351`，commit `206ac4d02a5e2da30d3ea1e35883a1566a8d2234`，Delivery `d3c19bd1-244c-4f70-8a43-d4c1edf514d9`（常规更新）
