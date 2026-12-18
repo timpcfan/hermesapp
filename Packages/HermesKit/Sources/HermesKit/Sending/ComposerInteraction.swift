@@ -4,15 +4,39 @@ public enum ComposerEscape {
     public enum Action: Equatable, Sendable {
         case dismissQuery
         case leaveCommand
+        case dismissPromptSuggestion
         case none
     }
 
     /// Escape closes the open slash menu first; otherwise it leaves command mode, keeping the
-    /// argument in the field.
-    public static func action(hasQuery: Bool, hasCommand: Bool) -> Action {
+    /// argument in the field; otherwise it hides an active prompt-history suggestion until the
+    /// input changes.
+    public static func action(hasQuery: Bool, hasCommand: Bool, hasPromptSuggestion: Bool = false) -> Action {
         if hasQuery { return .dismissQuery }
         if hasCommand { return .leaveCommand }
+        if hasPromptSuggestion { return .dismissPromptSuggestion }
         return .none
+    }
+}
+
+/// Mac keyboard acceptance gate for inline prompt-history completion (`docs/composer.md` §5).
+/// Only bare Right Arrow or bare End accepts a visible suggestion, never while an input method
+/// is composing marked text or when modifier keys are held.
+public enum PromptHistoryKeyGate {
+    public enum Trigger: Equatable, Sendable {
+        case rightArrow
+        case endKey
+        case other
+    }
+
+    public static func accepts(
+        trigger: Trigger,
+        hasSuggestion: Bool,
+        hasMarkedText: Bool,
+        hasModifierKeys: Bool
+    ) -> Bool {
+        guard hasSuggestion, !hasMarkedText, !hasModifierKeys else { return false }
+        return trigger == .rightArrow || trigger == .endKey
     }
 }
 
