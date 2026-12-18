@@ -5,10 +5,15 @@ import Foundation
 public struct RunSettings: Equatable, Sendable {
     public var model: ModelSelection?
     public var effort: ReasoningEffort?
+    /// Whether `effort` is known: Hermes reports a level (or an explicit Auto) in its session info.
+    /// A report that leaves `reasoning_effort` out is unknown, never Auto, so it must not send an
+    /// implicit reset (or make an inherited default look like a pick to write).
+    public var effortKnown: Bool
 
-    public init(model: ModelSelection? = nil, effort: ReasoningEffort? = nil) {
+    public init(model: ModelSelection? = nil, effort: ReasoningEffort? = nil, effortKnown: Bool = true) {
         self.model = model
         self.effort = effort
+        self.effortKnown = effortKnown
     }
 }
 

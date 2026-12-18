@@ -140,6 +140,43 @@ struct ModelSwitchCallTests {
             return
         }
         #expect(payload["confirm"]?.stringValue == "tok-9")
+        #expect(payload["reasoning"] == nil)
+    }
+
+    @Test func autoReasoningSendsItsExplicitNullEffort() async throws {
+        let sent = Sent()
+        let call = ModelSwitchCall(profile: nil) { method, params in
+            if method == "session.resume" {
+                return .object([
+                    "session_id": .string("local-x"), "revision": .number(1),
+                    "execution_generation": .number(0),
+                ])
+            }
+            await sent.add(.mutate(
+                operation: params["operation"]?.stringValue ?? "",
+                payload: jsonObject(params["payload"]),
+                revision: params["expected_revision"]?.truncatedIntValue ?? -1,
+                generation: params["expected_generation"]?.truncatedIntValue ?? -1,
+                requestID: params["request_id"]?.stringValue ?? ""
+            ))
+            return .object([
+                "session_id": .string("local-x"), "revision": .number(2),
+                "execution_generation": .number(1), "operation": .string("reasoning"),
+                "model": .string("auto/minimax-m4"), "provider": .string("magpie"),
+                "effort": .null,
+            ])
+        }
+        let result = try await call.pickEffort(sessionID: "local-x", effort: nil)
+        #expect(result == .applied(deferred: false))
+        let calls = await sent.calls
+        guard case .mutate(let operation, let payload, _, _, _) = calls.last else {
+            Issue.record("no mutate sent")
+            return
+        }
+        #expect(operation == "reasoning")
+        // Auto is the operation's explicit null: omitting `effort` would be invalid, not Auto.
+        #expect(payload["effort"] == .null)
+        #expect(payload["model"] == nil)
     }
 
     @Test func aLostRaceIsSentAgainWithTheFreshFences() async throws {

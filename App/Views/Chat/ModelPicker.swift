@@ -317,13 +317,13 @@ private extension ConversationModel {
         if let favorite, !favorite.available(in: chat.modelOptions) { return }
         chat.pickModel(selection)
         if let favorite {
-            chat.reasoningEffort = favorite.effort
+            chat.pickEffort(favorite.effort)
             if let effort = favorite.effort { lastLevel = effort }
         } else if selection == nil {
             lastLevel = .medium
-            chat.reasoningEffort = nil
+            chat.pickEffort(nil)
         } else {
-            chat.reasoningEffort = chat.phonePickerModel.effort(chat.reasoningEffort)
+            chat.pickEffort(chat.phonePickerModel.effort(chat.reasoningEffort))
         }
         workspace.rememberModelChoice(selection, effort: chat.reasoningEffort, profile: chat.modelProfile)
         quick = false
@@ -735,7 +735,7 @@ private struct PhoneReasoningControls: View {
         Binding(get: { conversation.reasoningEffort == nil }, set: { enabled in
             guard !model.levels.isEmpty else { return }
             if let level = model.effort(conversation.reasoningEffort) { picker.lastLevel = level }
-            conversation.reasoningEffort = enabled ? nil : model.effort(picker.lastLevel)
+            conversation.pickEffort(enabled ? nil : model.effort(picker.lastLevel))
         })
     }
 
@@ -748,7 +748,7 @@ private struct PhoneReasoningControls: View {
             guard conversation.reasoningEffort != nil, !levels.isEmpty else { return }
             let step = min(max(Int(value.rounded()), 0), levels.count - 1)
             picker.lastLevel = levels[step]
-            conversation.reasoningEffort = levels[step]
+            conversation.pickEffort(levels[step])
         })
     }
 
@@ -1066,14 +1066,14 @@ struct ModelPickerView: View {
                     macRow(title: String(localized: "Auto"), subtitle: nil,
                            isSelected: conversation.reasoningEffort == nil,
                            isDisabled: !support.isSupported) {
-                        conversation.reasoningEffort = nil
+                        conversation.pickEffort(nil)
                     }
                     Divider().padding(.vertical, 4)
                     ForEach(ReasoningEffort.allCases) { level in
                         macRow(title: ReasoningNames.title(for: level), subtitle: nil,
                                isSelected: conversation.reasoningEffort == level,
                                isDisabled: !support.isSupported || (level == .off && !support.canDisable)) {
-                            conversation.reasoningEffort = level
+                            conversation.pickEffort(level)
                         }
                     }
                 }
@@ -1360,7 +1360,7 @@ private struct ReasoningSheetBar: View {
     private var auto: Binding<Bool> {
         Binding(
             get: { conversation.reasoningEffort == nil },
-            set: { on in conversation.reasoningEffort = on ? nil : lastLevel }
+            set: { on in conversation.pickEffort(on ? nil : lastLevel) }
         )
     }
 
@@ -1374,7 +1374,7 @@ private struct ReasoningSheetBar: View {
                 if position == 0, !support.canDisable { position = 1 }
                 let level = Self.levels[position]
                 lastLevel = level
-                conversation.reasoningEffort = level
+                conversation.pickEffort(level)
             }
         )
     }

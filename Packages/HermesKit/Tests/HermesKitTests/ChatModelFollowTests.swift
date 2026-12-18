@@ -154,4 +154,152 @@ struct ChatModelFollowTests {
         follow.sent(nil)
         #expect(follow.reported(report(opus), current: nil, options: options) == opus)
     }
+
+    // MARK: - Model and reasoning effort as a pair (scheme A, live session info)
+
+    private func live(_ selection: ModelSelection, effort: ChatModelFollow.Effort?) -> ChatModelFollow.Report {
+        .init(model: selection.model, provider: selection.provider, effort: effort)
+    }
+
+    private func settings(_ selection: ModelSelection?, effort: ReasoningEffort?,
+                          known: Bool = true) -> RunSettings {
+        RunSettings(model: selection, effort: effort, effortKnown: known)
+    }
+
+    @Test("Another device changed the level on the same model: the chat takes it")
+    func sameModelEffort() {
+        var follow = ChatModelFollow()
+        follow.sent(sonnet, effort: .level(.low))
+        let current = settings(sonnet, effort: .low)
+        #expect(follow.observed(live(sonnet, effort: .level(.low)), current: current, options: options).adopted == nil)
+        let observed = follow.observed(live(sonnet, effort: .level(.high)), current: current, options: options)
+        #expect(observed.adopted == settings(sonnet, effort: .high))
+        #expect(observed.baseline == settings(sonnet, effort: .high))
+        #expect(follow.baseline == settings(sonnet, effort: .high))
+    }
+
+    @Test("A live report takes the model, provider and level as one pair, Auto included")
+    func pairAdoption() {
+        var follow = ChatModelFollow()
+        // The chat opens on this device's preferred model and effort; the session runs another pair.
+        let current = settings(sonnet, effort: .high)
+        let auto = follow.observed(live(opus, effort: .auto), current: current, options: options)
+        #expect(auto.adopted == settings(opus, effort: nil))
+        #expect(auto.baseline == settings(opus, effort: nil))
+        // Switching back to a level is the same kind of news as a model move.
+        follow.sent(settings: settings(opus, effort: nil))
+        let high = follow.observed(live(opus, effort: .level(.high)),
+                                   current: settings(opus, effort: nil), options: options)
+        #expect(high.adopted == settings(opus, effort: .high))
+    }
+
+    @Test("An open chat adopts the live baseline without the report changing anything to write")
+    func openBaseline() {
+        var follow = ChatModelFollow()
+        let current = settings(sonnet, effort: .medium)
+        let observed = follow.observed(live(opus, effort: .level(.high)), current: current, options: options)
+        #expect(observed.adopted == settings(opus, effort: .high))
+        #expect(observed.baseline == settings(opus, effort: .high))
+        // The same report on reconnect is no longer news, but still names the server baseline.
+        let reconnect = follow.observed(live(opus, effort: .level(.high)),
+                                        current: settings(opus, effort: .high), options: options)
+        #expect(reconnect.adopted == nil)
+        #expect(reconnect.baseline == settings(opus, effort: .high))
+        // A reconnect after the session was reclaimed still compares against that baseline.
+        follow = ChatModelFollow()
+        let reopened = follow.observed(live(opus, effort: .level(.high)), current: current, options: options)
+        #expect(reopened.baseline == settings(opus, effort: .high))
+    }
+
+    @Test("A level picked on this device protects its unsent pair while the remote baseline advances")
+    func protectEffortOnlyPick() {
+        var follow = ChatModelFollow()
+        follow.sent(sonnet, effort: .level(.low))
+        // The person changes only the level here, Auto included; the model stays as it was.
+        follow.picked()
+        let local = settings(sonnet, effort: nil)
+        let remote = follow.observed(live(opus, effort: .level(.high)), current: local, options: options)
+        #expect(remote.adopted == nil)
+        #expect(remote.baseline == settings(opus, effort: .high))
+        #expect(follow.baseline == settings(opus, effort: .high))
+        // The same model from another device with a changed level is protected too.
+        let sameModel = follow.observed(live(sonnet, effort: .level(.high)), current: local, options: options)
+        #expect(sameModel.adopted == nil)
+        #expect(sameModel.baseline == settings(sonnet, effort: .high))
+        // Sending the local pair clears the protection: later remote reports are news again.
+        follow.sent(settings: local)
+        let afterSend = follow.observed(live(opus, effort: .level(.high)), current: local, options: options)
+        #expect(afterSend.adopted == settings(opus, effort: .high))
+    }
+
+    @Test("An old report without reasoning_effort is unknown: it neither resets Auto nor clears a level")
+    func missingEffortIsUnknown() {
+        var follow = ChatModelFollow()
+        follow.sent(sonnet, effort: .level(.high))
+        let missing = ChatModelFollow.Report(model: sonnet.model, provider: sonnet.provider, effort: nil)
+        let current = settings(sonnet, effort: nil)
+        let observed = follow.observed(missing, current: current, options: options)
+        #expect(observed.adopted == nil)
+        #expect(observed.baseline == settings(sonnet, effort: nil, known: false))
+        #expect(follow.baseline?.effortKnown == false)
+        // A model-only report with no level keeps the chat's level and still fills in the model.
+        let moved = follow.observed(.init(model: opus.model, provider: opus.provider),
+                                    current: settings(sonnet, effort: .high), options: options)
+        #expect(moved.adopted == settings(opus, effort: .high))
+        #expect(moved.baseline?.effortKnown == false)
+    }
+
+    @Test("A report's effort field distinguishes explicit Auto from an absent one")
+    func effortInfoParsing() {
+        func report(_ json: String) -> ChatModelFollow.Report? {
+            ChatModelFollow.Report(info: JSONValue.parse(json)!)
+        }
+        #expect(report(#"{"model":"m","provider":"p","reasoning_effort":"high"}"#)?.effort == .level(.high))
+        #expect(report(#"{"model":"m","provider":"p","reasoning_effort":"none"}"#)?.effort == .level(.off))
+        #expect(report(#"{"model":"m","provider":"p","reasoning_effort":""}"#)?.effort == .auto)
+        #expect(report(#"{"model":"m","provider":"p","reasoning_effort":null}"#)?.effort == .auto)
+        #expect(report(#"{"model":"m","provider":"p"}"#)?.effort == nil)
+        #expect(report(#"{"model":"m","provider":"p","reasoning_effort":"unrecognized"}"#)?.effort == nil)
+        #expect(report(#"{"provider":"p","reasoning_effort":"high"}"#) == nil)
+        #expect(report(#"{"model":"  ","provider":"p"}"#) == nil)
+    }
+
+    @Test("A resumed runtime that reports the same model and a new level adopts it")
+    func reconnectAdoptsLevel() {
+        var follow = ChatModelFollow()
+        follow.sent(opus, effort: .level(.low))
+        let observed = follow.observed(live(opus, effort: .level(.max)),
+                                       current: settings(opus, effort: .low), options: options)
+        #expect(observed.adopted == settings(opus, effort: .max))
+        #expect(observed.baseline == settings(opus, effort: .max))
+    }
+
+    @Test("A fallback report does not overwrite the live baseline")
+    func fallbackKeepsBaseline() {
+        var follow = ChatModelFollow()
+        follow.sent(opus, effort: .level(.high))
+        follow.fellBack(to: ModelSwitch.Model(name: gpt.model, provider: gpt.provider))
+        let fallback = follow.observed(live(gpt, effort: .auto),
+                                       current: settings(opus, effort: .high), options: options)
+        #expect(fallback.adopted == nil)
+        #expect(fallback.baseline == nil)
+        #expect(follow.baseline == settings(opus, effort: .high))
+        let restored = follow.observed(live(opus, effort: .level(.high)),
+                                       current: settings(opus, effort: .high), options: options)
+        #expect(restored.adopted == nil)
+        #expect(restored.baseline == settings(opus, effort: .high))
+    }
+
+    @Test("A report while a turn runs names the baseline but adopts nothing")
+    func runningBaseline() {
+        var follow = ChatModelFollow()
+        let current = settings(sonnet, effort: .low)
+        let running = follow.observed(live(opus, effort: .level(.high)), current: current,
+                                      options: options, turnRunning: true)
+        #expect(running.adopted == nil)
+        #expect(running.baseline == settings(opus, effort: .high))
+        // Once the turn ends the same report is news.
+        let settled = follow.observed(live(opus, effort: .level(.high)), current: current, options: options)
+        #expect(settled.adopted == settings(opus, effort: .high))
+    }
 }

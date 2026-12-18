@@ -17,6 +17,11 @@ import Foundation
 /// A model pick carries the chat's level, level changed or not: Hermes re-reads the level from the
 /// new model's own config as it swaps the model, so one set on its own would be gone the moment
 /// the pick landed.
+///
+/// Auto is a level too: when the session is known to run an explicit level and the chat wants Auto
+/// (nil), the level is reset explicitly (`session.mutate` `reasoning` with `effort: null`). An
+/// unknown level (a report without `reasoning_effort`) is never treated as Auto and never triggers
+/// that reset.
 public enum RunSettingsApply {
     /// The runtime a resume gave back, and the settings Hermes reports for it.
     public struct Reattach: Equatable, Sendable {
@@ -94,7 +99,15 @@ public enum RunSettingsApply {
         // No pick from this device (the chat runs the gateway's default) is nothing to set: the
         // default is not a model name, and picking it back is not a switch.
         var modelApplied = wanted.model == nil || wanted.model == effective.model
-        var effortApplied = wanted.effort == effective.effort
+        /// Whether the effort the session runs is the one the chat wants. Wanted Auto (nil) against
+        /// an unknown baseline is unknown, not a reset to send: missing effort stays untouched.
+        func effortSettled() -> Bool {
+            if let wantedEffort = wanted.effort {
+                return effective.effortKnown && effective.effort == wantedEffort
+            }
+            return !effective.effortKnown || effective.effort == nil
+        }
+        var effortApplied = effortSettled()
         // The model needs no further set this send: it took, the person kept it, or Hermes
         // refused it after the resume a send gets.
         var modelSettled = false
@@ -128,7 +141,7 @@ public enum RunSettingsApply {
             if let updated = resumed.wanted { wanted = updated }
             effective = resumed.applied ?? RunSettings()
             modelApplied = wanted.model == nil || wanted.model == effective.model
-            effortApplied = wanted.effort == effective.effort
+            effortApplied = effortSettled()
             return true
         }
 
@@ -152,6 +165,7 @@ public enum RunSettingsApply {
             // the session ran before it says nothing about now: it runs the level that rode
             // along, or with Auto the new model's own.
             effective.effort = wanted.effort
+            effective.effortKnown = true
             effortApplied = true
         }
 
@@ -192,19 +206,31 @@ public enum RunSettingsApply {
                     modelSettled = true
                 }
             }
-            if !effortApplied, let effort = wanted.effort {
-                let answer: ConfigSetAnswer
-                if let mutate {
-                    // A level on its own is the `reasoning` operation; a level picked with a
-                    // model rode in that pick's payload already (`modelTook` clears the set).
-                    answer = await mutate(runtime, nil, effort, false)
-                } else {
-                    answer = await setConfig(set, "reasoning", effort.rawValue)
-                }
-                if case .sessionNotFound = answer, try await resume() { return true }
-                if case .applied = answer {
-                    effortApplied = true
-                    effective.effort = effort
+            if !effortApplied {
+                // A named level always goes. Auto is a reset only when the session is known to run
+                // another level and the authority's `reasoning` payload can null it; an unknown
+                // baseline (no `reasoning_effort` reported) is never reset implicitly.
+                let reset = wanted.effort == nil && effective.effortKnown && effective.effort != nil
+                if wanted.effort != nil || (reset && mutate != nil) {
+                    let answer: ConfigSetAnswer
+                    if let mutate {
+                        // A level on its own is the `reasoning` operation; a nil effort is the
+                        // operation's explicit null back to Auto (`gateway/session_mutation_policy.py`).
+                        // A level picked with a model rode in that pick's payload already
+                        // (`modelTook` clears the set).
+                        answer = await mutate(runtime, nil, wanted.effort, false)
+                    } else if let effort = wanted.effort {
+                        answer = await setConfig(set, "reasoning", effort.rawValue)
+                    } else {
+                        // The old config write has no reset; nothing to send.
+                        answer = .failed(message: "")
+                    }
+                    if case .sessionNotFound = answer, try await resume() { return true }
+                    if case .applied = answer {
+                        effortApplied = true
+                        effective.effort = wanted.effort
+                        effective.effortKnown = true
+                    }
                 }
             }
             return false

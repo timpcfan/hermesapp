@@ -2966,10 +2966,10 @@ final class ConversationModel: Identifiable {
             guard hasArgument else { draft = "/reasoning "; return }
             let wanted = argument!.lowercased()
             if let level = ReasoningEffort(rawValue: wanted) ?? ReasoningEffort.allCases.first(where: { ReasoningNames.title(for: $0).lowercased() == wanted }) ?? (wanted == "off" ? .off : nil) {
-                reasoningEffort = level
+                pickEffort(level)
                 appendLocal(.command(CommandEntry(name: name, argument: argument, outcome: .note(String(localized: "Reasoning set to \(ReasoningNames.title(for: level))")))))
             } else if wanted == "auto" {
-                reasoningEffort = nil
+                pickEffort(nil)
                 appendLocal(.command(CommandEntry(name: name, argument: argument, outcome: .note(String(localized: "Reasoning set to Auto")))))
             }
             return
@@ -4615,7 +4615,7 @@ final class ConversationModel: Identifiable {
         // The same body each time: Hermes dedupes on the key and the body together.
         let runModel = model
         let runEffort = reasoningEffort
-        modelFollow.sent(runModel)
+        modelFollow.sent(runModel, effort: ChatModelFollow.Effort(runEffort))
         var attempt = 0
         var remembered = false
         // A POST that may have reached Hermes (in flight, or its answer lost): Stop can't give the
@@ -6065,12 +6065,14 @@ extension ConversationModel {
             attachedSubscriptionID = snapshot["subscription_id"]?.stringValue
             if runtime != runtimeSessionID {
                 replayCursor = ReplayCursor()
-                // The session runs on the model Hermes reports: it's set again only if the chat's differs.
-                appliedRunSettings = Self.reportedModel(snapshot["info"]).map { RunSettings(model: $0, effort: nil) }
+                // The session runs on what Hermes reports for its runtime: `sessionReported`
+                // below takes the model and level as its baseline, so a pick made here is set
+                // again only where it differs.
+                appliedRunSettings = nil
             }
             runtimeSessionID = runtime
             if !isBotChat { roster.attach(self) }
-            // A model picked for this chat on another device is the one its next message uses.
+            // A model or level picked for this chat on another device is the one its next message uses.
             sessionReported(snapshot["info"])
             // Attached on this socket now: the app's browser registers on it too (`docs/web.md` §6.2).
             inspectorIfLoaded?.browserIfLoaded?.chatReattached(runtime: runtime)
@@ -6705,7 +6707,7 @@ extension ConversationModel {
         runtimeSessionID = runtime
         replayCursor = ReplayCursor()
         appliedRunSettings = RunSettings(model: model, effort: reasoningEffort)
-        modelFollow.sent(model)
+        modelFollow.sent(model, effort: ChatModelFollow.Effort(reasoningEffort))
         roster.attach(self)
         sessionID = stored
         // Another profile's new chat keeps its row under that profile (`docs/inbox.md` §9), so
@@ -6720,6 +6722,14 @@ extension ConversationModel {
         if let workspace { inspectorStore?.restore(chatKey: row.stableID, workspaceID: workspace.id) }
         if let info = LiveWorkspace(info: created["info"]) { liveWorkspace = info }
         sessionReported(created["info"])
+        // `session.create` applied the model and level it was given; an older gateway's info
+        // leaves the level out, so keep the requested one as the baseline rather than treating it
+        // as unknown and sending it again (or resetting it) on the first message.
+        if appliedRunSettings?.effortKnown == false {
+            appliedRunSettings?.effort = reasoningEffort
+            appliedRunSettings?.effortKnown = true
+            if let appliedRunSettings { recordModelSent(appliedRunSettings) }
+        }
         apply(.sessionChanged(stored))
         workspace?.adopt(self, session: row)
         return runtime
@@ -6735,7 +6745,7 @@ extension ConversationModel {
         guard wanted != appliedRunSettings else {
             // The turn goes with what the session already has, the gateway's default included, so a
             // pick made here is settled and the chat follows other devices again.
-            modelFollow.sent(appliedRunSettings?.model)
+            recordModelSent(appliedRunSettings)
             return runtime
         }
         // A gateway with the session authority refuses `config.set model`
@@ -6814,8 +6824,27 @@ extension ConversationModel {
             // A confirmed switch took: the chip shows the pick this message runs on.
             self.model = outcome.applied?.model
         }
-        modelFollow.sent(outcome.applied?.model)
+        recordModelSent(outcome.applied)
+        // A level that didn't take is left for the next send, still an unsent local choice:
+        // protect it from remote reports until then.
+        if !outcome.effortApplied, wanted.effort != outcome.applied?.effort {
+            modelFollow.picked()
+        }
         return outcome.runtime
+    }
+
+    /// Records what this device just set on the live session for the chat's follow state, with the
+    /// level's known/unknown state so an older gateway's missing level stays unknown.
+    private func recordModelSent(_ settings: RunSettings?) {
+        guard let settings else {
+            modelFollow.sent(nil)
+            return
+        }
+        if settings.effortKnown {
+            modelFollow.sent(settings.model, effort: ChatModelFollow.Effort(settings.effort))
+        } else {
+            modelFollow.sent(settings.model)
+        }
     }
 
     /// Hermes held the switch back: the message waits here until the person answers, and ends with
@@ -6852,9 +6881,9 @@ extension ConversationModel {
     private func reattachForRunSettings() async throws -> RunSettingsApply.Reattach {
         runtimeSessionID = nil
         let runtime = try await ensureRuntime()
-        // `appliedRunSettings` is read here, after the resume: attaching set it from the model
-        // Hermes reports for the runtime it gave back, so `RunSettingsApply` sees what the new
-        // runtime really runs and sets the chat's pick again where it differs.
+        // `appliedRunSettings` is read here, after the resume: attaching set it from the model and
+        // level Hermes reports for the runtime it gave back, so `RunSettingsApply` sees what the
+        // new runtime really runs and sets the chat's pick again where it differs.
         // Opening the resumed session may also have taken another device's pick (`ChatModelFollow`):
         // what the chat wants now is what goes on the new runtime.
         return RunSettingsApply.Reattach(
@@ -6870,32 +6899,38 @@ extension ConversationModel {
         modelFollow.picked()
     }
 
+    /// The person picked the chat's reasoning level on this device (Auto is nil). Like a model
+    /// pick, it wins over another device's report until this device's next send, and an effort-only
+    /// pick (Auto included) is protected the same way as a model pick.
+    func pickEffort(_ effort: ReasoningEffort?) {
+        reasoningEffort = effort
+        modelFollow.picked()
+    }
+
     /// The chat's row in the chat list named its model (`HermesSession.model`).
     func sessionRowReported(model reported: String?) {
         guard !isBotChat, let reported else { return }
-        follow(ChatModelFollow.Report(model: reported, source: .row))
-    }
-
-    /// The socket's session info (`session.resume`, `session.create`, `session.info`) named the
-    /// session's model and provider.
-    private func sessionReported(_ info: JSONValue?) {
-        guard !isBotChat, let reported = info?["model"]?.stringValue else { return }
-        follow(ChatModelFollow.Report(model: reported, provider: info?["provider"]?.stringValue),
-               running: info?["running"]?.boolValue == true)
-    }
-
-    /// Takes the reported model when another device picked it; silently, as the title shows it.
-    private func follow(_ report: ChatModelFollow.Report, running: Bool = false) {
-        guard let adopted = modelFollow.reported(report, current: model, options: modelOptions,
-                                                 turnRunning: running || isWorking) else { return }
+        guard let adopted = modelFollow.reported(ChatModelFollow.Report(model: reported, source: .row),
+                                                 current: model, options: modelOptions) else { return }
         model = adopted
     }
 
-    /// The model and provider a session's info names, as the chat would send them.
-    private static func reportedModel(_ info: JSONValue?) -> ModelSelection? {
-        guard let model = info?["model"]?.stringValue, !model.isEmpty,
-              let provider = info?["provider"]?.stringValue, !provider.isEmpty else { return nil }
-        return ModelSelection(provider: provider, model: model)
+    /// The socket's session info (`session.resume`, `session.create`, `session.info`) named the
+    /// session's model, provider and level. The session is authoritative for ordinary gateway
+    /// chats: adopt the model/provider and level as a pair when no unsent local pick protects them,
+    /// while always tracking the server's baseline for the actual send.
+    private func sessionReported(_ info: JSONValue?) {
+        guard !isBotChat, let info, let report = ChatModelFollow.Report(info: info) else { return }
+        let current = RunSettings(model: model, effort: reasoningEffort)
+        let observation = modelFollow.observed(
+            report, current: current, options: modelOptions,
+            turnRunning: info["running"]?.boolValue == true || isWorking
+        )
+        if let baseline = observation.baseline { appliedRunSettings = baseline }
+        if let adopted = observation.adopted {
+            model = adopted.model
+            reasoningEffort = adopted.effort
+        }
     }
 
     /// The person confirmed the model Hermes asked about: the message that asked goes on it, once

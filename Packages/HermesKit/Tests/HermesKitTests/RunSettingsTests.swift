@@ -698,4 +698,82 @@ struct RunSettingsTests {
         #expect(RunSettingsApply.switchValue(gpt, effort: .off) == "openai/gpt-5 --provider openrouter --reasoning none")
         #expect(RunSettingsApply.switchValue(gpt, effort: .max) == "openai/gpt-5 --provider openrouter --reasoning max")
     }
+
+    // MARK: - Auto resets explicitly; a missing level is unknown
+
+    @Test func autoOnTheSameModelResetsTheLevelWithAnExplicitNull() async throws {
+        let events = Events()
+        let outcome = try await RunSettingsApply.run(
+            wanted: RunSettings(model: sonnet, effort: nil),
+            applied: RunSettings(model: sonnet, effort: .high),
+            runtime: "runtime-1",
+            set: { _, _, _ in
+                Issue.record("a level reset must use session.mutate on the authority")
+                return .object(["applied": .bool(true)])
+            },
+            reattach: {
+                await events.add(.reattach)
+                return .init(runtime: "runtime-2", applied: nil)
+            },
+            confirm: { _, _ in .keepCurrentModel },
+            mutate: { runtime, model, effort, _ in
+                await events.add(.mutate(runtime: runtime, model: model?.model, effort: effort?.rawValue))
+                return .applied(deferred: false)
+            }
+        )
+        // The level is nil (Auto) and the baseline now knows that: the explicit reset was sent.
+        #expect(outcome.effortApplied)
+        #expect(outcome.modelApplied)
+        #expect(outcome.applied == RunSettings(model: sonnet, effort: nil))
+        #expect(await events.events == [.mutate(runtime: "runtime-1", model: nil, effort: nil)])
+    }
+
+    @Test func anUnknownLevelNeverTriggersAnImplicitReset() async throws {
+        let events = Events()
+        let outcome = try await RunSettingsApply.run(
+            wanted: RunSettings(model: sonnet, effort: nil),
+            applied: RunSettings(model: sonnet, effort: nil, effortKnown: false),
+            runtime: "runtime-1",
+            set: { runtime, key, value in
+                await events.add(.set(runtime: runtime, key: key, value: value))
+                return .object(["applied": .bool(true)])
+            },
+            reattach: {
+                await events.add(.reattach)
+                return .init(runtime: "runtime-2", applied: nil)
+            },
+            confirm: { _, _ in .keepCurrentModel },
+            mutate: { runtime, model, effort, _ in
+                await events.add(.mutate(runtime: runtime, model: model?.model, effort: effort?.rawValue))
+                return .applied(deferred: false)
+            }
+        )
+        // A report without reasoning_effort is unknown, not Auto: nothing goes, no effort:null reset.
+        #expect(outcome.effortApplied)
+        #expect(outcome.modelApplied)
+        #expect(outcome.applied?.effortKnown == false)
+        #expect(await events.events.isEmpty)
+    }
+
+    @Test func aNamedLevelOnAnUnknownBaselineIsStillSent() async throws {
+        let events = Events()
+        let outcome = try await RunSettingsApply.run(
+            wanted: RunSettings(model: sonnet, effort: .high),
+            applied: RunSettings(model: sonnet, effort: nil, effortKnown: false),
+            runtime: "runtime-1",
+            set: { _, _, _ in
+                Issue.record("a level pick must use session.mutate on the authority")
+                return .object(["applied": .bool(true)])
+            },
+            reattach: { .init(runtime: "runtime-2", applied: nil) },
+            confirm: { _, _ in .keepCurrentModel },
+            mutate: { runtime, model, effort, _ in
+                await events.add(.mutate(runtime: runtime, model: model?.model, effort: effort?.rawValue))
+                return .applied(deferred: false)
+            }
+        )
+        #expect(outcome.effortApplied)
+        #expect(outcome.applied == RunSettings(model: sonnet, effort: .high))
+        #expect(await events.events == [.mutate(runtime: "runtime-1", model: nil, effort: "high")])
+    }
 }
