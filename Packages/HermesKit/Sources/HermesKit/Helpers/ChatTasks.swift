@@ -44,6 +44,15 @@ public struct ChatTaskActivity: Equatable, Sendable {
     public var failures: Int { helpers.count { $0.state == .failed } + processes.count { $0.state == .failed } }
     public var nextExpiry: Date? { (helpers + processes).compactMap(\.expiry).min() }
 
+    /// Acknowledge only failures shown when the person tapped Clear.
+    public mutating func clearFailures(_ targets: Set<Target>, tracker: inout ProcessTracker) {
+        helpers.removeAll { $0.state == .failed && targets.contains($0.id) }
+        for entry in processes where entry.state == .failed && targets.contains(entry.id) {
+            if case .process(let id) = entry.id { tracker.markSeen(id) }
+        }
+        processes.removeAll { $0.state == .failed && targets.contains($0.id) }
+    }
+
     public mutating func expire(at now: Date) {
         helpers.removeAll { $0.expiry.map { $0 <= now } ?? false }
         processes.removeAll { $0.expiry.map { $0 <= now } ?? false }

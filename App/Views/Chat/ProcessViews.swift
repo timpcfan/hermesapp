@@ -276,7 +276,26 @@ struct ChatTaskList: View {
 
     @ViewBuilder private func group(_ title: String, entries: [ChatTaskActivity.Entry]) -> some View {
         if !entries.isEmpty {
-            TaskSectionTitle(title: title)
+            HStack(spacing: 0) {
+                TaskSectionTitle(title: title)
+                Spacer()
+                if entries.first?.state == .failed {
+                    Button {
+                        conversation.clearTaskFailures(Set(entries.map(\.id)))
+                        if conversation.taskActivity.isEmpty { dismiss() }
+                    } label: {
+                        Text(chatTaskString("Clear"))
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(Color.accentColor)
+                            .padding(.horizontal, 14)
+                            .frame(minWidth: 44, minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(chatTaskString("Clear failure alerts"))
+                    .accessibilityIdentifier("chatTasks.clearFailures")
+                }
+            }
             ForEach(entries) { entry in
                 switch entry.id {
                 case .helper(let teamID, let id):

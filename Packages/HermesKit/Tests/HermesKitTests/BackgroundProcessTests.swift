@@ -173,6 +173,21 @@ struct ProcessTrackerTests {
         #expect(process?.stateLabel(now: now) == "Running · 3 min")
     }
 
+    @Test func clearOnlyDisplayedFailuresKeepsHistoryAndNewAlerts() {
+        var tracker = ProcessTracker()
+        let bad = row("bad", "make", status: "exited", exit: 1, reason: "exited")
+        let fresh = row("new", "make", status: "exited", exit: 1, reason: "exited")
+        tracker.apply(list: [bad, fresh, row("live", "make")], now: now)
+        var activity = ChatTaskActivity()
+        activity.updateProcesses(tracker.processes, now: now)
+        #expect(activity.failures == 2)
+        activity.clearFailures([.process("bad")], tracker: &tracker)
+        activity.updateProcesses(tracker.processes, now: now)
+        #expect(activity.failures == 1 && activity.runningProcesses == 1)
+        #expect(tracker["bad"]?.state == .failed && tracker["bad"]?.seenFailure == true)
+        #expect(tracker["new"]?.seenFailure == false)
+    }
+
     @Test func exitsComeOnlyFromTheList() {
         var tracker = ProcessTracker()
         tracker.apply(list: [row("proc_ok", "make release"), row("proc_bad", "hermes -p engineer chat -q hi"),

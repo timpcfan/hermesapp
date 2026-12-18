@@ -75,6 +75,20 @@ struct ChatTasksTests {
         #expect(activity.isEmpty)
     }
 
+    @Test func clearHelperAlertPreservesWaitingAndRunningMembers() {
+        var tracker = HelperTracker()
+        tracker.apply(type: "subagent.complete", payload: event("h", status: "timeout"))
+        tracker.apply(type: "subagent.start", payload: event("live"))
+        tracker.apply(type: "subagent.spawn_requested", payload: event("queued"))
+        var activity = ChatTaskActivity()
+        var processes = ProcessTracker()
+        activity.updateHelpers(from: HelperTracker(), to: tracker)
+        #expect(activity.failures == 1)
+        activity.clearFailures([.helper(team: "a", id: "h")], tracker: &processes)
+        activity.updateHelpers(from: tracker, to: tracker)
+        #expect(activity.failures == 0 && activity.runningHelpers == 1 && activity.waiting == 1)
+    }
+
     @Test func failuresWaitForTheirOwnDetailAndDoNotReplaceRunningCounts() {
         var tracker = HelperTracker()
         tracker.apply(type: "subagent.complete", payload: event("h", status: "timeout"))

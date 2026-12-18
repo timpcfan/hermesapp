@@ -3467,6 +3467,13 @@ final class ConversationModel: Identifiable {
         }
     }
 
+    func clearTaskFailures(_ targets: Set<ChatTaskActivity.Target>) {
+        var activity = taskActivity
+        activity.clearFailures(targets, tracker: &processTracker)
+        publishTaskActivity(activity)
+        publishProcesses(force: true)
+    }
+
     func markHelperSeen(_ id: String, in team: String) {
         var activity = taskActivity
         activity.viewedHelper(id, in: team)
