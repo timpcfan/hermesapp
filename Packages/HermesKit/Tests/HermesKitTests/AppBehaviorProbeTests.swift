@@ -323,6 +323,8 @@ struct AppBehaviorProbeTests {
         enum LaunchTrace { static func mark(_ title: String) {} }
 
         final class WorkspaceProbe {
+            struct History { func clear() {} }
+            let promptHistory = History()
             enum Connection: Equatable {
                 case idle
                 case connecting
@@ -1106,6 +1108,7 @@ struct AppBehaviorProbeTests {
         }
 
         final class RosterProbe {
+            var promptHistoryEpoch: UInt64 = 0
             enum State: Equatable {
                 case idle
                 case connecting
