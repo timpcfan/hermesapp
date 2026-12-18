@@ -91,6 +91,13 @@ struct ComposerModelChip: View {
         #endif
         return conversation.reasoningEffort
     }
+    private var chipTitle: String {
+        #if os(macOS)
+        if support.isSupported { return model.name + " · " + phoneEffortTitle(effort) }
+        #endif
+        return model.name
+    }
+
     private var signal: ReasoningSignal {
         ReasoningSignal(effort: effort, supported: support.isSupported)
     }
@@ -106,7 +113,7 @@ struct ComposerModelChip: View {
             isPresented = true
         } label: {
             ChipLabel(
-                title: layout == .full ? model.name : nil,
+                title: layout == .full ? chipTitle : nil,
                 // A model that doesn't reason shows no bars beside its name; with the name gone
                 // while a turn runs, the bars stay, unlit, so the chip is never an empty capsule.
                 icon: support.isSupported || layout == .iconOnly ? AnyView(reasoningIcon) : nil,
@@ -194,7 +201,6 @@ extension ConversationModel {
     }
 }
 
-#if os(iOS)
 /// A session row may name only the model. Don't guess a provider for a shortcut when
 /// two providers list that id.
 private struct PhonePickerModel {
@@ -290,6 +296,7 @@ private extension ConversationModel {
     var useProfileDefaults: String { "Restore Defaults" }
 }
 
+#if os(iOS)
 /// Both presentations share the last manual level and the same selection path. The chat
 /// still owns the pick, including confirmation and rollback at send time.
 @Observable private final class PhoneModelPicker {
@@ -717,12 +724,6 @@ private struct PhoneFavoritesManager: View {
     }
 }
 
-private extension PhoneFavorite {
-    func subtitle(_ options: ModelOptions?) -> String {
-        levels(in: options).isEmpty ? "No reasoning" : phoneEffortTitle(effort)
-    }
-}
-
 /// The same native controls in the popover and at the foot of the searchable sheet.
 private struct PhoneReasoningControls: View {
     let conversation: ConversationModel
@@ -805,20 +806,27 @@ private struct PhoneReasoningControls: View {
     }
 }
 
-private func phoneEffortTitle(_ effort: ReasoningEffort?, available: Bool = true) -> String {
-    guard available else { return pickerText("Not supported") }
-    switch effort {
-    case nil: return pickerText("Auto")
-    case .off: return "Off"
-    case .minimal: return pickerText("Minimal")
-    case .low: return pickerText("Low")
-    case .medium: return pickerText("Medium")
-    case .high: return pickerText("High")
-    case .xhigh: return pickerText("Extra High")
-    case .max: return pickerText("Max")
+#endif
+
+private extension PhoneFavorite {
+    func subtitle(_ options: ModelOptions?) -> String {
+        levels(in: options).isEmpty ? "No reasoning" : phoneEffortTitle(effort)
     }
 }
-#endif
+
+private func phoneEffortTitle(_ effort: ReasoningEffort?, available: Bool = true) -> String {
+    guard available else { return ("Not supported") }
+    switch effort {
+    case nil: return ("Auto")
+    case .off: return "Off"
+    case .minimal: return ("Minimal")
+    case .low: return ("Low")
+    case .medium: return ("Medium")
+    case .high: return ("High")
+    case .xhigh: return ("Extra High")
+    case .max: return ("Max")
+    }
+}
 
 private func pickerText(_ value: String.LocalizationValue) -> String {
     if Device.isPhone {
@@ -898,35 +906,300 @@ struct ModelPickerView: View {
     }
 
     #if os(macOS)
-    /// The Mac's compact popover (`screens/mac/sheets.elyx` `macModelPicker`): the models on the
-    /// left, the reasoning ladder on the right (`docs/composer.md` §1).
+    private enum MacPage { case quick, search, favorites, edit }
+    private enum MacFocus: Hashable { case quick, search }
+    @FocusState private var focus: MacFocus?
+    @State private var page = MacPage.quick
+    @State private var items: [PhoneFavorite] = []
+    @State private var key = ""
+    @State private var editing: PhoneFavorite?
+    @State private var original: PhoneFavorite?
+    @State private var defaultLevel: ReasoningEffort?
+    @State private var lastManual: ReasoningEffort = .medium
+    @State private var cursor: ModelSelection?
+    @State private var quickHeight: CGFloat = 330
+    private var current: PhonePickerModel { conversation.phonePickerModel }
+    private var routes: [ModelSelection] {
+        providers.flatMap { provider in
+            provider.models.compactMap { id in
+                provider.isUnavailable(id) ? nil : ModelSelection(provider: provider.slug, model: id)
+            }
+        }
+    }
+    private func openSearch(_ text: String = "") {
+        query = text
+        page = .search
+        cursor = nil
+    }
+    private func back() {
+        switch page {
+        case .quick: onDone()
+        case .edit: page = .favorites
+        case .favorites, .search:
+            items = PhoneFavorite.load(key)
+            page = .quick
+        }
+    }
     private var macBody: some View {
-        HStack(spacing: 0) {
-            macModelList
-            Divider()
-            reasoningColumn
+        Group {
+            switch page {
+            case .quick: macQuick
+            case .search: macModelList
+            case .favorites: macManager
+            case .edit: if let editing { macEditor(editing) }
+            }
+        }
+        .frame(width: 410)
+        .environment(\.locale, Locale(identifier: "en"))
+        .onExitCommand(perform: back)
+        .onChange(of: conversation.favoritesKey, initial: true) { _, next in
+            key = next
+            items = PhoneFavorite.load(next)
+            page = .quick
+        }
+        .task(id: conversation.modelProfile) { await workspace.loadModelOptions(for: conversation.modelProfile) }
+        .task(id: conversation.favoritesKey + ":" + (options?.model ?? "")) {
+            defaultLevel = nil
+            guard let id = options?.model, let client = workspace.roster?.backendClient else { return }
+            let value = try? await client.defaultEffort(profile: conversation.modelProfile, model: id)
+            if !Task.isCancelled { defaultLevel = value }
+        }
+    }
+    private var macQuick: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Button { openSearch() } label: {
+                    HStack(spacing: 11) {
+                        Image(systemName: "sparkle").font(.title).foregroundStyle(.orange)
+                            .frame(width: 38, height: 38).background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(conversation.chipModel.name).font(.system(size: 16, weight: .semibold))
+                            if let route = current.route { Text(route).foregroundStyle(.secondary).font(.callout) }
+                        }.lineLimit(1).truncationMode(.middle)
+                        Spacer()
+                        Text("/").padding(.horizontal, 6).background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 4))
+                        Image(systemName: "chevron.up.chevron.down").foregroundStyle(.secondary)
+                    }.contentShape(Rectangle())
+                }.accessibilityIdentifier("modelPicker.current")
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("Quick Pick").fontWeight(.semibold)
+                        Spacer()
+                        Button { page = .favorites } label: { Image(systemName: "ellipsis").frame(width: 30, height: 22).contentShape(Rectangle()) }
+                            .help("Manage Favorites").accessibilityIdentifier("modelPicker.favorites")
+                    }
+                    if items.isEmpty {
+                        Button { page = .favorites } label: {
+                            Label("Add Favorites", systemImage: "plus").frame(maxWidth: .infinity).padding(8).background(Theme.controlFill, in: Capsule())
+                        }
+                    } else {
+                        FlowLayout(spacing: 7) {
+                            ForEach(items, id: \.self) { item in macCapsule(item) }
+                        }.frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
+                if !current.levels.isEmpty {
+                    Divider()
+                    macLevels
+                }
+                Divider()
+                Button { apply(nil) } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.counterclockwise").font(.title3)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Restore Defaults")
+                            if let id = options?.model ?? defaultModelName {
+                                Text(ModelNames.display(id) + (defaultLevel.map { " · " + phoneEffortTitle($0) } ?? ""))
+                                    .font(.callout).foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }.contentShape(Rectangle())
+                }.disabled(conversation.model == nil && conversation.reasoningEffort == nil)
+                    .accessibilityIdentifier("modelPicker.reset")
+            }
+            .buttonStyle(.plain).padding(17)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height.rounded(.up) } action: { quickHeight = $0 }
+        }
+        .frame(height: min(quickHeight, 480))
+        .focusable().focusEffectDisabled().focused($focus, equals: .quick)
+        .onAppear { focus = .quick }
+        .onKeyPress(phases: .down) { key in
+            guard key.modifiers.intersection([.command, .option, .control]).isEmpty,
+                  let first = key.characters.unicodeScalars.first,
+                  CharacterSet.alphanumerics.contains(first) || key.characters == "/" else { return .ignored }
+            openSearch(key.characters == "/" ? "" : key.characters)
+            return .handled
+        }
+    }
+    private func apply(_ route: ModelSelection?, favorite: PhoneFavorite? = nil) {
+        guard conversation.modelConfirmation == nil else { return }
+        if let route, options?.offers(route) != true { return }
+        conversation.pickModel(route)
+        if let favorite { conversation.pickEffort(favorite.effort) }
+        else { conversation.pickEffort(route == nil ? nil : current.effort(conversation.reasoningEffort)) }
+        workspace.rememberModelChoice(route, effort: conversation.reasoningEffort, profile: conversation.modelProfile)
+        if favorite != nil { onDone() } else { page = .quick }
+    }
+    private func macCapsule(_ item: PhoneFavorite) -> some View {
+        let available = item.available(in: options)
+        let selected = available && current.selection == item.model && conversation.reasoningEffort == item.effort
+        return Button { apply(item.model, favorite: item) } label: {
+            HStack(spacing: 5) {
+                Text(ModelNames.display(item.model.model)).fontWeight(.medium).truncationMode(.middle)
+                Text("· " + (available ? item.subtitle(options) : "Unavailable"))
+                    .foregroundStyle(selected ? Color.accentColor : Theme.secondaryText).layoutPriority(1)
+            }.font(.system(size: 12)).lineLimit(1).padding(.horizontal, 11).padding(.vertical, 7)
+                .background(selected ? Color.accentColor.opacity(0.13) : Theme.controlFill, in: Capsule())
+                .overlay { if selected { Capsule().strokeBorder(Color.accentColor) } }
+                .contentShape(Capsule())
+        }.disabled(!available).help(PhonePickerModel.route(item.model))
+            .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+    private var macLevels: some View {
+        let effort = current.effort(conversation.reasoningEffort)
+        return VStack(spacing: 9) {
+            HStack {
+                Text("Reasoning effort").fontWeight(.semibold)
+                Text(phoneEffortTitle(effort)).foregroundStyle(.secondary)
+                Spacer()
+                Toggle("Auto", isOn: Binding(get: { effort == nil }, set: { enabled in
+                    if let effort { lastManual = effort }
+                    conversation.pickEffort(enabled ? nil : current.effort(lastManual))
+                })).toggleStyle(.switch).controlSize(.small).accessibilityIdentifier("modelPicker.auto")
+            }
+            HStack(spacing: 2) {
+                ForEach(current.levels) { level in
+                    Button {
+                        lastManual = level
+                        conversation.pickEffort(level)
+                    } label: {
+                        Text(phoneEffortTitle(level)).font(.system(size: 12, weight: level == effort ? .semibold : .regular))
+                            .lineLimit(1).fixedSize().padding(.horizontal, 3).frame(maxWidth: .infinity, minHeight: 26)
+                            .background(level == effort ? Theme.rowSelected : .clear, in: RoundedRectangle(cornerRadius: 7))
+                            .foregroundStyle(level == effort ? Color.accentColor : Theme.primaryText).contentShape(Rectangle())
+                    }.accessibilityAddTraits(level == effort ? .isSelected : [])
+                }
+            }.padding(3).background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 9))
         }
     }
 
+    private func startEditing(_ item: PhoneFavorite?) {
+        original = item
+        if let item { editing = item }
+        else if let model = current.selection ?? routes.first {
+            editing = PhoneFavorite(model: model, effort: current.effort(conversation.reasoningEffort))
+        } else { return }
+        page = .edit
+    }
+    private var macManager: some View {
+        VStack(spacing: 12) {
+            HStack {
+                Button("Cancel", action: back)
+                Spacer()
+                Text("Favorites").fontWeight(.semibold)
+                Spacer()
+                Button("Done") {
+                    guard conversation.favoritesKey == key else { return }
+                    PhoneFavorite.save(items, key: key)
+                    page = .quick
+                }.keyboardShortcut(.defaultAction).accessibilityIdentifier("favorites.done")
+            }
+            ScrollView {
+                VStack(spacing: 9) {
+                    ForEach(Array(items.enumerated()), id: \.element) { index, item in
+                        HStack {
+                            Button { startEditing(item) } label: {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(ModelNames.display(item.model.model)).lineLimit(1).truncationMode(.middle)
+                                    Text(item.available(in: options) ? item.subtitle(options) : "Unavailable").font(.caption).foregroundStyle(.secondary)
+                                }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            }.buttonStyle(.plain).help(PhonePickerModel.route(item.model))
+                            Button("Move Up", systemImage: "arrow.up") { items.swapAt(index, index - 1) }.disabled(index == 0)
+                            Button("Move Down", systemImage: "arrow.down") { items.swapAt(index, index + 1) }.disabled(index + 1 == items.count)
+                            Button("Remove Favorite", systemImage: "minus.circle") { items.removeAll { $0 == item } }
+                        }.labelStyle(.iconOnly)
+                    }
+                }
+            }.frame(height: CGFloat(min(6, max(1, items.count))) * 46)
+            Divider()
+            Button("Add Favorite", systemImage: "plus") { startEditing(nil) }
+                .disabled(routes.isEmpty).accessibilityIdentifier("favorites.add")
+        }.padding(16)
+    }
+    private func macEditor(_ item: PhoneFavorite) -> some View {
+        let duplicate = item != original && items.contains(item)
+        let levels = item.levels(in: options)
+        return VStack(alignment: .leading, spacing: 16) {
+            Text(original == nil ? "Add Favorite" : "Edit Favorite").font(.headline)
+            Picker("Model", selection: Binding(get: { item.model }, set: { route in
+                var next = PhoneFavorite(model: route, effort: item.effort)
+                if !next.available(in: options) { next.effort = nil }
+                editing = next
+            })) {
+                if !routes.contains(item.model) { Text("Unavailable").tag(item.model) }
+                ForEach(routes, id: \.self) { route in Text(PhonePickerModel.route(route)).tag(route) }
+            }
+            if !levels.isEmpty {
+                Picker("Reasoning effort", selection: Binding(get: { item.effort }, set: {
+                    editing = PhoneFavorite(model: item.model, effort: $0)
+                })) {
+                    Text("Auto").tag(nil as ReasoningEffort?)
+                    ForEach(levels) { Text(phoneEffortTitle($0)).tag(Optional($0)) }
+                    if let effort = item.effort, !levels.contains(effort) { Text("Unavailable").tag(Optional(effort)).disabled(true) }
+                }
+            } else if item.effort != nil { Button("Clear Effort") { editing?.effort = nil } }
+            HStack {
+                if duplicate { Text("Already in Favorites").foregroundStyle(.secondary) }
+                Spacer()
+                Button("Cancel", action: back)
+                Button("Save") {
+                    if let original, let index = items.firstIndex(of: original) { items[index] = item }
+                    else { items.append(item) }
+                    page = .favorites
+                }.disabled(duplicate || !item.available(in: options))
+                    .keyboardShortcut(.defaultAction).accessibilityIdentifier("favorites.save")
+            }
+        }.padding(18)
+    }
+    private var matches: [ModelSelection] {
+        providers.flatMap { provider in
+            visibleModels(for: provider).compactMap { id in
+                provider.isUnavailable(id) ? nil : ModelSelection(provider: provider.slug, model: id)
+            }
+        }
+    }
+    private func moveCursor(_ delta: Int) {
+        let list = matches
+        guard !list.isEmpty else { return }
+        let index = cursor.flatMap { list.firstIndex(of: $0) } ?? 0
+        cursor = list[(index + delta + list.count) % list.count]
+    }
     /// Search, then the models with their provider and price.
     private var macModelList: some View {
         VStack(spacing: 0) {
             HStack(spacing: 6) {
+                Button("Back", systemImage: "chevron.left", action: back).labelStyle(.iconOnly).buttonStyle(.plain)
                 Image(systemName: "magnifyingglass")
                     .foregroundStyle(Theme.tertiaryText)
                 TextField("Search models", text: $query)
                     .textFieldStyle(.plain)
+                    .focused($focus, equals: .search)
+                    .onAppear { focus = .search; cursor = matches.first }
+                    .onChange(of: matches) { _, list in cursor = list.first }
+                    .onSubmit { if let pick = cursor ?? matches.first { apply(pick) } }
+                    .onKeyPress(.downArrow) { moveCursor(1); return .handled }
+                    .onKeyPress(.upArrow) { moveCursor(-1); return .handled }
             }
             .font(.callout)
             .padding(.horizontal, 10)
             .frame(height: 30)
             .background(Theme.controlFill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             .padding(8)
+            ScrollViewReader { proxy in
             ScrollView {
                 VStack(spacing: 2) {
-                    macRow(title: defaultTitle, subtitle: defaultModelName, isSelected: conversation.model == nil) {
-                        select(nil)
-                    }
+                    if !query.isEmpty && matches.isEmpty { Text("No available matches").foregroundStyle(.secondary).padding() }
                     ForEach(providers) { provider in
                         let models = visibleModels(for: provider)
                         if !models.isEmpty {
@@ -936,11 +1209,13 @@ struct ModelPickerView: View {
                                     title: ModelNames.display(model),
                                     model: model,
                                     subtitle: [provider.name, provider.isCurrent && model == options?.model ? String(localized: "Default") : nil, provider.pricing?[model].flatMap(shortPrice)].compactMap { $0 }.joined(separator: " · "),
-                                    isSelected: conversation.model == ModelSelection(provider: provider.slug, model: model),
+                                    isSelected: current.selection == ModelSelection(provider: provider.slug, model: model),
                                     isDisabled: provider.isUnavailable(model)
                                 ) {
-                                    select(ModelSelection(provider: provider.slug, model: model))
+                                    apply(ModelSelection(provider: provider.slug, model: model))
                                 }
+                                .id(ModelSelection(provider: provider.slug, model: model))
+                                .background(cursor == ModelSelection(provider: provider.slug, model: model) ? Theme.controlFill : .clear, in: RoundedRectangle(cornerRadius: 6))
                             }
                             if query.isEmpty && provider.models.count > models.count {
                                 Button("Show all \(provider.models.count)") { expandedProviders.insert(provider.slug) }
@@ -976,6 +1251,8 @@ struct ModelPickerView: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 6)
             }
+            .onChange(of: cursor) { _, target in if let target { proxy.scrollTo(target) } }
+            }
             Divider()
             HStack {
                 Text(providers.isEmpty ? String(localized: "No other models on this gateway") : String(localized: "\(providers.reduce(0) { $0 + $1.models.count }) models"))
@@ -999,7 +1276,7 @@ struct ModelPickerView: View {
             .padding(.horizontal, 12)
             .frame(height: 30)
         }
-        .frame(width: 320, height: 380)
+        .frame(height: 380)
     }
 
     /// One row of the popover's model column. `model` is the id the gateway sends with
@@ -1048,47 +1325,6 @@ struct ModelPickerView: View {
         if pricing.free == true { return String(localized: "Free") }
         guard let input = pricing.input, let output = pricing.output else { return nil }
         return "\(input) / \(output)"
-    }
-
-    /// The popover's second column (`docs/composer.md` §1): Auto and the ladder, one level at a
-    /// time. A level picked here leaves the popover open; a model picked on the left closes it.
-    private var reasoningColumn: some View {
-        let support = conversation.chipReasoningSupport
-        return VStack(alignment: .leading, spacing: 0) {
-            Text("Reasoning")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(Theme.secondaryText)
-                .padding(.horizontal, 10)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
-            ScrollView {
-                VStack(spacing: 2) {
-                    macRow(title: String(localized: "Auto"), subtitle: nil,
-                           isSelected: conversation.reasoningEffort == nil,
-                           isDisabled: !support.isSupported) {
-                        conversation.pickEffort(nil)
-                    }
-                    Divider().padding(.vertical, 4)
-                    ForEach(ReasoningEffort.allCases) { level in
-                        macRow(title: ReasoningNames.title(for: level), subtitle: nil,
-                               isSelected: conversation.reasoningEffort == level,
-                               isDisabled: !support.isSupported || (level == .off && !support.canDisable)) {
-                            conversation.pickEffort(level)
-                        }
-                    }
-                }
-                .padding(.horizontal, 6)
-                .padding(.bottom, 6)
-            }
-            if let note = reasoningNote(support) {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(Theme.secondaryText)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-            }
-        }
-        .frame(width: 168, height: 380)
     }
     #endif
 
@@ -1233,6 +1469,13 @@ struct ModelPickerView: View {
     }
 
     private func visibleModels(for provider: ModelProvider) -> [String] {
+        #if os(macOS)
+        return provider.models.filter { id in
+            query.isEmpty || provider.name.localizedCaseInsensitiveContains(query)
+                || ModelNames.display(id).localizedCaseInsensitiveContains(query)
+                || PhonePickerModel.route(.init(provider: provider.slug, model: id)).localizedCaseInsensitiveContains(query)
+        }
+        #else
         #if os(iOS)
         if phonePicker != nil {
             guard !query.isEmpty else { return provider.models }
@@ -1257,6 +1500,7 @@ struct ModelPickerView: View {
             shortlist.insert(selected.model, at: 0)
         }
         return shortlist
+        #endif
     }
 
     private func subtitle(for model: String, provider: ModelProvider) -> String? {
