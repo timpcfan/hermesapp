@@ -290,6 +290,20 @@ struct ChatModelFollowTests {
         #expect(restored.baseline == settings(opus, effort: .high))
     }
 
+    @Test("Opening a busy session adopts its snapshot unless a local choice is waiting")
+    func busySnapshot() {
+        var follow = ChatModelFollow()
+        let current = settings(sonnet, effort: .low)
+        let report = live(opus, effort: .level(.high))
+        let opened = follow.observed(report, current: current, options: options, turnRunning: true, snapshot: true)
+        #expect(opened.adopted == settings(opus, effort: .high))
+        follow.picked()
+        let resumed = follow.observed(live(opus, effort: .level(.low)), current: current,
+                                      options: options, turnRunning: true, snapshot: true)
+        #expect(resumed.adopted == nil)
+        #expect(resumed.baseline == settings(opus, effort: .low))
+    }
+
     @Test("A report while a turn runs names the baseline but adopts nothing")
     func runningBaseline() {
         var follow = ChatModelFollow()

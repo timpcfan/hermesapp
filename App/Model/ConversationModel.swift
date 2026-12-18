@@ -6073,7 +6073,7 @@ extension ConversationModel {
             runtimeSessionID = runtime
             if !isBotChat { roster.attach(self) }
             // A model or level picked for this chat on another device is the one its next message uses.
-            sessionReported(snapshot["info"])
+            sessionReported(snapshot["info"], snapshot: true)
             // Attached on this socket now: the app's browser registers on it too (`docs/web.md` §6.2).
             inspectorIfLoaded?.browserIfLoaded?.chatReattached(runtime: runtime)
             if let info = LiveWorkspace(info: snapshot["info"]) { liveWorkspace = info }
@@ -6919,12 +6919,12 @@ extension ConversationModel {
     /// session's model, provider and level. The session is authoritative for ordinary gateway
     /// chats: adopt the model/provider and level as a pair when no unsent local pick protects them,
     /// while always tracking the server's baseline for the actual send.
-    private func sessionReported(_ info: JSONValue?) {
+    private func sessionReported(_ info: JSONValue?, snapshot: Bool = false) {
         guard !isBotChat, let info, let report = ChatModelFollow.Report(info: info) else { return }
         let current = RunSettings(model: model, effort: reasoningEffort)
         let observation = modelFollow.observed(
             report, current: current, options: modelOptions,
-            turnRunning: info["running"]?.boolValue == true || isWorking
+            turnRunning: info["running"]?.boolValue == true || isWorking, snapshot: snapshot
         )
         if let baseline = observation.baseline { appliedRunSettings = baseline }
         if let adopted = observation.adopted {

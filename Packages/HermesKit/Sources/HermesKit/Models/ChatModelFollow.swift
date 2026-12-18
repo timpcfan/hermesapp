@@ -130,7 +130,7 @@ public struct ChatModelFollow: Sendable, Equatable {
     ///   - turnRunning: a turn is running, so the report may name a fallback mid-switch. It still
     ///     reports the session baseline for an open chat, but changes no pick until it ends.
     public mutating func observed(_ report: Report, current: RunSettings?, options: ModelOptions?,
-                                  turnRunning: Bool = false) -> Observation {
+                                  turnRunning: Bool = false, snapshot: Bool = false) -> Observation {
         let model = report.model.trimmingCharacters(in: .whitespacesAndNewlines)
         // The API server's virtual model is no model at all.
         guard !model.isEmpty, model != "hermes-agent" else { return Observation() }
@@ -142,11 +142,11 @@ public struct ChatModelFollow: Sendable, Equatable {
         // A live report names the live session. A fallback model is not the session's choice;
         // keep the baseline it had rather than adopting a mid-turn fallback as the baseline.
         let server = live && !fallback ? serverSettings(for: report, current: current, options: options) : nil
-        if turnRunning {
+        if turnRunning && !snapshot {
             if let server { baseline = server }
             return Observation(baseline: server)
         }
-        if let previous = seen[report.source], Self.same(report, previous) {
+        if !snapshot, let previous = seen[report.source], Self.same(report, previous) {
             if let server { baseline = server }
             return Observation(baseline: server)
         } else if seen[report.source] == nil && report.source == .row {
@@ -162,7 +162,7 @@ public struct ChatModelFollow: Sendable, Equatable {
             return Observation()
         }
         if let server { baseline = server }
-        if let sent {
+        if !snapshot, let sent {
             guard let same = matches(report, sent: sent, options: options) else {
                 return Observation(baseline: server)
             }
@@ -174,6 +174,12 @@ public struct ChatModelFollow: Sendable, Equatable {
         if pickedHere {
             keep(report)
             return Observation(baseline: server)
+        }
+        // A resume can arrive before the model catalogue. A complete pair is self-contained.
+        if snapshot, let server, server.effortKnown, report.provider != nil {
+            keep(report)
+            sent = Sent(model: server.model, effort: report.effort)
+            return Observation(baseline: server, adopted: current == server ? nil : server)
         }
         guard let same = matches(report, current: current, options: options) else {
             return Observation(baseline: server)
