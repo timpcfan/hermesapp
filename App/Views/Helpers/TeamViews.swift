@@ -477,7 +477,7 @@ struct HelperDetailView: View {
     @ViewBuilder
     private func bottomBar(_ helper: Helper, _ team: HelperTeam) -> some View {
         if style == .page, isSteering {
-            ComposerView(conversation: conversation, workspace: workspace, focused: $composerFocused, onVoiceMode: nil)
+            ComposerView(conversation: conversation, workspace: workspace, focused: $composerFocused, onVoiceMode: nil, allowsPromptHistory: false)
                 .padding(.horizontal, 10)
                 .padding(.bottom, 6)
                 .onAppear { composerFocused = true }

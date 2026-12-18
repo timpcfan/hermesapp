@@ -39,6 +39,8 @@ enum ComposerKey {
     case send, newline, sendNext, redirect, modeMenu, up, down, tab, escape
     /// ⌘Return on an iPad's keyboard with no turn running: Send, whether or not Return sends.
     case commandSend
+    /// Mac bare Right Arrow or End accepting an inline prompt-history suggestion.
+    case acceptPromptHistory
 }
 
 /// A pill the person long-pressed (hovered on the Mac): what it is and where, in the field's
@@ -53,7 +55,18 @@ struct PillPeek: Identifiable, Equatable {
 @MainActor
 @Observable
 final class PillTextController {
+    /// Live field caret, selection, IME composition, and first-responder state for prompt-history
+    /// completion gating (`PromptHistoryGateState`).
+    struct CursorSnapshot: Equatable {
+        var caretUTF16: Int = 0
+        var selectionLengthUTF16: Int = 0
+        var documentLengthUTF16: Int = 0
+        var hasMarkedText: Bool = false
+        var isFirstResponder: Bool = false
+    }
+
     private(set) var query: ComposerQuery?
+    private(set) var cursor = CursorSnapshot()
     /// The menu for the query is open, so its capsule shows.
     var showsCapsule = false {
         didSet { if showsCapsule != oldValue { coordinator?.updateCapsule() } }
@@ -62,6 +75,17 @@ final class PillTextController {
 
     fileprivate func setQuery(_ query: ComposerQuery?) {
         if query != self.query { self.query = query }
+    }
+
+    fileprivate func setCursor(_ snapshot: CursorSnapshot) {
+        if snapshot != cursor { cursor = snapshot }
+    }
+
+    /// Re-verifies live field state and inserts `suffix` via native undoable text input, keeping
+    /// focus and leaving prior lines intact.
+    @discardableResult
+    func acceptPromptHistory(expectedPrefix: String, suffix: String) -> Bool {
+        coordinator?.acceptPromptHistory(expectedPrefix: expectedPrefix, suffix: suffix) ?? false
     }
 
     /// Replaces the query with a pill and a space.
@@ -426,6 +450,32 @@ nonisolated enum PastedFiles {
     }
 }
 #else
+/// Independent single-line light-gray ghost suffix drawn next to the caret on macOS without
+/// mutating `textStorage`, layout measurement, draft state, or the pasteboard.
+final class GhostPreviewView: NSView {
+    var text: String = "" {
+        didSet { if text != oldValue { needsDisplay = true } }
+    }
+    var font: NSFont = PillTextView.font {
+        didSet { if font != oldValue { needsDisplay = true } }
+    }
+
+    override var isFlipped: Bool { true }
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !text.isEmpty else { return }
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor(Theme.placeholderText),
+        ]
+        (text as NSString).draw(at: .zero, withAttributes: attributes)
+    }
+}
+
 final class PillNSTextView: NSTextView {
     var onKey: ((ComposerKey) -> Bool)?
     var plainText: ((NSAttributedString) -> String)?
@@ -441,6 +491,7 @@ final class PillNSTextView: NSTextView {
     var onCompositionChange: (() -> Void)?
     let capsule = NSView()
     let emptyTextLabel = NSTextField(labelWithString: "")
+    let ghostPreview = GhostPreviewView()
 
     override func copy(_ sender: Any?) {
         let range = selectedRange()
@@ -494,6 +545,7 @@ final class PillNSTextView: NSTextView {
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         refreshCapsuleColor()
+        ghostPreview.needsDisplay = true
     }
 
     /// Re-resolves the query capsule's layer fill for the current appearance (Light, Dark, Increase Contrast).
@@ -572,6 +624,7 @@ struct PillTextView {
     var menuOpen = false
     var sendWithReturn = true
     var isEnabled = true
+    var ghostSuggestion: PromptHistorySuggestion? = nil
     var onKey: (ComposerKey) -> Bool = { _ in false }
     var onPeek: (PillPeek) -> Void = { _ in }
     var onPasteImages: ([PlatformImage]) -> Void = { _ in }
@@ -831,6 +884,7 @@ struct PillTextView {
             }
             updatePlaceholder()
             updateQuery()
+            updateCursorSnapshot(deferPublish: !fromUser)
             invalidateSize()
             #if os(iOS)
             layoutPills()
@@ -840,6 +894,7 @@ struct PillTextView {
             textView?.setAccessibilityValueDescription(spokenText())
             fitTextViewHeight()
             layoutPills()
+            updateGhostPreview()
             #endif
         }
 
@@ -878,6 +933,78 @@ struct PillTextView {
                 selection = NSRange(location: 1, length: max(0, selection.length - 1))
             }
             updateQuery()
+            updateCursorSnapshot(deferPublish: false)
+            #if os(macOS)
+            updateGhostPreview()
+            #endif
+        }
+
+        func updateCursorSnapshot(deferPublish: Bool, isFirstResponderOverride: Bool? = nil) {
+            guard let textView, let storage else { return }
+            let currentSelection = selection
+            #if os(iOS)
+            let isFirst = isFirstResponderOverride ?? textView.isFirstResponder
+            #else
+            let isFirst = isFirstResponderOverride ?? (textView.window?.firstResponder === textView)
+            #endif
+            let snapshot = PillTextController.CursorSnapshot(
+                caretUTF16: currentSelection.location,
+                selectionLengthUTF16: currentSelection.length,
+                documentLengthUTF16: storage.length,
+                hasMarkedText: isComposing,
+                isFirstResponder: isFirst
+            )
+            if deferPublish {
+                let controller = parent.controller
+                if controller.cursor != snapshot {
+                    DispatchQueue.main.async {
+                        controller.setCursor(snapshot)
+                    }
+                }
+            } else {
+                parent.controller.setCursor(snapshot)
+            }
+        }
+
+        /// Re-verifies live field focus, caret position, IME state, and current last line before
+        /// performing native undoable insertion of `suffix` without sending or touching clipboard.
+        @discardableResult
+        func acceptPromptHistory(expectedPrefix: String, suffix: String) -> Bool {
+            guard let textView, let storage, !suffix.isEmpty else { return false }
+            guard parent.isEnabled,
+                  !isComposing,
+                  !parent.menuOpen,
+                  parent.controller.query == nil,
+                  parent.command == nil,
+                  parent.references.isEmpty else {
+                return false
+            }
+            #if os(macOS)
+            guard textView.window?.firstResponder === textView else { return false }
+            #else
+            guard textView.isFirstResponder || parent.isFocused else { return false }
+            #endif
+            let currentSelection = selection
+            guard currentSelection.length == 0, currentSelection.location == storage.length else { return false }
+            let decoded = decode(storage)
+            guard decoded.command == nil,
+                  decoded.references.isEmpty,
+                  PromptHistoryMatcher.lastLine(of: decoded.text) == expectedPrefix else {
+                return false
+            }
+            #if os(macOS)
+            textView.typingAttributes = textAttributes
+            textView.insertText(suffix, replacementRange: NSRange(location: storage.length, length: 0))
+            updateCursorSnapshot(deferPublish: false)
+            updateGhostPreview()
+            #else
+            textView.typingAttributes = textAttributes
+            textView.selectedRange = NSRange(location: storage.length, length: 0)
+            textView.insertText(suffix)
+            if !textView.isFirstResponder { textView.becomeFirstResponder() }
+            updateCursorSnapshot(deferPublish: false)
+            #endif
+            return true
         }
 
         /// The `/…` at the start of the field, or the `@…` right before the caret.
@@ -1211,6 +1338,72 @@ struct PillTextView {
             let height = max(ceil(manager.usageBoundsForTextContainer.height), scrollView.contentSize.height)
             if abs(textView.frame.height - height) > 0.5 { textView.frame.size.height = height }
         }
+
+        /// Places the single-line light-gray ghost preview immediately next to the end caret,
+        /// clipped to the remaining line width without altering text storage or view layout.
+        func updateGhostPreview(isFirstResponderOverride: Bool? = nil) {
+            guard let textView, let storage else { return }
+            let preview = textView.ghostPreview
+            let isFirst = isFirstResponderOverride ?? (textView.window?.firstResponder === textView)
+            guard let suggestion = parent.ghostSuggestion,
+                  !suggestion.suffix.isEmpty,
+                  isFirst,
+                  !isComposing,
+                  selection.length == 0,
+                  selection.location == storage.length,
+                  storage.length > 0,
+                  PromptHistoryMatcher.lastLine(of: decode(storage).text) == suggestion.prefix,
+                  let caretRect = caretRectAtEnd() else {
+                preview.isHidden = true
+                preview.text = ""
+                return
+            }
+            let rightEdge = textView.bounds.width - textView.textContainerInset.width
+            let availableWidth = rightEdge - caretRect.minX
+            guard availableWidth >= 4 else {
+                preview.isHidden = true
+                preview.text = ""
+                return
+            }
+            let lineHeight = max(caretRect.height, ceil(PillTextView.font.ascender - PillTextView.font.descender + PillTextView.font.leading))
+            preview.font = PillTextView.font
+            preview.text = suggestion.suffix
+            preview.frame = CGRect(x: caretRect.minX, y: caretRect.minY, width: availableWidth, height: lineHeight)
+            preview.isHidden = false
+        }
+
+        private func caretRectAtEnd() -> CGRect? {
+            guard let textView, let storage, storage.length > 0,
+                  let manager = textView.textLayoutManager,
+                  let content = manager.textContentManager else { return nil }
+            let origin = textView.textContainerOrigin
+            if let end = content.location(content.documentRange.location, offsetBy: storage.length) {
+                let caretRange = NSTextRange(location: end)
+                manager.ensureLayout(for: caretRange)
+                var found: CGRect?
+                manager.enumerateTextSegments(in: caretRange, type: .selection, options: [.upstreamAffinity]) { _, segment, _, _ in
+                    found = segment
+                    return false
+                }
+                if let found {
+                    return CGRect(x: found.maxX + origin.x, y: found.minY + origin.y, width: 0, height: found.height)
+                }
+            }
+            if let lastStart = content.location(content.documentRange.location, offsetBy: storage.length - 1),
+               let lastEnd = content.location(lastStart, offsetBy: 1),
+               let lastRange = NSTextRange(location: lastStart, end: lastEnd) {
+                manager.ensureLayout(for: lastRange)
+                var lastRect: CGRect?
+                manager.enumerateTextSegments(in: lastRange, type: .standard, options: []) { _, segment, _, _ in
+                    lastRect = segment
+                    return true
+                }
+                if let lastRect {
+                    return CGRect(x: lastRect.maxX + origin.x, y: lastRect.minY + origin.y, width: 0, height: lastRect.height)
+                }
+            }
+            return nil
+        }
         #endif
 
         /// Each pill's view sits on its attachment's frame; views for pills that are gone go too.
@@ -1400,7 +1593,10 @@ extension PillTextView: UIViewRepresentable {
         view.onCompositionEnd = { [weak coordinator] in coordinator?.textChanged(fromUser: true) }
         // The placeholder follows the field, letters being composed included: no text change
         // reaches the draft until the word is chosen, so it would sit under them otherwise.
-        view.onCompositionChange = { [weak coordinator] in coordinator?.updatePlaceholder() }
+        view.onCompositionChange = { [weak coordinator] in
+            coordinator?.updatePlaceholder()
+            coordinator?.updateCursorSnapshot(deferPublish: false)
+        }
         view.onLayout = { [weak coordinator] in
             coordinator?.updatePlaceholder()
             coordinator?.updateCapsule()
@@ -1478,10 +1674,12 @@ extension PillTextView.Coordinator: UITextViewDelegate {
 
     func textViewDidBeginEditing(_ textView: UITextView) {
         if !parent.isFocused { parent.isFocused = true }
+        updateCursorSnapshot(deferPublish: false)
     }
 
     func textViewDidEndEditing(_ textView: UITextView) {
         if parent.isFocused { parent.isFocused = false }
+        updateCursorSnapshot(deferPublish: false)
     }
 
     func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
@@ -1534,6 +1732,11 @@ extension PillTextView: NSViewRepresentable {
         textView.emptyTextLabel.setAccessibilityElement(false)
         textView.addSubview(textView.emptyTextLabel)
 
+        textView.ghostPreview.font = Self.font
+        textView.ghostPreview.clipsToBounds = true
+        textView.ghostPreview.isHidden = true
+        textView.addSubview(textView.ghostPreview)
+
         textView.plainText = { [weak coordinator] in coordinator?.plainText($0) ?? $0.string }
         textView.pasteHandler = { [weak coordinator] in coordinator?.paste($0) }
         // Through the coordinator's latest `parent`: the field outlives a switch to another chat,
@@ -1541,13 +1744,23 @@ extension PillTextView: NSViewRepresentable {
         textView.pasteImages = { [weak coordinator] in coordinator?.parent.onPasteImages($0) }
         textView.pasteFiles = { [weak coordinator] in await coordinator?.parent.onPasteFiles($0) }
         textView.spokenText = { [weak coordinator] in coordinator?.spokenText() ?? "" }
-        textView.onLayout = { [weak coordinator] in coordinator?.layoutPills() }
+        textView.onLayout = { [weak coordinator] in
+            coordinator?.layoutPills()
+            coordinator?.updateGhostPreview()
+        }
         textView.onCompositionEnd = { [weak coordinator] in coordinator?.textChanged(fromUser: true) }
         // The placeholder follows the field, letters being composed included: no text change
         // reaches the draft until the word is chosen, so it would sit under them otherwise.
-        textView.onCompositionChange = { [weak coordinator] in coordinator?.updatePlaceholder() }
+        textView.onCompositionChange = { [weak coordinator] in
+            coordinator?.updatePlaceholder()
+            coordinator?.updateCursorSnapshot(deferPublish: false)
+            coordinator?.updateGhostPreview()
+        }
         textView.onFocusChange = { [weak coordinator] focused in
-            guard let coordinator, coordinator.parent.isFocused != focused else { return }
+            guard let coordinator else { return }
+            coordinator.updateCursorSnapshot(deferPublish: true, isFirstResponderOverride: focused)
+            coordinator.updateGhostPreview(isFirstResponderOverride: focused)
+            guard coordinator.parent.isFocused != focused else { return }
             DispatchQueue.main.async { coordinator.parent.isFocused = focused }
         }
 
@@ -1571,6 +1784,7 @@ extension PillTextView: NSViewRepresentable {
         context.coordinator.apply(text: text, references: references, command: command)
         context.coordinator.updatePlaceholder()
         context.coordinator.updateCapsule()
+        context.coordinator.updateGhostPreview()
         let isFirstResponder = textView.window?.firstResponder === textView
         // Only while its own window is the one taking keys: a popover (a comment's editor) is a
         // window of its own, and taking the responder back would close it focus first.
@@ -1603,7 +1817,17 @@ extension PillTextView.Coordinator: NSTextViewDelegate {
     }
 
     func textView(_ textView: NSTextView, doCommandBy selector: Selector) -> Bool {
-        let shift = NSApp.currentEvent?.modifierFlags.contains(.shift) == true
+        // Yield every key command to the input method while marked text is being composed.
+        guard !textView.hasMarkedText() else { return false }
+        let event = NSApp.currentEvent
+        let modifiers = event?.modifierFlags.intersection([.shift, .control, .option, .command]) ?? []
+        let shift = modifiers.contains(.shift)
+        let hasForbiddenModifiers = !modifiers.isEmpty
+        let hasGhost: Bool = {
+            guard let suggestion = parent.ghostSuggestion, !suggestion.suffix.isEmpty, let storage else { return false }
+            return PromptHistoryMatcher.lastLine(of: decode(storage).text) == suggestion.prefix
+        }()
+
         switch selector {
         case #selector(NSResponder.insertNewline(_:)):
             return parent.onKey(shift ? .newline : .send)
@@ -1616,6 +1840,30 @@ extension PillTextView.Coordinator: NSTextViewDelegate {
             return parent.menuOpen && parent.onKey(.down)
         case #selector(NSResponder.insertTab(_:)):
             return parent.menuOpen && parent.onKey(.tab)
+        case #selector(NSResponder.moveRight(_:)):
+            if PromptHistoryKeyGate.accepts(
+                trigger: .rightArrow,
+                hasSuggestion: hasGhost,
+                hasMarkedText: textView.hasMarkedText(),
+                hasModifierKeys: hasForbiddenModifiers
+            ) {
+                return parent.onKey(.acceptPromptHistory)
+            }
+            return false
+        case #selector(NSResponder.scrollToEndOfDocument(_:)),
+             #selector(NSResponder.moveToEndOfLine(_:)),
+             #selector(NSResponder.moveToEndOfDocument(_:)):
+            let isEndKey = event?.charactersIgnoringModifiers == String(UnicodeScalar(NSEndFunctionKey)!)
+                || event?.keyCode == 119
+            if isEndKey, PromptHistoryKeyGate.accepts(
+                trigger: .endKey,
+                hasSuggestion: hasGhost,
+                hasMarkedText: textView.hasMarkedText(),
+                hasModifierKeys: hasForbiddenModifiers
+            ) {
+                return parent.onKey(.acceptPromptHistory)
+            }
+            return false
         case #selector(NSResponder.cancelOperation(_:)):
             return parent.onKey(.escape)
         default:

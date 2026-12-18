@@ -14,6 +14,9 @@ struct ComposerView: View {
     var focused: Binding<Bool>
     /// Starts Talk (`docs/voice.md` §4); `nil` where it isn't available.
     var onVoiceMode: (() -> Void)?
+    /// Prompt-history completion runs only in the main chat composer (including new chats), never
+    /// on helper-steering subpages.
+    var allowsPromptHistory = true
     #if DEBUG
     /// `-HERMES_ATTACH` attaches once per launch: removing a launch argument from UserDefaults
     /// doesn't clear it, so a later draft's composer would attach the files again.
@@ -55,6 +58,8 @@ struct ComposerView: View {
     @State private var field = PillTextController()
     @State private var peek: PillPeek?
     @State private var skillPeek: String?
+    /// Draft snapshot dismissed by Escape on macOS; clears as soon as the input text changes.
+    @State private var dismissedPromptHistoryDraft: String?
     #if DEBUG
     /// Bumped by the `-HERMES_IME` drive to redraw the composer while a word is composed.
     @State private var imeRedraws = 0
@@ -156,6 +161,15 @@ struct ComposerView: View {
                     onShowAllSkills: { showsAllSkills = true }
                 )
                 .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .bottom)).animation(Theme.snappy))
+            } else {
+                #if os(iOS)
+                if let suggestion = promptHistorySuggestion(sections: sections) {
+                    PromptHistorySuggestionBar(suggestion: suggestion) {
+                        acceptPromptHistorySuggestion(sections: sections)
+                    }
+                    .transition(.opacity.animation(reduceMotion ? nil : Theme.snappy))
+                }
+                #endif
             }
             panel
                 #if os(iOS)
@@ -254,6 +268,20 @@ struct ComposerView: View {
         .task(id: CatalogTrigger(usesGateway: conversation.usesGateway, connected: (roster ?? workspace.roster)?.isConnected == true)) {
             conversation.loadSlashCatalog()
         }
+        // On-demand prompt-history load (60s coalesced, never per-keystroke). Switching profile or
+        // disconnecting immediately activates/clears the active scope so late responses are dropped.
+        .task(id: PromptHistoryLoadTrigger(allows: allowsPromptHistory, focused: focused.wrappedValue, scope: conversation.promptHistoryScope)) {
+            guard allowsPromptHistory else { return }
+            guard let scope = conversation.promptHistoryScope,
+                  let historyRoster = conversation.gatewayRosterForPromptHistory else {
+                workspace.promptHistory.activate(scope: nil)
+                return
+            }
+            workspace.promptHistory.activate(scope: scope)
+            if focused.wrappedValue {
+                workspace.promptHistory.loadIfNeeded(scope: scope, roster: historyRoster)
+            }
+        }
         .onChange(of: sections.isEmpty) { _, closed in
             if !closed { conversation.loadSlashCatalog() }
         }
@@ -332,7 +360,15 @@ struct ComposerView: View {
         // unless its comment editor is up: that popover takes the keys (`QuoteCommentEditor`).
         .modifier(QuoteEditorFocus(conversation: conversation, focused: focused))
         #endif
-        .onChange(of: conversation.draft) { peek = nil }
+        .onChange(of: conversation.draft) { _, newDraft in
+            peek = nil
+            if dismissedPromptHistoryDraft != newDraft {
+                dismissedPromptHistoryDraft = nil
+            }
+        }
+        .onChange(of: conversation.promptHistoryScope) {
+            dismissedPromptHistoryDraft = nil
+        }
         #if os(iOS)
         .onChange(of: conversation.draft.isEmpty && conversation.attachments.isEmpty && conversation.files.isEmpty) { _, isEmpty in
             // The share in the composer went (sent, or cleared by hand): its line goes and the
@@ -352,6 +388,7 @@ struct ComposerView: View {
             pathItems = []
             peek = nil
             skillPeek = nil
+            dismissedPromptHistoryDraft = nil
             attachError = nil
             photoSelection = []
         }
@@ -510,6 +547,7 @@ struct ComposerView: View {
                         maxHeight: 260,
                         menuOpen: !slashSections.isEmpty,
                         sendWithReturn: sendWithReturn,
+                        ghostSuggestion: macGhostSuggestion,
                         onKey: handleKey,
                         onPeek: { peek = $0 },
                         onPasteImages: pasteImages,
@@ -1090,8 +1128,15 @@ struct ComposerView: View {
             return moveSlashSelection(1) == .handled
         case .tab:
             return completeSlashSelection() == .handled
+        case .acceptPromptHistory:
+            return acceptPromptHistorySuggestion(sections: slashSections)
         case .escape:
-            switch ComposerEscape.action(hasQuery: !slashSections.isEmpty && field.query != nil, hasCommand: conversation.draftCommand != nil) {
+            let hasPromptSuggestion = promptHistorySuggestion(sections: slashSections) != nil
+            switch ComposerEscape.action(
+                hasQuery: !slashSections.isEmpty && field.query != nil,
+                hasCommand: conversation.draftCommand != nil,
+                hasPromptSuggestion: hasPromptSuggestion
+            ) {
             case .dismissQuery:
                 if let query = field.query {
                     dismissedQueryStart = query.range.location
@@ -1101,10 +1146,68 @@ struct ComposerView: View {
             case .leaveCommand:
                 conversation.draftCommand = nil
                 return true
+            case .dismissPromptSuggestion:
+                dismissedPromptHistoryDraft = conversation.draft
+                return true
             case .none:
                 return false
             }
         }
+    }
+
+    // MARK: Prompt history completion
+
+    private var macGhostSuggestion: PromptHistorySuggestion? {
+        #if os(macOS)
+        promptHistorySuggestion(sections: slashSections)
+        #else
+        nil
+        #endif
+    }
+
+    private func promptHistoryGate(sections: [SlashMenu.Section]) -> PromptHistoryGateState {
+        let cursor = field.cursor
+        return PromptHistoryGateState(
+            isMainChatComposer: allowsPromptHistory,
+            isFocused: focused.wrappedValue && cursor.isFirstResponder,
+            isEnabled: true,
+            caretUTF16: cursor.caretUTF16,
+            selectionLengthUTF16: cursor.selectionLengthUTF16,
+            documentLengthUTF16: cursor.documentLengthUTF16,
+            hasMarkedText: cursor.hasMarkedText,
+            isMenuOpen: !sections.isEmpty,
+            hasActiveQuery: activeQuery != nil || field.query != nil,
+            hasDraftCommand: conversation.draftCommand != nil,
+            hasReferences: !conversation.draftReferences.isEmpty,
+            hasAttachments: !conversation.attachments.isEmpty || !conversation.files.isEmpty || !conversation.skills.isEmpty,
+            isEditingQueued: conversation.editingQueued != nil,
+            isEditingMessage: conversation.editing != nil,
+            isReplyingWithQuotes: !conversation.replyingTo.isEmpty,
+            hasHelperSteerTarget: conversation.helperSteerTarget != nil,
+            isAnsweringRequest: answersQuestion,
+            isDictatingOrRecording: dictation.isActive || recorder.isActive || isHoldingToRecord,
+            isQuoteCommentOpen: conversation.quoteEdit != nil,
+            isDismissedForCurrentInput: dismissedPromptHistoryDraft == conversation.draft
+        )
+    }
+
+    private func promptHistorySuggestion(sections: [SlashMenu.Section]) -> PromptHistorySuggestion? {
+        guard allowsPromptHistory else { return nil }
+        let gate = promptHistoryGate(sections: sections)
+        guard gate.allowsCompletion else { return nil }
+        let remote = workspace.promptHistory.entries(for: conversation.promptHistoryScope)
+        return PromptHistoryMatcher.match(
+            text: conversation.draft,
+            gate: gate,
+            localEntries: conversation.localPromptHistory,
+            remoteEntries: remote
+        )
+    }
+
+    @discardableResult
+    private func acceptPromptHistorySuggestion(sections: [SlashMenu.Section]) -> Bool {
+        guard let suggestion = promptHistorySuggestion(sections: sections) else { return false }
+        return field.acceptPromptHistory(expectedPrefix: suggestion.prefix, suffix: suggestion.suffix)
     }
 
     private var attachMenu: some View {
@@ -1663,6 +1766,57 @@ private struct CatalogTrigger: Hashable {
     var usesGateway: Bool
     var connected: Bool
 }
+
+private struct PromptHistoryLoadTrigger: Hashable {
+    var allows: Bool
+    var focused: Bool
+    var scope: PromptHistoryScope?
+}
+
+#if os(iOS)
+private struct PromptHistorySuggestionBar: View {
+    let suggestion: PromptHistorySuggestion
+    let onAccept: () -> Void
+
+    var body: some View {
+        Button(action: onAccept) {
+            HStack(spacing: 8) {
+                Image(systemName: "clock.arrow.circlepath")
+                    .font(.footnote.weight(.medium))
+                    .foregroundStyle(Theme.secondaryText)
+                    .accessibilityHidden(true)
+                HStack(spacing: 0) {
+                    Text(suggestion.prefix)
+                        .foregroundStyle(Theme.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.head)
+                        .layoutPriority(0)
+                    Text(suggestion.suffix)
+                        .foregroundStyle(Theme.primaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                }
+                .font(.subheadline)
+                Spacer(minLength: 4)
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.footnote.weight(.semibold))
+                    .foregroundStyle(Theme.secondaryText)
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .frame(minHeight: 36, alignment: .leading)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular, in: .capsule)
+        .accessibilityLabel("Complete prompt: \(suggestion.fullLine)")
+        .accessibilityHint("Inserts the suggested ending without sending.")
+        .accessibilityIdentifier("composer.promptHistorySuggestion")
+    }
+}
+#endif
 
 #if os(macOS)
 /// Only one presenter owns an edit. Its anchor is in the transcript overlay's local coordinates.

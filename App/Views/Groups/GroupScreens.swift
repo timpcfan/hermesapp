@@ -506,7 +506,7 @@ private struct GroupComposer: View {
             guard sendWithReturn else { return false }
             if hasText { chat.send() }
             return true
-        case .newline, .sendNext, .modeMenu:
+        case .newline, .sendNext, .modeMenu, .acceptPromptHistory:
             return false
         case .redirect, .commandSend:
             // ⌘Return sends.
