@@ -33,6 +33,8 @@ struct ComposerView: View {
     #endif
     @State private var photoSelection: [PhotosPickerItem] = []
     @State private var showsPhotoPicker = false
+    @State private var videoSelection: [PhotosPickerItem] = []
+    @State private var showsVideoPicker = false
     @State private var showsFileImporter = false
     @State private var showsCamera = false
     /// Camera access was turned off: the system camera would open black.
@@ -181,12 +183,39 @@ struct ComposerView: View {
         #if os(macOS)
         .modifier(QuoteCommentEditor(conversation: conversation, atSelection: false))
         #endif
-        .photosPicker(isPresented: $showsPhotoPicker, selection: $photoSelection, maxSelectionCount: 4,
-                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
+        // Separate stable presenter views keep each filter fixed so PhotosUI never reuses a
+        // stale configuration across photo and video picks.
+        .background {
+            ZStack {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .photosPicker(
+                        isPresented: $showsPhotoPicker,
+                        selection: $photoSelection,
+                        maxSelectionCount: 4,
+                        matching: .images,
+                        preferredItemEncoding: .current
+                    )
+                Color.clear
+                    .allowsHitTesting(false)
+                    .photosPicker(
+                        isPresented: $showsVideoPicker,
+                        selection: $videoSelection,
+                        maxSelectionCount: 4,
+                        matching: .videos,
+                        preferredItemEncoding: .current
+                    )
+            }
+        }
         .onChange(of: photoSelection) { _, items in
             guard !items.isEmpty else { return }
             photoSelection = []
             Task { await attachPhotos(items) }
+        }
+        .onChange(of: videoSelection) { _, items in
+            guard !items.isEmpty else { return }
+            videoSelection = []
+            Task { await attachVideos(items) }
         }
         .fileImporter(isPresented: $showsFileImporter, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
@@ -409,6 +438,7 @@ struct ComposerView: View {
             dismissedPromptHistoryDraft = nil
             attachError = nil
             photoSelection = []
+            videoSelection = []
             cancelAllPendingTrims()
         }
         .onChange(of: field.query) { _, query in
@@ -990,6 +1020,39 @@ struct ComposerView: View {
         let targetSessionID = targetConversation.id
         targetConversation.pendingAttachmentImports += 1
         defer { targetConversation.pendingAttachmentImports -= 1 }
+        guard targetConversation.supportsImages else {
+            attachError = String(localized: "This chat can't send pictures without a connected Hermes server.")
+            return
+        }
+        var problems: [String] = []
+        for item in items {
+            if conversation.id != targetSessionID { return }
+            let data: Data?
+            if let picked = try? await item.loadTransferable(type: PickedImage.self) {
+                data = picked.data
+            } else {
+                data = try? await item.loadTransferable(type: Data.self)
+            }
+            if let data, let attachment = await ImageAttachment.make(from: data) {
+                guard conversation.id == targetSessionID else { return }
+                targetConversation.attachments.append(attachment)
+            } else {
+                problems.append(String(localized: "The photo couldn't be opened. Try picking it again."))
+            }
+        }
+        guard conversation.id == targetSessionID else { return }
+        if !problems.isEmpty { attachError = problems.joined(separator: "\n") }
+    }
+
+    private func attachVideos(_ items: [PhotosPickerItem]) async {
+        let targetConversation = conversation
+        let targetSessionID = targetConversation.id
+        targetConversation.pendingAttachmentImports += 1
+        defer { targetConversation.pendingAttachmentImports -= 1 }
+        guard targetConversation.usesGateway else {
+            attachError = FileAttachment.LoadError.videoNeedsGateway.localizedDescription
+            return
+        }
         var stagedVideos: [VideoTrimQueue.Item] = []
         var problems: [String] = []
         for item in items {
@@ -998,49 +1061,33 @@ struct ComposerView: View {
                 return
             }
             let types = item.supportedContentTypes
-            let isMovie = types.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
-            if isMovie {
-                guard targetConversation.usesGateway else {
-                    problems.append(String(localized: "Connect to a Hermes server to send videos."))
-                    continue
+            do {
+                guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
+                    throw FileAttachment.LoadError.unreadable(String(localized: "Video"))
                 }
-                do {
-                    guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
-                        throw FileAttachment.LoadError.unreadable(String(localized: "Video"))
+                let staged = try movie.result.get()
+                var tempURL = staged.tempURL
+                var displayName = staged.name
+                // Photos sometimes supplies a temporary name without a video suffix.
+                if FileUpload.videoExtension(for: displayName) == nil,
+                   let ext = types.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredFilenameExtension,
+                   !ext.isEmpty {
+                    displayName = "video-\(UUID().uuidString).\(ext)"
+                    let renamed = tempURL.deletingPathExtension().appendingPathExtension(ext)
+                    if renamed != tempURL, (try? FileManager.default.moveItem(at: tempURL, to: renamed)) != nil {
+                        tempURL = renamed
                     }
-                    let staged = try movie.result.get()
-                    var tempURL = staged.tempURL
-                    var displayName = staged.name
-                    // Photos sometimes supplies a temporary name without a video suffix.
-                    if FileUpload.videoExtension(for: displayName) == nil,
-                       let ext = types.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredFilenameExtension,
-                       !ext.isEmpty {
-                        displayName = "video-\(UUID().uuidString).\(ext)"
-                        let renamed = tempURL.deletingPathExtension().appendingPathExtension(ext)
-                        if renamed != tempURL, (try? FileManager.default.moveItem(at: tempURL, to: renamed)) != nil {
-                            tempURL = renamed
-                        }
-                    }
-                    stagedVideos.append(VideoTrimQueue.Item(
-                        sourceURL: tempURL,
-                        displayName: displayName,
-                        fileSize: staged.fileSize,
-                        isTemporarySource: true
-                    ))
-                } catch let error as FileAttachment.LoadError {
-                    problems.append(error.localizedDescription)
-                } catch {
-                    problems.append(String(localized: "The video couldn't be opened. Download it and try again."))
                 }
-            } else if let data = try? await item.loadTransferable(type: Data.self),
-                      let attachment = await ImageAttachment.make(from: data) {
-                guard conversation.id == targetSessionID else {
-                    cleanupTemporaryItems(stagedVideos)
-                    return
-                }
-                targetConversation.attachments.append(attachment)
-            } else {
-                problems.append(String(localized: "The photo couldn't be opened. Try picking it again."))
+                stagedVideos.append(VideoTrimQueue.Item(
+                    sourceURL: tempURL,
+                    displayName: displayName,
+                    fileSize: staged.fileSize,
+                    isTemporarySource: true
+                ))
+            } catch let error as FileAttachment.LoadError {
+                problems.append(error.localizedDescription)
+            } catch {
+                problems.append(String(localized: "The video couldn't be opened. Download it and try again."))
             }
         }
         guard conversation.id == targetSessionID else {
@@ -1398,8 +1445,10 @@ struct ComposerView: View {
     private var attachMenu: some View {
         Menu {
             Section {
-                Button("Photos and Videos", systemImage: "photo.on.rectangle") { showsPhotoPicker = true }
+                Button("Photos", systemImage: "photo.on.rectangle") { showsPhotoPicker = true }
                     .disabled(!conversation.supportsImages)
+                Button("Videos", systemImage: "video") { showsVideoPicker = true }
+                    .disabled(!conversation.usesGateway)
                 #if os(iOS)
                 if DeviceCamera.isAvailable {
                     Button("Camera", systemImage: "camera") {
@@ -1411,7 +1460,11 @@ struct ComposerView: View {
                 #endif
             } header: {
                 // Why they're greyed out (`docs/setup.md` §3).
-                if !conversation.supportsImages { Text("This model can't read pictures") }
+                if !conversation.supportsImages {
+                    Text("This model can't read pictures")
+                } else if !conversation.usesGateway {
+                    Text("Connect to a Hermes server to send videos")
+                }
             }
             Button("Files", systemImage: "folder") { showsFileImporter = true }
             if !conversation.isBotChat, conversation.usesGateway {
@@ -1801,6 +1854,18 @@ private struct LevelMeter: View {
 }
 
 // MARK: - Files
+
+/// Requests the still image representation so Live Photos import as images without touching
+/// their paired movie asset.
+private nonisolated struct PickedImage: Transferable {
+    let data: Data
+
+    static var transferRepresentation: some TransferRepresentation {
+        DataRepresentation(importedContentType: .image) { data in
+            PickedImage(data: data)
+        }
+    }
+}
 
 /// Photos owns the URL only during import. Copy it to a temporary staging file inside the
 /// transfer without reading large originals into memory so videos over 20 MB can be trimmed.
