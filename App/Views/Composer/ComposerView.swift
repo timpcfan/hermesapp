@@ -48,6 +48,7 @@ struct ComposerView: View {
     @State private var recordingFailure: String?
     @State private var sentVoiceMessages = 0
     @State private var attachError: String?
+    @State private var trimQueue: VideoTrimQueue?
     @State private var slashSelection: SlashChoice.ID?
     /// Escape turned the query starting here back into plain text.
     @State private var dismissedQueryStart: Int?
@@ -226,6 +227,29 @@ struct ComposerView: View {
         } message: {
             Text(attachError ?? "")
         }
+        .sheet(
+            isPresented: Binding(
+                get: { trimQueue?.isActive == true },
+                set: { presented in
+                    if !presented { cancelAllPendingTrims() }
+                }
+            ),
+            onDismiss: { cancelAllPendingTrims() }
+        ) {
+            if let queue = trimQueue, let item = queue.current {
+                VideoTrimSheet(
+                    item: item,
+                    positionLabel: queue.positionLabel,
+                    onAttach: { file in
+                        completeCurrentTrim(file: file, forSession: queue.sessionID)
+                    },
+                    onSkip: {
+                        skipCurrentTrim()
+                    }
+                )
+                .id(item.id)
+            }
+        }
         .alert("Can't Send the Voice Message", isPresented: Binding(get: { recordingFailure != nil }, set: { if !$0 { recordingFailure = nil } })) {
             Button("OK", role: .cancel) {}
         } message: {
@@ -385,6 +409,7 @@ struct ComposerView: View {
             dismissedPromptHistoryDraft = nil
             attachError = nil
             photoSelection = []
+            cancelAllPendingTrims()
         }
         .onChange(of: field.query) { _, query in
             slashSelection = nil
@@ -961,14 +986,21 @@ struct ComposerView: View {
     // MARK: Files
 
     private func attachPhotos(_ items: [PhotosPickerItem]) async {
-        conversation.pendingAttachmentImports += 1
-        defer { conversation.pendingAttachmentImports -= 1 }
+        let targetConversation = conversation
+        let targetSessionID = targetConversation.id
+        targetConversation.pendingAttachmentImports += 1
+        defer { targetConversation.pendingAttachmentImports -= 1 }
+        var stagedVideos: [VideoTrimQueue.Item] = []
         var problems: [String] = []
         for item in items {
+            if conversation.id != targetSessionID {
+                cleanupTemporaryItems(stagedVideos)
+                return
+            }
             let types = item.supportedContentTypes
             let isMovie = types.contains { $0.conforms(to: .movie) || $0.conforms(to: .video) }
             if isMovie {
-                guard conversation.usesGateway else {
+                guard targetConversation.usesGateway else {
                     problems.append(String(localized: "Connect to a Hermes server to send videos."))
                     continue
                 }
@@ -976,13 +1008,25 @@ struct ComposerView: View {
                     guard let movie = try await item.loadTransferable(type: PickedMovie.self) else {
                         throw FileAttachment.LoadError.unreadable(String(localized: "Video"))
                     }
-                    var file = try movie.result.get()
-                    // Photos sometimes supplies a temporary name without a suffix.
-                    if !file.isVideo,
-                       let ext = types.first(where: { $0.conforms(to: .movie) })?.preferredFilenameExtension {
-                        file.name = "video-\(file.id.uuidString).\(ext)"
+                    let staged = try movie.result.get()
+                    var tempURL = staged.tempURL
+                    var displayName = staged.name
+                    // Photos sometimes supplies a temporary name without a video suffix.
+                    if FileUpload.videoExtension(for: displayName) == nil,
+                       let ext = types.first(where: { $0.conforms(to: .movie) || $0.conforms(to: .video) })?.preferredFilenameExtension,
+                       !ext.isEmpty {
+                        displayName = "video-\(UUID().uuidString).\(ext)"
+                        let renamed = tempURL.deletingPathExtension().appendingPathExtension(ext)
+                        if renamed != tempURL, (try? FileManager.default.moveItem(at: tempURL, to: renamed)) != nil {
+                            tempURL = renamed
+                        }
                     }
-                    try addFile(file, fromPhotos: true)
+                    stagedVideos.append(VideoTrimQueue.Item(
+                        sourceURL: tempURL,
+                        displayName: displayName,
+                        fileSize: staged.fileSize,
+                        isTemporarySource: true
+                    ))
                 } catch let error as FileAttachment.LoadError {
                     problems.append(error.localizedDescription)
                 } catch {
@@ -990,11 +1034,20 @@ struct ComposerView: View {
                 }
             } else if let data = try? await item.loadTransferable(type: Data.self),
                       let attachment = await ImageAttachment.make(from: data) {
-                conversation.attachments.append(attachment)
+                guard conversation.id == targetSessionID else {
+                    cleanupTemporaryItems(stagedVideos)
+                    return
+                }
+                targetConversation.attachments.append(attachment)
             } else {
                 problems.append(String(localized: "The photo couldn't be opened. Try picking it again."))
             }
         }
+        guard conversation.id == targetSessionID else {
+            cleanupTemporaryItems(stagedVideos)
+            return
+        }
+        enqueueVideosForTrim(stagedVideos, sessionID: targetSessionID)
         if !problems.isEmpty { attachError = problems.joined(separator: "\n") }
     }
 
@@ -1003,28 +1056,125 @@ struct ComposerView: View {
         conversation.files.append(file)
     }
 
-    /// Images become image attachments; anything else goes as a file. The API server can only
-    /// take files it can read as text.
+    /// Images become image attachments; videos open the local trimmer; anything else goes as a file.
+    /// The API server can only take files it can read as text.
     private func attachFiles(_ urls: [URL]) async {
-        conversation.pendingAttachmentImports += 1
-        defer { conversation.pendingAttachmentImports -= 1 }
+        let targetConversation = conversation
+        let targetSessionID = targetConversation.id
+        targetConversation.pendingAttachmentImports += 1
+        defer { targetConversation.pendingAttachmentImports -= 1 }
+        var stagedVideos: [VideoTrimQueue.Item] = []
         var problems: [String] = []
         for url in urls {
-            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true, conversation.supportsImages {
+            if conversation.id != targetSessionID {
+                cleanupTemporaryItems(stagedVideos)
+                return
+            }
+            if UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) == true, targetConversation.supportsImages {
                 let data = await Task.detached(priority: .userInitiated) { try? FileAttachment.read(url).data }.value
                 if let data, let attachment = await ImageAttachment.make(from: data) {
-                    conversation.attachments.append(attachment)
+                    guard conversation.id == targetSessionID else {
+                        cleanupTemporaryItems(stagedVideos)
+                        return
+                    }
+                    targetConversation.attachments.append(attachment)
                     continue
                 }
             }
+            if FileAttachment.isVideoURL(url) {
+                guard targetConversation.usesGateway else {
+                    problems.append(FileAttachment.LoadError.videoNeedsGateway.localizedDescription)
+                    continue
+                }
+                do {
+                    let staged = try await Task.detached(priority: .userInitiated) {
+                        try FileAttachment.copyVideoToTemporaryFile(url)
+                    }.value
+                    stagedVideos.append(VideoTrimQueue.Item(
+                        sourceURL: staged.tempURL,
+                        displayName: staged.name,
+                        fileSize: staged.fileSize,
+                        isTemporarySource: true
+                    ))
+                } catch {
+                    problems.append(error.localizedDescription)
+                }
+                continue
+            }
             do {
                 let file = try await Task.detached { try FileAttachment.load(url) }.value
-                try addFile(file)
+                guard conversation.id == targetSessionID else {
+                    cleanupTemporaryItems(stagedVideos)
+                    return
+                }
+                try file.validate(usesGateway: targetConversation.usesGateway, fromPhotos: false)
+                targetConversation.files.append(file)
             } catch {
                 problems.append(error.localizedDescription)
             }
         }
+        guard conversation.id == targetSessionID else {
+            cleanupTemporaryItems(stagedVideos)
+            return
+        }
+        enqueueVideosForTrim(stagedVideos, sessionID: targetSessionID)
         if !problems.isEmpty { attachError = problems.joined(separator: "\n") }
+    }
+
+    private func enqueueVideosForTrim(_ items: [VideoTrimQueue.Item], sessionID: UUID) {
+        guard !items.isEmpty else { return }
+        guard conversation.id == sessionID else {
+            cleanupTemporaryItems(items)
+            return
+        }
+        if var existing = trimQueue, existing.accepts(conversationID: sessionID), existing.isActive {
+            existing.enqueue(items)
+            trimQueue = existing
+        } else {
+            cancelAllPendingTrims()
+            trimQueue = VideoTrimQueue(sessionID: sessionID, items: items)
+        }
+    }
+
+    private func completeCurrentTrim(file: FileAttachment, forSession sessionID: UUID) {
+        guard conversation.id == sessionID,
+              trimQueue?.accepts(conversationID: sessionID) == true else {
+            cancelAllPendingTrims()
+            return
+        }
+        do {
+            try addFile(file, fromPhotos: true)
+        } catch {
+            attachError = error.localizedDescription
+        }
+        if let finished = trimQueue?.advance(), finished.isTemporarySource {
+            FileAttachment.removeTemporaryFile(finished.sourceURL)
+        }
+        if trimQueue?.isActive != true {
+            trimQueue = nil
+        }
+    }
+
+    private func skipCurrentTrim() {
+        if let skipped = trimQueue?.advance(), skipped.isTemporarySource {
+            FileAttachment.removeTemporaryFile(skipped.sourceURL)
+        }
+        if trimQueue?.isActive != true {
+            trimQueue = nil
+        }
+    }
+
+    private func cancelAllPendingTrims() {
+        if let remaining = trimQueue?.cancelAll() {
+            cleanupTemporaryItems(remaining)
+        }
+        trimQueue = nil
+    }
+
+    private func cleanupTemporaryItems(_ items: [VideoTrimQueue.Item]) {
+        for item in items where item.isTemporarySource {
+            FileAttachment.removeTemporaryFile(item.sourceURL)
+        }
     }
 
     // MARK: Dictation
@@ -1652,15 +1802,15 @@ private struct LevelMeter: View {
 
 // MARK: - Files
 
-/// Photos owns the URL only during import. Check its size and read inside the transfer,
-/// keeping the original load error so an oversized video gets the 20 MB explanation.
+/// Photos owns the URL only during import. Copy it to a temporary staging file inside the
+/// transfer without reading large originals into memory so videos over 20 MB can be trimmed.
 private nonisolated struct PickedMovie: Transferable {
-    let result: Result<FileAttachment, FileAttachment.LoadError>
+    let result: Result<(tempURL: URL, name: String, fileSize: Int64), FileAttachment.LoadError>
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(importedContentType: .movie) { received in
             do {
-                return PickedMovie(result: .success(try FileAttachment.load(received.file)))
+                return PickedMovie(result: .success(try FileAttachment.copyVideoToTemporaryFile(received.file)))
             } catch let error as FileAttachment.LoadError {
                 return PickedMovie(result: .failure(error))
             }

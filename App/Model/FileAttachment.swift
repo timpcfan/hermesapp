@@ -84,6 +84,96 @@ nonisolated struct FileAttachment: Identifiable, Equatable, Sendable {
 
     private static let logger = Logger(subsystem: "co.caffeinatedcode.hermes", category: "composer")
 
+    /// Whether a file URL looks like a video attachment by suffix or uniform type.
+    static func isVideoURL(_ url: URL) -> Bool {
+        if FileUpload.videoExtension(for: url.lastPathComponent) != nil { return true }
+        guard let type = UTType(filenameExtension: url.pathExtension) else { return false }
+        return type.conforms(to: .movie) || type.conforms(to: .video)
+    }
+
+    /// Dedicated temporary folder for local pre-send video staging copies.
+    static func videoStagingDirectory() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("HermesVideoTrim", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    /// Deletes a temporary video staging file if present.
+    static func removeTemporaryFile(_ url: URL) {
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Copies a picked video from Photos or Files into a temporary staging file via coordinated
+    /// read without reading large originals into memory, allowing sources over 20 MB to be trimmed.
+    static func copyVideoToTemporaryFile(
+        _ url: URL,
+        preferredExtension: String? = nil
+    ) throws -> (tempURL: URL, name: String, fileSize: Int64) {
+        let accessing = url.startAccessingSecurityScopedResource()
+        defer { if accessing { url.stopAccessingSecurityScopedResource() } }
+
+        let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isUbiquitousItemKey])
+        let isFolder = values?.isDirectory == true
+        let originalName = FileUpload.uploadName(url.lastPathComponent, isFolder: isFolder)
+        guard !isFolder else { throw LoadError.unreadable(originalName) }
+
+        let chosenExt: String = {
+            if let valid = FileUpload.videoExtension(for: originalName) { return valid }
+            if let preferred = preferredExtension?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !preferred.isEmpty {
+                return preferred
+            }
+            let raw = url.pathExtension.lowercased()
+            return raw.isEmpty ? "mov" : raw
+        }()
+
+        let displayName: String = {
+            if FileUpload.videoExtension(for: originalName) != nil {
+                return originalName
+            }
+            let stem = (originalName as NSString).deletingPathExtension
+            let cleanStem = stem.isEmpty ? "video" : stem
+            return "\(cleanStem).\(chosenExt)"
+        }()
+
+        let stagingDir: URL
+        do {
+            stagingDir = try videoStagingDirectory()
+        } catch {
+            throw LoadError.unreadable(displayName)
+        }
+        let destination = stagingDir.appendingPathComponent("source-\(UUID().uuidString).\(chosenExt)")
+
+        var outcome: Result<Int64, LoadError> = .failure(.unreadable(displayName))
+        var coordinationError: NSError?
+        NSFileCoordinator().coordinate(readingItemAt: url, options: [], error: &coordinationError) { readable in
+            do {
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    try FileManager.default.removeItem(at: destination)
+                }
+                try FileManager.default.copyItem(at: readable, to: destination)
+                let attrs = try FileManager.default.attributesOfItem(atPath: destination.path)
+                let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+                if size > 0 {
+                    outcome = .success(size)
+                } else {
+                    try? FileManager.default.removeItem(at: destination)
+                    outcome = .failure(.unreadable(displayName))
+                }
+            } catch {
+                try? FileManager.default.removeItem(at: destination)
+                outcome = .failure(.unreadable(displayName))
+            }
+        }
+        if let coordinationError {
+            try? FileManager.default.removeItem(at: destination)
+            logger.error("attach: a picked video couldn't be read (\(coordinationError.domain, privacy: .public) \(coordinationError.code, privacy: .public))")
+            throw values?.isUbiquitousItem == true ? LoadError.notDownloaded(displayName) : LoadError.unreadable(displayName)
+        }
+        let fileSize = try outcome.get()
+        return (destination, displayName, fileSize)
+    }
+
     /// Reads a file the person picked, inside its security scope.
     static func load(_ url: URL) throws -> FileAttachment {
         let read = try read(url, limit: maximumSize)

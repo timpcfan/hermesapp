@@ -342,6 +342,7 @@
 		D456CC48B7297D0F3E7E80ED /* GatewaySwitcherUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7E0BDA8AE672244126A2D971 /* GatewaySwitcherUITests.swift */; };
 		D4BCCDD0BBD1A880DA1F9418 /* ScreenController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4075AD831B58AF230A738A85 /* ScreenController.swift */; };
 		D561C7773569035599DF228A /* ServerWebStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 29999D4918E10A8DDA6AB156 /* ServerWebStore.swift */; };
+		D63AAB2AAE54965A3DF123F5 /* VideoTrimSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = D442426B2BC23727DE77A81C /* VideoTrimSheet.swift */; };
 		D7B104DB46D5B2D360EED23E /* SetupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F64F1CA13067D78A8E375D18 /* SetupViews.swift */; };
 		D7D72F02DE8256F23E1D558B /* SlashCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE747DB99EB241BB0E0625DC /* SlashCatalog.swift */; };
 		D8C6962FD039AB25D4E10AA6 /* ClipPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC289A9F418A109A87A2C587 /* ClipPlayer.swift */; };
@@ -758,6 +759,7 @@
 		CF4CB0F5734C690D94D5C94A /* BoardParts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BoardParts.swift; sourceTree = "<group>"; };
 		CF8F5504ABF1AFEDBCC0CA7B /* FollowUpTranscript.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FollowUpTranscript.swift; sourceTree = "<group>"; };
 		CFA318054AF92B0EDE167D76 /* CheckpointSheets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CheckpointSheets.swift; sourceTree = "<group>"; };
+		D442426B2BC23727DE77A81C /* VideoTrimSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoTrimSheet.swift; sourceTree = "<group>"; };
 		D4631DC0746326472CC7A178 /* ViewAgentSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ViewAgentSheet.swift; sourceTree = "<group>"; };
 		D57A225A914267D9657C91E4 /* ShareView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareView.swift; sourceTree = "<group>"; };
 		D58CC44A965477EA8833E3AE /* ThingsWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThingsWidgets.swift; sourceTree = "<group>"; };
@@ -1228,6 +1230,7 @@
 				4058AA35167E5C90F3C57FE2 /* FollowUpComposer.swift */,
 				FDE63B9B4552E01494E93B76 /* PillTextView.swift */,
 				8EBCBF43CB09E699F6C87358 /* SlashMenu.swift */,
+				D442426B2BC23727DE77A81C /* VideoTrimSheet.swift */,
 				0C2504B9A0B6DB78391B67F5 /* VoiceRecorderViews.swift */,
 			);
 			path = Composer;
@@ -2316,6 +2319,7 @@
 				EEBB26CBEA825B506837FF01 /* TurnExtras.swift in Sources */,
 				23B57873A2D3008FDE703B31 /* UnreadStore.swift in Sources */,
 				CCB83E5FDF3DEA9C3FBB3032 /* UserBubble.swift in Sources */,
+				D63AAB2AAE54965A3DF123F5 /* VideoTrimSheet.swift in Sources */,
 				ADC946F33135306399661E01 /* ViewAgentSheet.swift in Sources */,
 				12B48C568E5C443FA1378DB1 /* VoiceMessageViews.swift in Sources */,
 				43DD54BB30E936BE9CC68161 /* VoiceRecorder.swift in Sources */,

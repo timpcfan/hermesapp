@@ -90,9 +90,14 @@ struct AppBehaviorProbeTests {
         try handle.close()
         do { _ = try FileAttachment.load(url) }
         catch FileAttachment.LoadError.tooLarge { print("over limit") }
+        let staged = try FileAttachment.copyVideoToTemporaryFile(url)
+        defer { FileAttachment.removeTemporaryFile(staged.tempURL) }
+        print("staged", staged.fileSize == Int64(FileUpload.appLimit + 1), FileManager.default.fileExists(atPath: staged.tempURL.path))
+        FileAttachment.removeTemporaryFile(staged.tempURL)
+        print("cleaned", !FileManager.default.fileExists(atPath: staged.tempURL.path))
         """#
         let output = try AppProbe.run(program)
-        #expect(output.contains("needs gateway\nunsupported\ntrue video.fill\nsynthetic\nover limit"))
+        #expect(output.contains("needs gateway\nunsupported\ntrue video.fill\nsynthetic\nover limit\nstaged true true\ncleaned true"))
     }
 
     @Test func liveActivityRetriesSameTaskAfterTokenRecovers() throws {
