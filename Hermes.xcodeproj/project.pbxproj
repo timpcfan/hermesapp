@@ -271,6 +271,7 @@
 		A77BF4C98592007AC065C5EA /* BotModeSetup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C1963458BBB6FA0E6B9A2E6 /* BotModeSetup.swift */; };
 		A7D155AEEBC48C3997ACB228 /* MonitoringExitsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5374403A6772D04CDC57AAD7 /* MonitoringExitsView.swift */; };
 		A894F7F855A6F1A9F1FD54C0 /* PushAppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ABE779FF5657A35A4130CED /* PushAppDelegate.swift */; };
+		A97C6565ECA1286436828789 /* PromptHistoryController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 24E5D4289A3924922E15B4C0 /* PromptHistoryController.swift */; };
 		AA18313F6D38222C155CA48C /* WebDebug.swift in Sources */ = {isa = PBXBuildFile; fileRef = 56BD38901E3A17519EA63810 /* WebDebug.swift */; };
 		AB458D35ADAE9277CB17A5FB /* SkillsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 042C768AB2907943B7677D15 /* SkillsView.swift */; };
 		AB8ABC06F2FB77A0DEFBF460 /* RowCountUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9C824EFFEA9BFDA9D3771D52 /* RowCountUITests.swift */; };
@@ -500,6 +501,7 @@
 		227CC70F5635186C441A8067 /* PluginCatalogViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PluginCatalogViews.swift; sourceTree = "<group>"; };
 		23137A90C3B1CD64BA1D3CBD /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		23AD683C8EEECDC0558E71CB /* RemoteImage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteImage.swift; sourceTree = "<group>"; };
+		24E5D4289A3924922E15B4C0 /* PromptHistoryController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PromptHistoryController.swift; sourceTree = "<group>"; };
 		25C267B6930839E138267F12 /* TalkActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TalkActivity.swift; sourceTree = "<group>"; };
 		25C62148CB914F130DA29402 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		297D336580815453ECE1FE1A /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
@@ -919,6 +921,7 @@
 				7CA0BB83A82A59A27A029BAF /* PluginHubModel.swift */,
 				BCE8194331DB2E9630C792EE /* Preferences.swift */,
 				BD6BD8207EE8F9466A5B0CDC /* ProjectsModel.swift */,
+				24E5D4289A3924922E15B4C0 /* PromptHistoryController.swift */,
 				4C0236D483FE387F98D69F83 /* QuoteMemory.swift */,
 				DB15EAEFAB7E7C3B22F6B3FF /* ReadRecheck.swift */,
 				48A9032046947526C76D5936 /* RoutinesModel.swift */,
@@ -2227,6 +2230,7 @@
 				005F280627119756BBB2B50E /* ProfileAvatarView.swift in Sources */,
 				9DC958436E9973036AFEC4D8 /* ProfileRailView.swift in Sources */,
 				8E42EEE8EA83A2CD2ED2698C /* ProjectsModel.swift in Sources */,
+				A97C6565ECA1286436828789 /* PromptHistoryController.swift in Sources */,
 				703E21C663C783747A82B647 /* ProviderKeySheet.swift in Sources */,
 				A894F7F855A6F1A9F1FD54C0 /* PushAppDelegate.swift in Sources */,
 				4BF8831034DFAB61E75EDC3B /* PushCenter+Conversations.swift in Sources */,

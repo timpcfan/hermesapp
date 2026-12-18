@@ -759,9 +759,112 @@ final class ConversationModel: Identifiable {
         return stableKey ?? waitingChat?.key
     }
 
+    /// Safe, confirmed user plain-text prompts from this conversation (most recent first) for
+    /// composer prompt-history completion. Never persisted to disk.
+    private(set) var localPromptHistory: [String] = []
+    @ObservationIgnored private var confirmedLocalPrompts: [String] = []
+    @ObservationIgnored private var declinedRemotePrompts: Set<String> = []
+    @ObservationIgnored private var pendingHandTypedPrompts: [String: HandTypedPromptRoute] = [:]
+
+    private struct HandTypedPromptRoute {
+        let submissionID: String
+        let rawText: String
+        let scope: PromptHistoryScope?
+        weak var roster: BotRoster?
+    }
+
+    /// The resolved profile name used for prompt-history RPC scoping.
+    var promptHistoryProfile: String {
+        ProfileRows.profileName(gatewayProfile, home: workspace?.bot.profileName)
+    }
+
+    /// Active connection + profile scope for prompt history, or nil when this conversation has no
+    /// live dedicated gateway socket (never borrows another connection).
+    var promptHistoryScope: PromptHistoryScope? {
+        guard let roster = gatewayRoster, let connectionID = roster.promptHistoryConnectionID else { return nil }
+        return PromptHistoryScope(connectionID: connectionID, profile: promptHistoryProfile)
+    }
+
+    /// The socket prompt-history calls go over (`PromptHistoryController`), strictly bound to this
+    /// conversation's own gateway roster.
+    var gatewayRosterForPromptHistory: BotRoster? { gatewayRoster }
+
+    private func registerHandTypedPrompt(
+        submissionID: String,
+        rawText: String,
+        hasReferences: Bool,
+        hasAttachments: Bool,
+        hasSkills: Bool,
+        hasQuotes: Bool,
+        hasCommand: Bool
+    ) {
+        guard !hasReferences, !hasAttachments, !hasSkills, !hasQuotes, !hasCommand,
+              PromptHistoryFilter.isSafePlainUserPrompt(rawText) else { return }
+        pendingHandTypedPrompts[submissionID] = HandTypedPromptRoute(
+            submissionID: submissionID,
+            rawText: rawText,
+            scope: promptHistoryScope,
+            roster: gatewayRoster
+        )
+    }
+
+    private func discardHandTypedPrompt(submissionID: String) {
+        pendingHandTypedPrompts.removeValue(forKey: submissionID)
+    }
+
+    private func confirmHandTypedPrompt(submissionID: String) {
+        guard let route = pendingHandTypedPrompts.removeValue(forKey: submissionID) else { return }
+        if let scope = route.scope, let roster = route.roster, let workspace {
+            workspace.promptHistory.recordAcceptedSend(
+                text: route.rawText,
+                route: scope,
+                submissionID: route.submissionID,
+                roster: roster
+            ) { [weak self] outcome in
+                guard let self else { return }
+                switch outcome {
+                case .remembered, .fallback:
+                    self.rememberConfirmedLocalPrompt(route.rawText)
+                case .declined:
+                    // `remembered == false`: do not echo into local or remote cache.
+                    self.declinedRemotePrompts.insert(route.rawText)
+                    self.confirmedLocalPrompts.removeAll { $0 == route.rawText }
+                    self.refreshLocalPromptHistory()
+                }
+            }
+        } else {
+            // No connected gateway socket: silently keep only safe local current-chat history.
+            rememberConfirmedLocalPrompt(route.rawText)
+        }
+    }
+
+    private func rememberConfirmedLocalPrompt(_ text: String) {
+        guard !declinedRemotePrompts.contains(text),
+              PromptHistoryFilter.isSafePlainUserPrompt(text) else { return }
+        confirmedLocalPrompts.removeAll { $0 == text }
+        confirmedLocalPrompts.insert(text, at: 0)
+        if confirmedLocalPrompts.count > PromptHistoryFilter.maxEntries {
+            confirmedLocalPrompts.removeLast(confirmedLocalPrompts.count - PromptHistoryFilter.maxEntries)
+        }
+        refreshLocalPromptHistory()
+    }
+
+    private func refreshLocalPromptHistory() {
+        let fromRaw = PromptHistoryFilter.localCandidates(from: rawMessages)
+        let merged = PromptHistoryFilter.sanitizeEntries(confirmedLocalPrompts + fromRaw)
+            .filter { !declinedRemotePrompts.contains($0) }
+        if merged != localPromptHistory {
+            localPromptHistory = merged
+        }
+    }
+
     /// The gateway was removed: what this chat kept on the device goes too (how sent messages
     /// were made, the goal, messages waiting to send).
     func forgetLocalData() {
+        pendingHandTypedPrompts.removeAll()
+        confirmedLocalPrompts.removeAll()
+        declinedRemotePrompts.removeAll()
+        localPromptHistory = []
         var keys: Set<String> = []
         if let stableKey { keys.insert(stableKey) }
         if let queueKey { keys.insert(queueKey) }
@@ -1840,6 +1943,7 @@ final class ConversationModel: Identifiable {
         rowsGeneration += 1
         let existing = Set(items.map(\.id))
         rawMessages = messages
+        refreshLocalPromptHistory()
         workspace?.widgets.ingest(messages: messages)
         var built = prebuilt ?? TranscriptBuilder.build(Self.fromTurnStart(messages, hasEarlier: hasEarlierMessages), hidesSilence: botName != nil)
         if sentTurns == 0, completedTurns == 0, !built.isEmpty { openedWithHistory = true }
@@ -2711,23 +2815,37 @@ final class ConversationModel: Identifiable {
         applyQuotes(to: &parts)
         let images = attachments
         let documents = files
+        let rawTyped = parts.body
+        let hadReferences = !parts.references.isEmpty
+        let hadSkills = !parts.skills.isEmpty
+        let hadQuotes = !localPassages.isEmpty
         draft = ""
         draftReferences = []
         attachments = []
         files = []
         skills = []
+        let messageID = UUID()
+        registerHandTypedPrompt(
+            submissionID: messageID.uuidString,
+            rawText: rawTyped,
+            hasReferences: hadReferences,
+            hasAttachments: !images.isEmpty || !documents.isEmpty,
+            hasSkills: hadSkills,
+            hasQuotes: hadQuotes,
+            hasCommand: false
+        )
         if waitsForChat || queues {
             // Another Hermes process holds the chat, or a turn this one can't steer: this waits
             // behind what already does, and goes when the chat is free.
             if isStopping { sendsAfterStop = true }
-            let item = QueuedFollowUp(text: parts.body, parts: parts.hasStructure ? parts : nil, skills: parts.skills,
+            let item = QueuedFollowUp(id: messageID, text: parts.body, parts: parts.hasStructure ? parts : nil, skills: parts.skills,
                                       images: images, files: documents)
             QuoteMemory.bind(message: item.text, passages: localPassages, localRowID: "queue-\(item.id)", chat: inboxKey)
             animateRows { queue.append(item) }
             sentPast(passing)
             return
         }
-        start(text: parts.body, images: images, files: documents, skills: parts.skills, parts: parts, quotePassages: localPassages)
+        start(id: messageID, text: parts.body, images: images, files: documents, skills: parts.skills, parts: parts, quotePassages: localPassages)
         sentPast(passing)
         ChatSounds.play(.sent)
     }
@@ -3721,6 +3839,11 @@ final class ConversationModel: Identifiable {
         // The quotes go with it whichever way it goes; Steer and Redirect take text, so they
         // carry them as block quotes in front of the words.
         let localPassages = replyingTo.passages
+        let rawTyped = parts.body
+        let hadReferences = !parts.references.isEmpty
+        let hadSkills = !parts.skills.isEmpty
+        let hadQuotes = !localPassages.isEmpty
+        let isFreshHandTyped = editingQueued == nil
         applyQuotes(to: &parts)
         let originalIndex = editingQueued?.index
         draft = ""
@@ -3733,6 +3856,17 @@ final class ConversationModel: Identifiable {
             id: editingQueued?.original.id ?? UUID(), text: parts.body, parts: parts.hasStructure ? parts : nil,
             skills: parts.skills, images: images, files: documents
         )
+        if isFreshHandTyped {
+            registerHandTypedPrompt(
+                submissionID: item.id.uuidString,
+                rawText: rawTyped,
+                hasReferences: hadReferences,
+                hasAttachments: hasAttachments,
+                hasSkills: hadSkills,
+                hasQuotes: hadQuotes,
+                hasCommand: false
+            )
+        }
         QuoteMemory.bind(message: item.text, passages: localPassages, localRowID: "queue-\(item.id)", chat: inboxKey, replacing: editingQueued != nil)
         if let editing = editingQueued {
             editingQueued = nil
@@ -3761,21 +3895,21 @@ final class ConversationModel: Identifiable {
             } else if picked == .steer {
                 // While a question waits, Hermes reads it only after the answer
                 // (`followUpBubbleAfterAnswer`).
-                steer(item.text, whileQuestionWaits: route != .none && route != .message(.approvalFirst), passages: localPassages)
+                steer(item.text, whileQuestionWaits: route != .none && route != .message(.approvalFirst), passages: localPassages, handTypedSubmissionID: isFreshHandTyped ? item.id.uuidString : nil)
             } else {
-                redirect(item.text, passages: localPassages)
+                redirect(item.text, passages: localPassages, handTypedSubmissionID: isFreshHandTyped ? item.id.uuidString : nil)
             }
         case .askAside:
-            askAside(item.text, passages: localPassages)
+            askAside(item.text, passages: localPassages, handTypedSubmissionID: isFreshHandTyped ? item.id.uuidString : nil)
         case .background:
-            runInBackground(item.text, passages: localPassages)
+            runInBackground(item.text, passages: localPassages, handTypedSubmissionID: isFreshHandTyped ? item.id.uuidString : nil)
         }
     }
 
     /// Steer: Hermes reads the note after the step it's on and keeps going (`session.steer`). It
     /// only ever goes into the running turn; when that turn can't take it, it goes as the next
     /// message instead, in Up Next (`SteerOutcome`, `docs/chat.md` §4c).
-    private func steer(_ text: String, whileQuestionWaits: Bool = false, passages: [QuotedReply.Passage] = []) {
+    private func steer(_ text: String, whileQuestionWaits: Bool = false, passages: [QuotedReply.Passage] = [], handTypedSubmissionID: String? = nil) {
         let record = addSteer(text, whileQuestionWaits: whileQuestionWaits, passages: passages)
         if turnUsesGateway, gatewayRoster != nil {
             let turnID = live?.turn.id
@@ -3788,7 +3922,7 @@ final class ConversationModel: Identifiable {
                 guard let self else { return }
                 guard let roster = gatewayRoster, let runtime = runtimeSessionID, isWorking else {
                     // It never went: the turn ended, or the chat isn't attached again yet.
-                    settleSteer(record, .nextMessage, reason: sendsNextReason(for: nil))
+                    settleSteer(record, .nextMessage, reason: sendsNextReason(for: nil), handTypedSubmissionID: handTypedSubmissionID)
                     return
                 }
                 var result: JSONValue?
@@ -3801,7 +3935,7 @@ final class ConversationModel: Identifiable {
                     failure = error
                 }
                 let compacting = live?.isCompacting == true
-                settleSteer(record, SteerOutcome.steer(result: result, error: failure, compacting: compacting), reason: sendsNextReason(for: failure))
+                settleSteer(record, SteerOutcome.steer(result: result, error: failure, compacting: compacting), reason: sendsNextReason(for: failure), handTypedSubmissionID: handTypedSubmissionID)
             }
         } else if let runID = live?.runID, let client = workspace?.client {
             Task {
@@ -3811,10 +3945,10 @@ final class ConversationModel: Identifiable {
                 } catch {
                     failure = error
                 }
-                settleSteer(record, SteerOutcome.apiServer(error: failure), reason: sendsNextReason(for: failure))
+                settleSteer(record, SteerOutcome.apiServer(error: failure), reason: sendsNextReason(for: failure), handTypedSubmissionID: handTypedSubmissionID)
             }
         } else {
-            settleSteer(record, .nextMessage, reason: sendsNextReason(for: nil))
+            settleSteer(record, .nextMessage, reason: sendsNextReason(for: nil), handTypedSubmissionID: handTypedSubmissionID)
         }
     }
 
@@ -3825,15 +3959,16 @@ final class ConversationModel: Identifiable {
     }
 
     /// What Hermes did with a steer or a redirect sent while a tool ran (`SteerOutcome`).
-    private func settleSteer(_ id: String, _ outcome: SteerOutcome, reason: SendsNextReason) {
+    private func settleSteer(_ id: String, _ outcome: SteerOutcome, reason: SendsNextReason, handTypedSubmissionID: String? = nil) {
         switch outcome {
         case .accepted, .redirected:
-            break // the next step after this one reads it
+            if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
         case .unknown:
             // The answer was lost and Hermes may have read it: it stays waiting, and the stored
             // turn says whether it was read (`settleSteers`). Never sent again by itself.
-            break
+            if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
         case .heldByHermes:
+            if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
             guard let record = followUps.first(where: { $0.id == id }) else { return }
             let item = QueuedFollowUp(text: record.text)
             let passages = openQuoted(record.text, localRowID: record.id).draft.passages
@@ -3843,6 +3978,7 @@ final class ConversationModel: Identifiable {
                 holdOnGateway(record.text, item: item)
             }
         case .nextMessage:
+            if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
             sendsNextInstead(id, reason: reason)
         }
     }
@@ -3909,9 +4045,9 @@ final class ConversationModel: Identifiable {
     }
 
     /// Redirect: stops what Hermes is doing and changes course (`session.redirect`).
-    private func redirect(_ text: String, passages: [QuotedReply.Passage] = []) {
+    private func redirect(_ text: String, passages: [QuotedReply.Passage] = [], handTypedSubmissionID: String? = nil) {
         guard turnUsesGateway, let roster = gatewayRoster, let runtime = runtimeSessionID else {
-            steer(text, passages: passages)
+            steer(text, passages: passages, handTypedSubmissionID: handTypedSubmissionID)
             return
         }
         let turnID = live?.turn.id
@@ -3932,20 +4068,24 @@ final class ConversationModel: Identifiable {
                                                   toolRunning: toolRunning) {
             case .steerRunningTool:
                 // Hermes never stops a tool for a redirect: it goes in with the tool's result.
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 addSteer(text, wasRedirect: true, passages: passages)
             case .changeCourse:
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 changeCourse(text, passages: passages)
             case .acceptedIntoStoredTurn:
                 // Hermes took it into the turn, but that turn has already ended here: its stored
                 // rows carry the redirect, so queueing it would send it a second time.
-                break
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
             case .holdForNextTurn:
                 // The agent was still starting, or the chat is being compacted: next turn.
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 let item = QueuedFollowUp(text: text)
                 QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
                 animateRows { holdOnGateway(text, item: item) }
             case .nextMessage:
                 // The reply ended first, or Hermes refused it: it goes as the next message.
+                if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 let before = queue.prefix { $0.note?.sendsNext == true }.count
                 let item = QueuedFollowUp(text: text, note: .sendsNextInstead(sendsNextReason(for: failure)))
                 QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
@@ -3955,6 +4095,7 @@ final class ConversationModel: Identifiable {
                 // The answer was lost: Hermes may have changed course with it, so it isn't given
                 // back to send again. It waits like a steer, and the stored turn says whether it
                 // was read (`settleSteers`).
+                if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 addSteer(text, wasRedirect: true, answerLost: true, passages: passages)
             }
         }
@@ -4122,9 +4263,10 @@ final class ConversationModel: Identifiable {
     }
 
     /// Ask Aside: a side question answered while the turn keeps going (`prompt.btw`).
-    private func askAside(_ text: String, passages: [QuotedReply.Passage] = []) {
+    private func askAside(_ text: String, passages: [QuotedReply.Passage] = [], handTypedSubmissionID: String? = nil) {
         guard let roster = gatewayRoster, let runtime = runtimeSessionID else {
             // No live chat to ask beside: it goes as the next message, and its row says so.
+            if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
             let item = QueuedFollowUp(text: text, note: .sendsNextInstead(.noAside))
             QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
             animateRows { queue.append(item) }
@@ -4133,10 +4275,12 @@ final class ConversationModel: Identifiable {
         Task {
             do {
                 let result = try await roster.request("prompt.btw", ["session_id": .string(runtime), "text": .string(text)])
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 let id = result["task_id"]?.stringValue ?? UUID().uuidString
                 QuoteMemory.bind(message: text, passages: passages, localRowID: "aside-\(id)", chat: inboxKey)
                 asides.append(Aside(id: id, question: text, answer: nil))
             } catch {
+                if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 banner = HermesError.botMode(error)
                 restoreUnsent(text, passages: passages)
             }
@@ -4144,10 +4288,11 @@ final class ConversationModel: Identifiable {
     }
 
     /// Run in Background: another Hermes works on it (`prompt.background`); the answer lands here.
-    private func runInBackground(_ prompt: String, passages: [QuotedReply.Passage] = []) {
+    private func runInBackground(_ prompt: String, passages: [QuotedReply.Passage] = [], handTypedSubmissionID: String? = nil) {
         guard let roster = gatewayRoster else {
             // Over the API server nothing runs beside the chat: it goes as the next message
             // instead of being dropped, and its row says so.
+            if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
             let item = QueuedFollowUp(text: prompt, note: .sendsNextInstead(.noBackground))
             QuoteMemory.bind(message: prompt, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
             animateRows { queue.append(item) }
@@ -4160,10 +4305,12 @@ final class ConversationModel: Identifiable {
             do {
                 let runtime = try await ensureRuntime()
                 let result = try await roster.request("prompt.background", ["session_id": .string(runtime), "text": .string(prompt)])
+                if let handTypedSubmissionID { confirmHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 record.taskID = result["task_id"]?.stringValue
                 if let index = followUps.firstIndex(where: { $0.id == record.id }) { followUps[index].taskID = record.taskID }
                 if let id = record.taskID { backgroundPrompts[id] = prompt }
             } catch {
+                if let handTypedSubmissionID { discardHandTypedPrompt(submissionID: handTypedSubmissionID) }
                 followUps.removeAll { $0.id == record.id }
                 banner = HermesError.botMode(error)
                 restoreUnsent(prompt, passages: passages)
@@ -4353,10 +4500,14 @@ final class ConversationModel: Identifiable {
 
     func removeQueued(_ item: QueuedFollowUp) {
         guard attachmentSteers[item.id] == nil else { return }
+        discardHandTypedPrompt(submissionID: item.id.uuidString)
         queue.removeAll { $0.id == item.id }
     }
 
     func clearQueue() {
+        for item in queue where attachmentSteers[item.id] == nil {
+            discardHandTypedPrompt(submissionID: item.id.uuidString)
+        }
         queue.removeAll { attachmentSteers[$0.id] == nil }
     }
 
@@ -4385,6 +4536,7 @@ final class ConversationModel: Identifiable {
         guard attachmentSteers[item.id] == nil else { return }
         if editingQueued != nil { cancelEditingQueued() }
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
+        discardHandTypedPrompt(submissionID: item.id.uuidString)
         if hasDraftText || !replyingTo.isEmpty { stashedDraft = (draft, draftReferences, replyingTo) }
         queue.remove(at: index)
         editingQueued = EditingQueued(original: item, index: index)
@@ -4580,7 +4732,7 @@ final class ConversationModel: Identifiable {
             turnTask = Task { await runGatewayTurn(text: text, images: images, files: files, messageID: id) }
             return
         }
-        turnTask = Task { await runTurn(text: text, images: images, files: files, entryID: entry.id) }
+        turnTask = Task { await runTurn(text: text, images: images, files: files, entryID: entry.id, messageID: id) }
     }
 
     /// The API server has no upload: readable files go inline after the message.
@@ -4596,7 +4748,7 @@ final class ConversationModel: Identifiable {
         return parts.joined(separator: "\n\n")
     }
 
-    private func runTurn(text: String, images: [ImageAttachment], files: [FileAttachment], entryID: String) async {
+    private func runTurn(text: String, images: [ImageAttachment], files: [FileAttachment], entryID: String, messageID: UUID = UUID()) async {
         guard let workspace, let client = workspace.client else { return }
         backgroundActivity.begin("Hermes reply")
         defer { backgroundActivity.end() }
@@ -4646,6 +4798,7 @@ final class ConversationModel: Identifiable {
                             idempotencyKey: idempotencyKey
                         )
                         endDelivery()
+                        confirmHandTypedPrompt(submissionID: messageID.uuidString)
                         apply(.runStarted(runID: runID))
                         // Kept until its end is heard: a relaunch meanwhile asks it how it stands.
                         keptTurn.runID = runID
@@ -4676,6 +4829,7 @@ final class ConversationModel: Identifiable {
             }
             if live?.runID == nil, SendFailure.overHTTP(error) != .mayHaveArrived {
                 // Nothing started on the server; give the message back to the composer.
+                discardHandTypedPrompt(submissionID: messageID.uuidString)
                 restoreDraft(text: text, images: images, files: files, error: error)
                 return
             }
@@ -6238,6 +6392,7 @@ extension ConversationModel {
                 guard await roster.untilConnected() else { throw CancellationError() }
                 var runtime = try await ensureRuntime()
                 guard try await roster.allowsPromptPhotos(images.count) else {
+                    discardHandTypedPrompt(submissionID: messageID.uuidString)
                     isBotTurnOpen = false
                     restoreDraft(text: text, images: images, files: files, error: PromptSubmitContract.photoLimitRefusal)
                     return
@@ -6360,6 +6515,7 @@ extension ConversationModel {
                 guard let answer else {
                     // The answer never came, and the stored chat holds the message and its reply:
                     // the turn ended while the socket said nothing, and its stored rows take over.
+                    confirmHandTypedPrompt(submissionID: messageID.uuidString)
                     turnGate.take()
                     if live?.isFinished == false { apply(.completed(output: nil, usage: nil, runtime: nil)) }
                     await finishBotTurn()
@@ -6369,6 +6525,7 @@ extension ConversationModel {
                 // The session authority's receipt says only that it took it: sent here with no turn
                 // seen, the turn that comes is this message's.
                 let outcome = SubmitAnswer(result: answer)
+                confirmHandTypedPrompt(submissionID: messageID.uuidString)
                 if outcome.ownsTheNextTurn, let quote = turnQuote, quote.id == messageID, quote.text == text {
                     QuoteMemory.bind(message: text, passages: quote.passages, rowID: outcome.userRowID, chat: inboxKey)
                 }
@@ -6422,6 +6579,7 @@ extension ConversationModel {
                     switch arrival {
                     case .running:
                         // Attached again: the turn running is this message's.
+                        confirmHandTypedPrompt(submissionID: messageID.uuidString)
                         turnGate.take()
                         if live?.runID == nil, let runtime = runtimeSessionID { apply(.runStarted(runID: runtime)) }
                         await waitForBotTurn()
@@ -6429,12 +6587,14 @@ extension ConversationModel {
                         return
                     case .answered:
                         // Done already: the stored chat has it, and its reply.
+                        confirmHandTypedPrompt(submissionID: messageID.uuidString)
                         if live?.isFinished == false { apply(.completed(output: nil, usage: nil, runtime: nil)) }
                         await finishBotTurn()
                         return
                     case .unfollowed:
                         // Its turn may still be running where this chat can't follow it: the card offers
                         // a reload, not a retry, and the chat reloads by itself until it's attached again.
+                        discardHandTypedPrompt(submissionID: messageID.uuidString)
                         failureIsRetryable = false
                         live?.markFailed(String(localized: "Couldn't reconnect to this chat. Reload to see how it ended."))
                         await finishBotTurn()
@@ -6443,6 +6603,7 @@ extension ConversationModel {
                     case .unknown:
                         // Hermes may still take it, so it isn't sent again by itself: the card says so
                         // and offers Send Again, and goes once the message shows up (`unconfirmed`).
+                        discardHandTypedPrompt(submissionID: messageID.uuidString)
                         failureIsRetryable = false
                         live?.markFailed(String(localized: "Couldn't tell whether Hermes got this message. It may still show up; if it doesn't, send it again."))
                         await finishBotTurn()
@@ -6456,6 +6617,7 @@ extension ConversationModel {
                     // The gateway didn't confirm it in time and may have it queued (SESSION_OWNER_UNCONFIRMED):
                     // like a lost answer, never sent again by itself and never around it over the API
                     // server. The card says so, offers Reload, and Send Again only as the person's choice.
+                    discardHandTypedPrompt(submissionID: messageID.uuidString)
                     ConnectionLog.logger.notice("chat: the gateway didn't confirm a message; it isn't sent again by itself")
                     endDelivery()
                     isBotTurnOpen = false
@@ -6471,6 +6633,7 @@ extension ConversationModel {
                    !(live?.turn.steps.isEmpty == false) {
                     // Hermes said why (`docs/chat.md` §4d). Never around it: the API server would be
                     // a second writer, or a second copy of a message the gateway may hold.
+                    discardHandTypedPrompt(submissionID: messageID.uuidString)
                     isBotTurnOpen = false
                     refused(refusal, text: text, images: images, files: files)
                     return
@@ -6480,14 +6643,25 @@ extension ConversationModel {
                     // if nothing started. Never around an answer Hermes gave: that would be a second
                     // writer, or a second copy of a message it may hold.
                     if live?.runID == nil, workspace?.client != nil, !runsInAnotherProfile, !(error is CancellationError) {
+                        if let existing = pendingHandTypedPrompts[messageID.uuidString] {
+                            // Fell back to legacy HTTP API server: clear gateway socket route so
+                            // confirmation never calls `prompt.history.add` over a dead socket.
+                            pendingHandTypedPrompts[messageID.uuidString] = HandTypedPromptRoute(
+                                submissionID: existing.submissionID,
+                                rawText: existing.rawText,
+                                scope: nil,
+                                roster: nil
+                            )
+                        }
                         isBotTurnOpen = false
                         turnUsesGateway = false
                         runtimeSessionID = nil
-                        await runTurn(text: text, images: images, files: files, entryID: pendingUser?.id ?? "")
+                        await runTurn(text: text, images: images, files: files, entryID: pendingUser?.id ?? "", messageID: messageID)
                         return
                     }
                 }
                 if live?.runID == nil, !(live?.turn.steps.isEmpty == false) {
+                    discardHandTypedPrompt(submissionID: messageID.uuidString)
                     isBotTurnOpen = false
                     restoreDraft(text: text, images: images, files: files, error: error is CancellationError ? error : HermesError.botMode(error))
                     return

@@ -462,8 +462,8 @@ struct PromptHistoryStoreTests {
             added.withLock { $0.append((params["profile"]?.stringValue, params["text"]?.stringValue)) }
             return .object(["ok": .bool(true), "remembered": .bool(true)])
         }
-        #expect(first == true)
-        #expect(duplicate == false)
+        #expect(first == .remembered)
+        #expect(duplicate == .fallback)
         let afterFirst = added.withLock { $0 }
         #expect(afterFirst.count == 1)
         #expect(afterFirst[0].0 == "alpha")
@@ -475,7 +475,7 @@ struct PromptHistoryStoreTests {
             added.withLock { $0.append((params["profile"]?.stringValue, params["text"]?.stringValue)) }
             return .object(["ok": .bool(true), "remembered": .bool(false)])
         }
-        #expect(unremembered == false)
+        #expect(unremembered == .declined)
         #expect(added.withLock { $0.count } == 2)
         #expect(await store.entries(for: scopeA) == ["check release notes"])
 
@@ -484,7 +484,7 @@ struct PromptHistoryStoreTests {
             added.withLock { $0.append(("unexpected", "unexpected")) }
             return .object(["ok": .bool(true), "remembered": .bool(true)])
         }
-        #expect(sensitive == false)
+        #expect(sensitive == .fallback)
         #expect(added.withLock { $0.count } == 2)
 
         // Switching to scopeB while scopeA send finishes still sends to route scopeA,
@@ -494,7 +494,7 @@ struct PromptHistoryStoreTests {
             added.withLock { $0.append((params["profile"]?.stringValue, params["text"]?.stringValue)) }
             return .object(["ok": .bool(true), "remembered": .bool(true)])
         }
-        #expect(crossScope == true)
+        #expect(crossScope == .remembered)
         #expect(added.withLock { $0.last?.0 } == "alpha")
         #expect(await store.entries(for: scopeB).isEmpty)
     }

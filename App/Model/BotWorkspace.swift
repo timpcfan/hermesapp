@@ -488,6 +488,8 @@ final class BotWorkspace: Identifiable {
     var openedFile: GatewayFile?
     /// Bot Mode, when this gateway has a Hermes backend linked.
     private(set) var roster: BotRoster?
+    /// In-memory prompt history cache isolated by connection identity and profile.
+    let promptHistory = PromptHistoryController()
     var sidebarMode: SidebarMode {
         didSet {
             guard sidebarMode != oldValue else { return }
@@ -989,6 +991,7 @@ final class BotWorkspace: Identifiable {
         switch (roster, link) {
         case (nil, let link?):
             resetDomainProbes()
+            promptHistory.clear()
             let roster = BotRoster(botID: id, link: link, credential: app?.backendCredential(for: bot), store: store)
             roster.workspace = self
             self.roster = roster
@@ -1000,6 +1003,7 @@ final class BotWorkspace: Identifiable {
             }
         case (let roster?, nil):
             resetDomainProbes()
+            promptHistory.clear()
             roster.tearDown()
             self.roster = nil
             sidebarMode = .chats
@@ -1018,9 +1022,11 @@ final class BotWorkspace: Identifiable {
         case (let roster?, let link?):
             if link != roster.link || stopped != nil {
                 resetDomainProbes()
+                promptHistory.clear()
                 roster.update(link: link, stopped: stopped)
             } else if signInChanged || profileChanged {
                 resetDomainProbes()
+                promptHistory.clear()
                 Task { await roster.reconnectNow(refreshCredential: signInChanged) }
             }
         case (nil, nil):
@@ -2263,8 +2269,10 @@ final class BotWorkspace: Identifiable {
         guard bot.backend != nil else { return }
         switch state {
         case .idle:
+            promptHistory.clear()
             if !connection.isOnline { connection = .idle }
         case .connecting:
+            promptHistory.clear()
             if !connection.isOnline { connection = .connecting }
         case .online(let version):
             // A stale online state from before a reconnect must not outrun the socket.
@@ -2282,6 +2290,7 @@ final class BotWorkspace: Identifiable {
                 }
             }
         case .signInRequired(let reason):
+            promptHistory.clear()
             updateBusy { $0.reset() }
             connection = .failed(.server(
                 status: 401,
@@ -2289,6 +2298,7 @@ final class BotWorkspace: Identifiable {
                 message: reason ?? String(localized: "Sign in to \(bot.name) again.")
             ))
         case .failed(let message):
+            promptHistory.clear()
             updateBusy { $0.reset() }
             if !store.isVerified(bot) {
                 connection = .failed(.keychainUnavailable)

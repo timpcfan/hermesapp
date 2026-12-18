@@ -107,6 +107,17 @@ public enum PromptHistoryRPC {
 public actor PromptHistoryStore {
     public typealias Transport = @Sendable (_ method: String, _ params: [String: JSONValue]) async throws -> JSONValue
 
+    /// Outcome of recording a confirmed hand-typed prompt via `prompt.history.add`.
+    public enum RecordOutcome: Equatable, Sendable {
+        /// Server returned `ok == true && remembered == true`.
+        case remembered
+        /// Server explicitly returned `ok == false` or `remembered == false` (must not echo).
+        case declined
+        /// Skipped locally (unsafe/duplicate/suppressed) or failed transport/legacy/permission;
+        /// caller falls back silently to current-chat history.
+        case fallback
+    }
+
     /// Coalesced refresh window for `prompt.history.list` on the same active scope.
     public static let refreshInterval: TimeInterval = 60
 
@@ -219,21 +230,21 @@ public actor PromptHistoryStore {
     }
 
     /// Asynchronously records a confirmed hand-typed plain-text prompt once (`submissionID`
-    /// deduplicated), bound to its send-time `route`. Returns true only when the server answered
-    /// `ok == true && remembered == true`. Never echoes into local memory when `remembered == false`.
+    /// deduplicated), bound to its send-time `route`. Never echoes into local memory when
+    /// `remembered == false`.
     @discardableResult
     public func recordAcceptedSend(
         text: String,
         route: PromptHistoryScope,
         submissionID: String,
         transport: Transport
-    ) async -> Bool {
-        guard PromptHistoryFilter.isSafePlainUserPrompt(text) else { return false }
+    ) async -> RecordOutcome {
+        guard PromptHistoryFilter.isSafePlainUserPrompt(text) else { return .fallback }
         guard !unsupportedConnections.contains(route.connectionID),
               !forbiddenScopes.contains(route) else {
-            return false
+            return .fallback
         }
-        guard reserveSubmission(submissionID) else { return false }
+        guard reserveSubmission(submissionID) else { return .fallback }
 
         let sendEpoch = epoch
         do {
@@ -241,7 +252,7 @@ public actor PromptHistoryStore {
             let parsed = PromptHistoryRPC.parseAddResult(result)
             guard parsed.ok, parsed.remembered else {
                 // `remembered == false` must not echo into the in-memory cache.
-                return false
+                return .declined
             }
             // Only echo into the active in-memory cache if we are still on the exact same scope
             // and epoch; never leak into another profile or post-disconnect state.
@@ -252,7 +263,7 @@ public actor PromptHistoryStore {
                     activeEntries.removeLast(activeEntries.count - PromptHistoryFilter.maxEntries)
                 }
             }
-            return true
+            return .remembered
         } catch {
             if activeScope?.connectionID == route.connectionID {
                 switch PromptHistoryRPC.classifyFailure(error) {
@@ -264,7 +275,7 @@ public actor PromptHistoryStore {
                     break
                 }
             }
-            return false
+            return .fallback
         }
     }
 

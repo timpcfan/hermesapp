@@ -144,6 +144,9 @@ final class BotRoster {
     var backendClient: BackendClient { client }
     // Observed: `isConnected` reads it.
     private var socket: GatewaySocket?
+    /// Monotonically bumped on every socket connect, disconnect, and close so prompt history
+    /// strictly isolates connections and rejects stale responses across reconnects.
+    private var promptHistoryEpoch: UInt64 = 0
     @ObservationIgnored private var pumpTask: Task<Void, Never>?
     @ObservationIgnored private var pollTask: Task<Void, Never>?
     @ObservationIgnored private var reconnectTask: Task<Void, Never>?
@@ -588,6 +591,7 @@ final class BotRoster {
                 Task { await previous.close() }
             }
             self.socket = socket
+            promptHistoryEpoch &+= 1
             // Quiet for minutes while the gateway on the same machine answers: the dashboard is
             // frozen, not gone. A new socket would wait on the same loop, so this one is kept, and
             // the status says the Mac is busy rather than a plain "Connected" (the next roster read
@@ -990,6 +994,8 @@ final class BotRoster {
 
     func disconnect() {
         connectGeneration += 1 // any connect in flight is now stale
+        promptHistoryEpoch &+= 1
+        workspace?.promptHistory.clear()
         #if os(iOS)
         backgroundHold.end()
         #endif
@@ -1501,6 +1507,8 @@ final class BotRoster {
             return
         }
         socket = nil
+        promptHistoryEpoch &+= 1
+        workspace?.promptHistory.clear()
         droppedAt = .now
         workspace?.activity.rosterDisconnected()
         pumpTask?.cancel()
@@ -1738,6 +1746,27 @@ final class BotRoster {
 
     /// Connected, or paused and coming back with the app (`isPaused`).
     var isConnected: Bool { (socket != nil || isPaused) && state.isOnline }
+
+    /// Stable identity of the currently open gateway socket for prompt-history isolation; nil when
+    /// disconnected, paused without a live socket, or torn down.
+    var promptHistoryConnectionID: String? {
+        guard !isTornDown, state.isOnline, socket != nil else { return nil }
+        return "\(botID.uuidString)|\(link.url.absoluteString)|\(link.signIn.rawValue)|\(link.username ?? "")|\(promptHistoryEpoch)"
+    }
+
+    /// Sends a prompt-history JSON-RPC call strictly over the currently open socket matching
+    /// `expectedConnectionID`. Never opens a new socket or borrows another connection.
+    func promptHistoryRequest(
+        _ method: String,
+        params: [String: JSONValue],
+        expectedConnectionID: String,
+        timeout: Duration = .seconds(10)
+    ) async throws -> JSONValue {
+        guard promptHistoryConnectionID == expectedConnectionID, let socket else {
+            throw GatewaySocket.Failure.notConnected
+        }
+        return try await socket.request(method, params, timeout: timeout)
+    }
 
     // MARK: - Polling
 
