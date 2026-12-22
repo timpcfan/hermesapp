@@ -60,6 +60,7 @@ public struct SessionCreateContract: Sendable, Equatable {
         if hidden { params["hidden"] = .bool(true) }
         if let followProfileConfig { params["follow_profile_config"] = .bool(followProfileConfig) }
         if sessionAuthority {
+            params["client"] = ClientApp.sessionLabel
             params["source"] = .string("gui")
             params["request_id"] = .string(idempotencyKey)
             if let reasoningEffort { params["reasoning"] = .string(reasoningEffort.rawValue) }

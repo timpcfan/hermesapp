@@ -386,9 +386,9 @@ def test_an_older_app_chat_hears_the_widget_rules_once(live):
     """A chat whose system prompt was built before it had widgets (Butler's Bot Chat from 14 Oct,
     marked by the app only on 18 Oct) gets the rules once, as turn context."""
     live.mark_session("sess-old-bot-chat")
-    [first] = reminders("sess-old-bot-chat", "tui")
+    [first] = reminders("sess-old-bot-chat", "api_server")
     assert first["context"].startswith("[Hermes app widgets]") and "unprompted" in first["context"]
-    assert reminders("sess-old-bot-chat", "tui") == []  # once: Hermes replays it with the turn
+    assert reminders("sess-old-bot-chat", "api_server") == []  # once: Hermes replays it with the turn
     live.mark_session("sess-new-chat")
     assert reminders("sess-new-chat", first=True) == []  # its system prompt has the section
     assert reminders("sess-new-chat") == []
@@ -443,17 +443,18 @@ def compacted(*ids: str, source: str = "tui") -> None:
                 end(child, "compression")
 
 
-def test_a_bot_chat_the_app_marked_stays_its_own_after_compaction(live):
-    """CORE's Bot Chat: the app marked it under one id, then Hermes compacted it into a new session
-    mid-turn. The new session still gets the section, the hint and its directives."""
+def test_a_pilot_marker_survives_compaction_but_a_permanent_mark_does_not_enable_widgets(live):
     compacted("sess-core-1", "sess-core-2", "sess-core-3")
     live.mark_session("sess-core-1")
-    assert "Widgets are the default here" in live.prompt_section({"platform": "tui", "session_id": "sess-core-3"})
-    [hint] = reminders("sess-core-3", "tui")
-    assert "Weather today?" in hint["context"]
+    assert not live.prompt_section({"platform": "tui", "session_id": "sess-core-3"})
+    assert not reminders("sess-core-3", "tui")
+    sent(live, "sess-core-1", "Weather today?", id="hermes-pilot")
+    [hint] = turn("sess-core-2", "Weather today?", "tui")
+    assert "Hermes Pilot" in hint["context"] and "unprompted" in hint["context"]
     reply = 'Drizzle until 3, then dry.\n\n::widget{id="w_core0001" alt="Lisbon weather"}'
-    assert transform(reply, "tui", "sess-core-3") == reply
-    assert "sess-core-3" in live._marked_sessions()  # marked for the next time, and for the app
+    assert live.transform_llm_output(reply, "sess-core-3", "tui", turn_id="turn") is None
+    assert "Lisbon weather" in transform(reply, "tui", "sess-core-3")
+    assert "sess-core-3" in live._marked_sessions()
     try:
         import persistence_assembly  # noqa: F401
     except ImportError:
@@ -474,25 +475,23 @@ def test_a_compaction_of_a_chat_that_isnt_the_apps_stays_text(live):
     assert live.prompt_section({"platform": "tui", "session_id": "sess-app-branch"}) == ""
 
 
-def test_a_bot_mode_chat_the_app_marks_gets_the_section(live):
-    """The app marks a Bot Chat over the socket before its first prompt; Hermes then renders the
-    section for the agent's session (platform tui, or desktop under Hermes Desktop)."""
+def test_a_bot_mode_chat_never_caches_pilot_rules_in_the_system_prompt(live):
     from hermes_cli.plugins import render_system_prompt_sections
     with session(source="tui", session_id="sess-bot-chat", session_key="sess-bot-chat"):
         assert live.command("session", {"session_id": "ui-bot", "stored_session_id": "sess-bot-chat"})["ok"]
     ids = [s.id for s in render_system_prompt_sections({"platform": "tui", "session_id": "sess-bot-chat"})]
-    assert "hermes-app-widgets" in ids
-    text = live.prompt_section({"platform": "tui", "session_id": "sess-bot-chat"})
-    assert '"Weather today?" is a `weather` card' in text
-    assert "- weather: any weather question" in text
+    assert "hermes-app-widgets" not in ids
+    sent(live, "sess-bot-chat", "Weather today?", id="hermes-pilot")
+    assert "Hermes Pilot" in turn("sess-bot-chat", "Weather today?", "tui")[0]["context"]
+    assert not turn("sess-bot-chat", "Desktop", "tui")
 
 
 def test_a_chat_reminded_by_an_older_plugin_hears_the_new_rules(live):
     live.mark_session("sess-reminded-v1")
     live.mark_session("sess-reminded-v1", "reminded", version=1)
-    [hint] = reminders("sess-reminded-v1", "tui")
+    [hint] = reminders("sess-reminded-v1", "api_server")
     assert "Weather today?" in hint["context"]
-    assert reminders("sess-reminded-v1", "tui") == []
+    assert reminders("sess-reminded-v1", "api_server") == []
 
 
 # ---- which app sent the turn (/app-widgets client, docs/widgets.md §11)
@@ -508,7 +507,7 @@ def sent(live, session_id: str, text: str, **client) -> None:
     assert result["ok"], result
 
 
-def turn(session_id: str, text: str, platform: str = "tui", first: bool = False) -> list:
+def turn(session_id: str, text: str, platform: str = "api_server", first: bool = False) -> list:
     from hermes_cli.plugins import invoke_hook
     return [r for r in invoke_hook("pre_llm_call", session_id=session_id, task_id="t", turn_id="turn",
                                    user_message=text, conversation_history=[], is_first_turn=first, model="m",
@@ -574,3 +573,45 @@ def test_a_damaged_client_store_never_holds_up_a_turn(live, caplog):
     finally:
         live.store.take_client_turn = original
     assert "turn context failed" in caplog.text
+
+@pytest.mark.parametrize("platform", ["desktop", "gui", "local", "tui"])
+def test_pilot_follows_the_sender_not_the_creator(live, platform):
+    from hermes_cli.plugins import invoke_hook
+    from agent.turn_finalizer import apply_llm_output_transform
+    sid = "local-switch-" + platform
+    reply = 'Report\n\n::widget{id="w_core0001" alt="Status"}'
+    with session(platform="local", session_id=sid):
+        assert live.command("session", {"session_id": sid})["ok"]
+        for op in ("keys.remove", "keys.register", "room"):
+            assert "not local" in live.command(op, {})["error"]
+        assert live.prompt_section({"platform": platform, "session_id": sid}) == ""
+        for i, pilot in enumerate([True, False, True, True, False]):
+            tid = f"{sid}:{i}"
+            if pilot:
+                sent(live, sid, "same", id="hermes-pilot")
+            context = str(invoke_hook("pre_llm_call", session_id=sid, turn_id=tid, task_id="t",
+                                      user_message="same", is_first_turn=i == 0, platform=platform))
+            assert ("Hermes Pilot" in context) == pilot
+            assert ("unprompted" in context) == pilot
+            agent = types.SimpleNamespace(session_id=sid, model="test", platform=platform)
+            out = apply_llm_output_transform(agent, reply, turn_id=tid, platform=platform)[0]
+            assert out == (reply if pilot else "Report\n\nStatus")
+
+
+def test_pilot_turn_guard(live):
+    sid = "local-isolated"
+    reply = '::widget{id="w_core0001" alt="Status"}'
+    sent(live, sid, "hi", id="hermes-pilot")
+    def before(tid, text):
+        return live.pre_llm_call(session_id=sid, platform="desktop", turn_id=tid, user_message=text)
+    def after(tid):
+        return live.transform_llm_output(reply, session_id=sid, platform="desktop", turn_id=tid)
+    assert not before("other", "wrong")
+    assert before("yes", "hi")
+    assert not before("no", "hi")
+    assert after("no") == "Status" and after("other") == "Status"
+    assert after("yes") is None and after("yes") == "Status"
+    sent(live, sid, "hi", id="hermes-pilot", renders=["markdown"])
+    assert "unprompted" not in str(before("plain", "hi")) and after("plain") == "Status"
+    sent(live, sid, "hi")
+    assert "Hermes Pilot" not in str(before("legacy", "hi")) and after("legacy") == "Status"

@@ -466,6 +466,28 @@ only as long as the view that streams it.
 
 ## 11. Turning widgets on
 
+### Pilot on shared sessions (fork plugin 1.7.2)
+
+Pilot sets `session.create.client.name` to `hermes-pilot` and uses `desktop` on Mac or
+`mobile` on iOS for the kind. The creator label is informational. For each prompt the
+app sends `/app-widgets client` with `id=hermes-pilot`, device, renders and the text hash.
+On desktop, GUI, local, webapp and TUI sessions, only a matched declaration with the
+`widgets` capability supplies the widget hint. Output keeps directives for that turn ID
+only, including after compaction. Permanent marks cannot enable these hints. A missing
+marker, an old app ID or a lost turn mapping gives plain text. No signing permissions
+come from the declaration. Local command access extends only to `session` and `client`.
+
+Install the matching fork plugin alongside the client. Client markers use the existing
+queue and expire after ten minutes. A cancelled submission followed by identical text in
+the same chat within that window can consume a pending marker. Treat this as a formatting
+hint only. A previously cached system prompt may still contain legacy instructions until
+rebuilt. The shared-session output gate applies independently.
+
+### Legacy clients and delivery paths
+
+The earlier protocol below describes the existing session marks, including the old
+`hermes-app` ID and API fallback. The Pilot rules above take precedence on shared surfaces.
+
 - **The flag:** widgets are on for a gateway when the `widget` tool is in its tool list: `GET
   /v1/toolsets` (`data[].tools`), or the socket's `tools.list` in Bot Mode. It's checked on every
   connect. There is no installer here: the app's plugin installation covers `hermes-app-widgets`.

@@ -6358,10 +6358,9 @@ extension ConversationModel {
         if sessionID != nil {
             return try await attachForSend()
         }
-        let created = try await roster.request("session.create", [
-            "profile": .string(botName), "title": .string(botChatTitle),
-            "hidden": .bool(true), "follow_profile_config": .bool(true),
-        ])
+        let created = try await roster.request { authority in
+            SessionCall(method: "session.create", params: SessionWire.createBotChat(profile: botName, sessionAuthority: authority))
+        }
         guard let runtime = created["session_id"]?.stringValue else {
             throw HermesError.invalidResponse("session.create")
         }
@@ -6400,6 +6399,18 @@ extension ConversationModel {
         // Photos and videos staged for this message and not taken back yet (`StagedImages`).
         var staged = StagedImages()
         var stagedOn: String?
+        // The plugin files the marker under both ids. A resume may change the runtime, but a
+        // second marker for the same stored chat and text could match another client's next turn.
+        var announced: (stored: String, hash: String)?
+        func announceClient(runtime: String, prompt: String) async {
+            guard let widgets = workspace?.widgets, let stored = sessionID else { return }
+            let hash = ClientApp.textHash(prompt)
+            if let announced, announced.stored == stored, announced.hash == hash { return }
+            let filed = await widgets.announceClient(runtime: runtime, storedID: stored, textHash: hash, profile: gatewayProfile) { method, params in
+                try await roster.request(method, params)
+            }
+            if filed { announced = (stored, hash) }
+        }
         // Until Hermes has the message, a busy or away gateway makes it wait, not fail: with no
         // socket it waits for the Bots (for as long as it takes; Stop gives it back) and goes again.
         // Nothing can run twice: it goes again only when the prompt never left (`SendFailure`).
@@ -6504,8 +6515,9 @@ extension ConversationModel {
                     rememberParts(prompt: prompt, text: text, skills: [])
                 }
                 await markForWidgets(runtime: runtime, roster: roster)
-                await announceClient(runtime: runtime, text: prompt, roster: roster)
                 await prepareInAppBrowser(.socket(sessionID: runtime))
+                await announceClient(runtime: runtime, prompt: prompt)
+                try Task.checkCancellation()
                 turnGate.send()
                 submitted = SentPrompt(at: .now, knownNewestID: rawMessages.last?.id)
                 waitingChatLeft()
@@ -6548,6 +6560,8 @@ extension ConversationModel {
                         if !isBotChat {
                             runtime = try await applyRunSettings(runtime: runtime, roster: roster)
                         }
+                        await announceClient(runtime: runtime, prompt: submit.text)
+                        try Task.checkCancellation()
                         return runtime
                     }
                 }
@@ -9055,12 +9069,4 @@ extension ConversationModel {
         await widgets.registerKeyIfNeeded()
     }
 
-    /// Tells the plugin which app sends this turn, just before its `prompt.submit`, with `text`
-    /// exactly as the submit sends it: after skills are expanded and attachments joined (§11).
-    fileprivate func announceClient(runtime: String, text: String, roster: BotRoster) async {
-        guard let widgets = workspace?.widgets, let stored = sessionID else { return }
-        await widgets.announceClient(runtime: runtime, storedID: stored, text: text, profile: gatewayProfile) { method, params in
-            try await roster.request(method, params)
-        }
-    }
 }

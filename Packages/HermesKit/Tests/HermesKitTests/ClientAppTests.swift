@@ -34,7 +34,7 @@ struct ClientAppTests {
     @Test func theClientCarriesOnlyThePluginsFields() throws {
         let json = Self.client.json
         #expect(Set(json.keys) == ["id", "version", "build", "os", "os_version", "device", "renders"])
-        #expect(json["id"]?.stringValue == "hermes-app")
+        #expect(json["id"]?.stringValue == "hermes-pilot")
         #expect(json["os"]?.stringValue == "iPadOS")
         #expect(json["device"]?.stringValue == "ipad")
         // In the plugin's order, each once: it refuses a list that repeats one.
@@ -58,19 +58,21 @@ struct ClientAppTests {
 
     /// The command and its arguments: both of the chat's ids, the client and the turn's hash, and
     /// nothing that names the device or what was typed.
-    @Test func theAnnouncementSendsTheHashNotTheText() async throws {
+    @Test(arguments: [nil, "ops"] as [String?])
+    func theAnnouncementSendsTheHashNotTheText(profile: String?) async throws {
         let sent = Mutex<[[String: JSONValue]]>([])
-        let widgets = AppWidgetsClient(profile: "ops") { method, params in
+        let widgets = AppWidgetsClient(profile: profile) { method, params in
             #expect(method == "command.dispatch")
             sent.withLock { $0.append(params) }
-            return ["type": "plugin", "output": #"{"ok":true,"pending":1}"#]
+            return ["type": "exec", "output": #"{"ok":true,"pending":1}"#]
         }
-        let text = "Plan the offsite in Lisbon"
+        let text = " Plan the offsite in Lisbon\n"
         let pending = try await widgets.announceClient(runtimeID: "rt-1", storedID: "st-1", client: Self.client, textHash: ClientApp.textHash(text))
         #expect(pending == 1)
         let params = try #require(sent.withLock { $0.first })
         #expect(params["name"] == "app-widgets")
-        #expect(params["profile"] == "ops")
+        #expect(params["profile"]?.stringValue == profile)
+        #expect(!CommandDispatchSession.needsSession(method: "command.dispatch", params: params, sessionAuthority: true))
         #expect(params["session_id"]?.stringValue == "rt-1")
         let arg = try #require(params["arg"]?.stringValue)
         #expect(arg.hasPrefix("client {"))
@@ -80,7 +82,24 @@ struct ClientAppTests {
         #expect(arguments["stored_session_id"]?.stringValue == "st-1")
         #expect(arguments["turn"] == .object(["text_sha256": .string(ClientApp.textHash(text))]))
         #expect(arguments["client"] == .object(Self.client.json))
+        #expect(arguments["client"]?["id"] == "hermes-pilot")
+        #expect(arguments["client"]?["device"] == "ipad")
         if case .object(let object) = arguments { #expect(Set(object.keys) == ["session_id", "stored_session_id", "client", "turn"]) }
+    }
+
+    @Test func refusingPilotsIDNeverSendsAnotherIdentity() async {
+        let calls = Mutex(0)
+        let widgets = AppWidgetsClient { _, params in
+            calls.withLock { $0 += 1 }
+            let arg = params["arg"]?.stringValue ?? ""
+            #expect(arg.contains(#""id":"hermes-pilot""#))
+            return ["type": "plugin", "output": #"{"ok":false,"error":"client.id is missing or not allowed"}"#]
+        }
+        await #expect(throws: AppWidgetsClient.Failure.refused("client.id is missing or not allowed")) {
+            try await widgets.announceClientKnownRenders(runtimeID: "chat", storedID: "chat",
+                                                        client: Self.drawsFiles, textHash: ClientApp.textHash("hello"))
+        }
+        #expect(calls.withLock { $0 } == 1)
     }
 
     @Test func theAnswersAreRead() async throws {
@@ -139,6 +158,7 @@ struct ClientAppTests {
         AppWidgetsClient { _, params in
             let arg = params["arg"]?.stringValue ?? ""
             let arguments = JSONValue.parse(Data(arg.dropFirst("client ".count).utf8))
+            #expect(arguments?["client"]?["id"] == "hermes-pilot")
             let renders = arguments?["client"]?["renders"]?.arrayValue?.compactMap(\.stringValue) ?? []
             sent.renders.withLock { $0.append(renders) }
             let known: Set = ["widgets", "gateway-file-images", "markdown", "code", "tables"]

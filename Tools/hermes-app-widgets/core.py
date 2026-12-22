@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import time
+from threading import Lock
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -25,7 +26,8 @@ from .validate import MAX_PAYLOAD, Checks, Spec, WidgetError, coerce_scalars, sc
 
 logger = logging.getLogger("hermes_app_widgets")
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
+SHARED_SURFACES = frozenset({"desktop", "gui", "local", "tui", "webapp"})
 # Bumped when the one-time reminder (prompt.REMINDER) changes enough to send again.
 REMINDER_VERSION = 2
 OPS = ("create", "update", "resolve", "claim", "get")
@@ -51,7 +53,7 @@ CLIENT_RENDERS = ("widgets", "gateway-file-images", "gateway-files", "markdown",
 # a reason to refuse the client (an older plugin refused it, and the client line was lost).
 RENDER_VALUE = r"[a-z][a-z0-9-]{0,31}"
 CLIENT_RENDERS_MAX = 16
-CLIENT_FIELDS = {"id": r"hermes-app", "version": r"[0-9][0-9A-Za-z.+-]{0,19}", "build": r"[0-9A-Za-z.]{1,20}",
+CLIENT_FIELDS = {"id": r"hermes-(?:app|pilot)", "version": r"[0-9][0-9A-Za-z.+-]{0,19}", "build": r"[0-9A-Za-z.]{1,20}",
                  "os": "|".join(CLIENT_OS), "os_version": r"[0-9]{1,3}(\.[0-9]{1,3}){0,2}",
                  "device": "|".join(CLIENT_DEVICES)}
 SESSION_ID = r"[A-Za-z0-9_.:-]{1,128}"
@@ -135,6 +137,9 @@ class Widgets:
         self.clock = clock
         self._cron_execution = cron_execution
         self._profile = profile
+        # Rendering only. Never consult this transient state for actions or signatures.
+        self._pilot_turns: dict[str, str] = {}
+        self._turn_lock = Lock()
         self._subagents: set[str] = set()
         self._ancestors: dict[str, tuple[str, ...]] = {}
 
@@ -821,10 +826,10 @@ class Widgets:
         try:
             platform = str((info or {}).get("platform") or "").lower()
             session_id = str((info or {}).get("session_id") or "")
-            if platform == "subagent" or session_id in self._subagents:
+            if platform in SHARED_SURFACES or platform == "subagent" or session_id in self._subagents:
                 return ""
             s = self.session(session_id, platform)
-            if not s.app:
+            if s.platform in SHARED_SURFACES or not s.app:
                 return ""
             from .prompt import render
             return render(self.spec.catalog)
@@ -835,7 +840,7 @@ class Widgets:
     # ---- hooks
 
     def pre_llm_call(self, session_id: str = "", platform: str = "", is_first_turn: bool = False,
-                     user_message: Any = None, **_: Any) -> dict | None:
+                     user_message: Any = None, turn_id: str = "", **_: Any) -> dict | None:
         """Turn context for the app's chats, merged into one: the widget rules once per chat
         (``_reminder``), and the line naming the app that sent this turn when it changed (``_client``)."""
         if not session_id:
@@ -843,6 +848,27 @@ class Widgets:
         s = self.session(session_id, str(platform or "").lower())
         if s.subagent or s.platform == "cron":
             return None
+        if s.platform in SHARED_SURFACES:
+            # Desktop may resume a Pilot chat or vice versa. Ignore permanent app marks.
+            if not turn_id:
+                return None
+            try:
+                client = self._take_client(s, user_message)
+                if not client or client.get("id") != "hermes-pilot":
+                    return None
+                from .prompt import client_line, REMINDER
+                line = client_line(client)
+                if "widgets" not in client.get("renders", ()):
+                    return {"context": line}
+                with self._turn_lock:
+                    self._pilot_turns[turn_id] = s.id
+                    # Cancelled turns may never receive an output hook.
+                    if len(self._pilot_turns) > 1024:
+                        self._pilot_turns.pop(next(iter(self._pilot_turns)))
+                return {"context": line + "\n\nFor this turn only: " + REMINDER}
+            except Exception:
+                logger.warning("widgets: turn context failed", exc_info=True)
+                return None
         parts = []
         for part in (self._reminder, self._client):
             try:
@@ -874,6 +900,13 @@ class Widgets:
         text it sends and the client sending it. A turn whose clean text hashes the same, in the same
         chat or one Hermes compacted it from, is the app's; the oldest such marker is used up. The
         model hears about the client only when it differs from the one it was last told about."""
+        client = self._take_client(s, message)
+        if not client:
+            return None
+        from .prompt import client_line
+        return client_line(client)
+
+    def _take_client(self, s: Session, message: Any) -> dict | None:
         text = _message_text(message)
         if text is None:
             return None
@@ -885,20 +918,20 @@ class Widgets:
         candidates = [s.id] if s.id in waiting else [s.id, *reversed(self.ancestors(s.id))]
         if not waiting.intersection(candidates):
             return None
-        client = self.store.take_client_turn(s.id, candidates, sha, now)
-        if client is None:
-            return None
-        from .prompt import client_line
-        return client_line(client)
+        return self.store.take_client_turn(s.id, candidates, sha, now)
 
     def transform_llm_output(self, response_text: str = "", session_id: str = "", platform: str = "",
-                             **_: Any) -> str | None:
+                             turn_id: str = "", **_: Any) -> str | None:
         """Runs before the reply is stored and sent. Neutralise ```widget fences, then by platform: the
         app keeps directives; a scheduled task delivering to the app gets inline blocks; everyone else
         gets each widget's fallback_text."""
         if not response_text:
             return None
         s = self.session(session_id, str(platform or "").lower())
+        if s.platform in SHARED_SURFACES:
+            with self._turn_lock:
+                owner = self._pilot_turns.pop(turn_id, None)
+            s.app = bool(owner and not s.subagent and (owner == s.id or owner in self.ancestors(s.id)))
         if s.platform == "cron" and s.app:
             text = self._typed_widgets(response_text, s)
         else:
@@ -1019,7 +1052,9 @@ class Widgets:
 
     def command(self, name: str, args: dict) -> dict:
         platform = (_session_env("HERMES_SESSION_PLATFORM") or "").lower()
-        if name in ("session", "client", "room", "keys.register", "keys.remove") and platform and platform not in ("cli", "api_server"):
+        local_display = platform == "local" and name in ("session", "client")
+        if (name in ("session", "client", "room", "keys.register", "keys.remove") and platform
+                and platform not in ("cli", "api_server") and not local_display):
             return {"ok": False, "error": f"/app-widgets {name} is for the Hermes app, not {platform}"}
         if name == "session":
             # A Bot Mode chat has a runtime id (session.create's session_id) and the stored one its

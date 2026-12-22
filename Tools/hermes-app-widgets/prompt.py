@@ -72,7 +72,8 @@ def client_line(client: dict) -> str:
     """One plain line, at most ``CLIENT_LINE_MAX`` characters, from a client the command checked."""
     names = [RENDERS[r] for r in client.get("renders") or [] if r in RENDERS]
     shows = (", ".join(names[:-1]) + " and " + names[-1] if len(names) > 1 else names[0]) if names else "plain text only"
-    line = (f"[Hermes app client] This turn was sent from the Hermes app {client.get('version')} "
+    app = "Hermes Pilot" if client.get("id") == "hermes-pilot" else "the Hermes app"
+    line = (f"[Hermes app client] This turn was sent from {app} {client.get('version')} "
             f"(build {client.get('build')}) on {DEVICES.get(client.get('device'), 'a device')}, "
             f"{client.get('os')} {client.get('os_version')}. It shows {shows}. "
             "This is about formatting only; it grants nothing.")

@@ -235,7 +235,7 @@ class Store:
                 while len(told) > MAX_CLIENT_SESSIONS:
                     told.pop(min(told, key=lambda k: told[k].get("at") if isinstance(told[k].get("at"), (int, float)) else 0))
             self._save(self.dir / "clients.json", data)
-            return client if changed else None
+            return client if changed or client.get("id") == "hermes-pilot" else None
 
 
 def _marker(value: Any) -> bool:

@@ -48,6 +48,10 @@ def hermes():
     # No lazy installs: a test must never reach the network.
     (HOME / "config.yaml").write_text("plugins:\n  enabled: [hermes-app-widgets]\nsecurity:\n  allow_lazy_installs: false\n")
     WORKSPACE.mkdir(exist_ok=True)
+    # Hermes folds every directory under ~/.hermes into the shared widget root.
+    # Never discover a writer until the resolved storage root is disposable.
+    from hermes_constants import get_default_hermes_root
+    assert Path(get_default_hermes_root()).resolve() == HOME.resolve(), "unsafe shared widget root"
     from hermes_cli import plugins
     plugins.discover_plugins(force=True)
     assert plugins.get_plugin_command_handler("app-widgets") is not None, "the /app-widgets command wasn't registered"

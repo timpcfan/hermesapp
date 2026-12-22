@@ -9,6 +9,49 @@ import Testing
 /// and refuses the legacy spellings as 4001 `invalid_params`.
 @Suite("A new chat's session.create")
 struct SessionCreateContractTests {
+    @Test func everyAuthorityCreateHasTheSamePilotLabel() throws {
+        let chat = SessionWire.NewChat(requestKey: "same-key", profile: "work")
+        let params = SessionWire.create(chat, sessionAuthority: true)
+        let label = try #require(params["client"])
+        #expect(label["name"] == "hermes-pilot")
+        #if os(macOS)
+        #expect(label["kind"] == "desktop")
+        #else
+        #expect(label["kind"] == "mobile")
+        #endif
+        if case .object(let fields) = label {
+            #expect(Set(fields.keys).isSubset(of: ["name", "version", "kind"]))
+        }
+        #expect(params == SessionWire.create(chat, sessionAuthority: true))
+        #expect(params == SessionCreateContract(profile: "work", idempotencyKey: "same-key").params(sessionAuthority: true))
+        #expect(SessionWire.create(chat, sessionAuthority: false)["client"] == nil)
+
+        let legacy = SessionWire.createBotChat(profile: "work", sessionAuthority: false)
+        #expect(legacy == ["profile": "work", "title": "Bot Chat", "hidden": true, "follow_profile_config": true])
+        var bot = SessionWire.createBotChat(profile: "work", sessionAuthority: true)
+        let botLabel = bot.removeValue(forKey: "client")
+        #expect(botLabel == label)
+        #expect(bot == legacy)
+    }
+
+    @Test func anOlderAuthorityCanRefuseJustTheLabelOrKind() throws {
+        let params = SessionWire.create(.init(requestKey: "same-key", profile: "work", reasoningEffort: "high"), sessionAuthority: true)
+        func refusal(_ fields: [JSONValue]) -> GatewayRPCError {
+            GatewayRPCError(code: 4001, message: "invalid_params", data: ["reason": "invalid_params", "fields": .array(fields)])
+        }
+        var original = params
+        original["client"] = nil
+        #expect(SessionWire.compatibleCreate(params, after: refusal(["client"])) == original)
+        var retry = try #require(SessionWire.compatibleCreate(params, after: refusal(["client.kind"])))
+        let label = retry.removeValue(forKey: "client")
+        #expect(label?["name"] == "hermes-pilot")
+        #expect(label?["kind"] == nil)
+        #expect(retry == original)
+        #expect(SessionWire.compatibleCreate(params, after: refusal(["client", "profile"])) == nil)
+        #expect(SessionWire.compatibleCreate(params, after: refusal([])) == nil)
+        #expect(SessionWire.compatibleCreate(params, after: GatewayRPCError(code: 4001, message: "not_found")) == nil)
+    }
+
     @Test func aLegacySocketGetsTheKeysItAlwaysGot() {
         let create = SessionCreateContract(
             profile: "paimon", model: "auto/deepseek-v4.1-flash", provider: "magpie",

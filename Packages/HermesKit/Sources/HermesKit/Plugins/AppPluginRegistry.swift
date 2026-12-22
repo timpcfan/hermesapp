@@ -110,7 +110,7 @@ extension AppPlugin {
                        "1.3.0": widgetsAccess(since111: true), "1.4.0": widgetsAccess(since111: true),
                        "1.5.0": widgetsAccess(since111: true), "1.6.0": widgetsAccess(since111: true),
                        "1.6.1": widgetsAccess(since111: true), "1.7.0": widgetsAccess(since111: true),
-                       "1.7.1": widgetsAccess(since111: true)],
+                       "1.7.1": widgetsAccess(since111: true), "1.7.2": widgetsAccess(since111: true)],
         moments: [.ask, .whatsNew, .checklist],
         words: widgetsWords
     )

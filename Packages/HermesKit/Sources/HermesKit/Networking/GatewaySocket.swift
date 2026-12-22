@@ -344,6 +344,14 @@ public actor GatewaySocket {
     /// that names no session carries its profile's Bot Chat (`CommandDispatchSession`), so every
     /// caller, the app's one-off sockets included, asks the same way it always has.
     public func request(_ method: String, _ params: [String: JSONValue] = [:], timeout: Duration = .seconds(120)) async throws -> JSONValue {
+        if method == "session.create", sessionAuthority {
+            do {
+                return try await send(method, params, timeout: timeout)
+            } catch let error as GatewayRPCError {
+                guard let retry = SessionWire.compatibleCreate(params, after: error) else { throw error }
+                return try await send(method, retry, timeout: timeout)
+            }
+        }
         guard CommandDispatchSession.needsSession(method: method, params: params, sessionAuthority: sessionAuthority) else {
             return try await send(method, params, timeout: timeout)
         }
@@ -400,7 +408,7 @@ public actor GatewaySocket {
         }
         if let lookup = commandSessions[key] { return try await lookup.value }
         let lookup = Task { try await CommandDispatchSession.openBotChat(profile: profile) { method, params in
-            try await self.send(method, params, timeout: .seconds(30))
+            try await self.request(method, params, timeout: .seconds(30))
         } }
         commandSessions[key] = lookup
         do {

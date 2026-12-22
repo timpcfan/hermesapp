@@ -48,7 +48,24 @@ public struct ClientApp: Sendable, Hashable {
         public static let knownSince160: Set<Render> = [.widgets, .gatewayFileImages, .markdown, .code, .tables]
     }
 
-    public static let id = "hermes-app"
+    public static let id = "hermes-pilot"
+
+    /// The authority freezes the creator label in the request it compares on retries
+    /// (`gateway/session_client.py`). Only the widgets command takes the richer device fields.
+    static let sessionLabel: JSONValue = {
+        #if os(macOS)
+        let kind = "desktop"
+        #else
+        let kind = "mobile"
+        #endif
+        var label: [String: JSONValue] = ["name": .string(id), "kind": .string(kind)]
+        if let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           (1...64).contains(version.utf8.count), version.utf8.allSatisfy({ (33...126).contains($0) }) {
+            label["version"] = .string(version)
+        }
+        return .object(label)
+    }()
+
     /// Everything but widgets, which the gateway's widget store answers for (`WidgetStore`).
     public static let alwaysRenders: [Render] = [.gatewayFileImages, .gatewayFiles, .markdown, .code, .tables,
                                                  .diagrams, .math, .svg, .livePages, .officeFiles, .linkCards]

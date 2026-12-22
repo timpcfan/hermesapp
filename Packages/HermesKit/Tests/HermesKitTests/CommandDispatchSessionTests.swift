@@ -130,6 +130,7 @@ struct CommandDispatchSessionTests {
         #expect(calls[0].1["profile"] == nil, "the gateway's own profile goes without one")
         #expect(calls[1].1 == [
             "title": .string(botChatTitle), "hidden": true, "follow_profile_config": true,
+            "client": ClientApp.sessionLabel,
         ])
     }
 

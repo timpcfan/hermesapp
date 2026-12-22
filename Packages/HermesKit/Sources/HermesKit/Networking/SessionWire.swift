@@ -60,6 +60,7 @@ public enum SessionWire {
             "source": .string(chatSource(sessionAuthority: sessionAuthority)),
             sessionAuthority ? "request_id" : "idempotency_key": .string(chat.requestKey),
         ]
+        if sessionAuthority { params["client"] = ClientApp.sessionLabel }
         if let profile = chat.profile { params["profile"] = .string(profile) }
         if let model = chat.model { params["model"] = .string(model) }
         if let provider = chat.provider { params["provider"] = .string(provider) }
@@ -69,6 +70,34 @@ public enum SessionWire {
             params["title"] = .string(title)
         }
         return params
+    }
+
+    /// A Bot Chat keeps the gateway's default source, whether opened for a chat or a command.
+    public static func createBotChat(profile: String?, sessionAuthority: Bool) -> [String: JSONValue] {
+        var params: [String: JSONValue] = [
+            "title": .string(botChatTitle), "hidden": .bool(true), "follow_profile_config": .bool(true),
+        ]
+        if let profile { params["profile"] = .string(profile) }
+        if sessionAuthority { params["client"] = ClientApp.sessionLabel }
+        return params
+    }
+
+    /// Older authorities reject an unknown key before admission (`canonical_param_problems`).
+    /// Only strip the field they refused. An ambiguous failure must keep the exact request.
+    static func compatibleCreate(_ params: [String: JSONValue], after error: GatewayRPCError) -> [String: JSONValue]? {
+        guard error.code == 4001, error.refusalReason == "invalid_params",
+              case .object(var client)? = params["client"] else { return nil }
+        var retry = params
+        switch error.data?["fields"] {
+        case .array([.string("client.kind")]):
+            guard client.removeValue(forKey: "kind") != nil else { return nil }
+            retry["client"] = .object(client)
+        case .array([.string("client")]):
+            retry["client"] = nil
+        default:
+            return nil
+        }
+        return retry
     }
 
     /// Reads the turn a live session runs, without its transcript: `session.resume` with

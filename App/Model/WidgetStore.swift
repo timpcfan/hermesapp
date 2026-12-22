@@ -347,29 +347,31 @@ final class WidgetStore {
     }
 
     /// Tells the plugin that this app sends the chat's next turn, just before its `prompt.submit`,
-    /// so the marker is filed when the plugin's `pre_llm_call` looks for it. `text` is exactly what
-    /// the turn sends. Never holds the send up for long or fails it: past `announceLimit`, or on
-    /// any error, the turn goes without it.
-    func announceClient(runtime: String, storedID: String, text: String, profile: String?,
-                        transport: @escaping AppWidgetsClient.Transport) async {
-        guard reaches(profile: profile), announcements.shouldAnnounce(profile: profile) else { return }
+    /// so the marker is filed when the plugin's `pre_llm_call` looks for it. Returns whether the
+    /// plugin confirmed it. Past `announceLimit`, or on any error, the turn goes without it.
+    func announceClient(runtime: String, storedID: String, textHash: String, profile: String?,
+                        transport: @escaping AppWidgetsClient.Transport) async -> Bool {
+        // A tool listing can omit widgets while the profile still accepts the client command.
+        // Its own response tells us whether to skip later turns.
+        guard announcements.shouldAnnounce(profile: profile) else { return false }
         let client = AppWidgetsClient(profile: profile, transport: transport)
         let identity = announcements.client(ClientApp.thisDevice(renders: renders(profile: profile)), profile: profile)
-        let hash = ClientApp.textHash(text)
         do {
             // A plugin older than the app's render values refuses the client for them: it's told
             // again with the ones it knows, and from then on only those (`docs/widgets.md` §11).
             let olderRenders = try await AppModel.withDeadline(seconds: Self.announceLimit) {
-                try await client.announceClientKnownRenders(runtimeID: runtime, storedID: storedID, client: identity, textHash: hash)
+                try await client.announceClientKnownRenders(runtimeID: runtime, storedID: storedID, client: identity, textHash: textHash)
             }
             if olderRenders { announcements.recordOlderRenders(profile: profile) }
             announcements.record(.announced, profile: profile)
+            return true
         } catch {
             let outcome = ClientAnnouncements.outcome(of: error)
             announcements.record(outcome, profile: profile)
             if outcome == .failed, !(error is CancellationError) {
                 WidgetStore.logger.notice("widgets: telling the plugin which app sends the turn failed (\(BotRoster.describe(error), privacy: .private))")
             }
+            return false
         }
     }
 

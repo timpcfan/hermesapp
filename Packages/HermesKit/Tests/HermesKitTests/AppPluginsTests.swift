@@ -39,6 +39,13 @@ struct AppPluginsTests {
         #expect(widgets.state(in: [row("hermes-app-widgets", version: "1.6.1")]) == .current(version: "1.6.1"))
     }
 
+    @Test func widgets172KeepsTheSameAccess() throws {
+        let widgets = AppPlugin.widgets
+        let access = try #require(widgets.capabilities["1.7.1"])
+        #expect(widgets.capabilities["1.7.2"] == access)
+        #expect(widgets.state(in: [row(widgets.name, version: "1.7.2")]) == .current(version: "1.7.2"))
+    }
+
     @Test func versionsCompareByNumber() {
         #expect(AppPlugin.version("1.0.0", isAtLeast: "1.0.0"))
         #expect(AppPlugin.version("1.10.0", isAtLeast: "1.9.2"))
