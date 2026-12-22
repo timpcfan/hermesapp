@@ -10,6 +10,7 @@ import sys
 
 EXPAND_THRESHOLD = 72.0
 HYSTERESIS_MARGIN = 16.0
+RETURN_TOLERANCE = 8.0
 DEBOUNCE_MS = 120
 
 LINE = re.compile(
@@ -18,7 +19,7 @@ LINE = re.compile(
     r"phone=(?P<phone>\d) settled=(?P<settled>\d) empty=(?P<empty>\d) fills=(?P<fills>\d) "
     r"kb=(?P<kb>\d) card=(?P<card>\d) listen=(?P<listen>\d) dict=(?P<dict>\d) "
     r"glide=(?P<glide>\d) user=(?P<user>\d) "
-    r"raw=(?P<raw>[-\d.e+]+) inset=(?P<inset>[-\d.e+]+) cont=(?P<cont>[-\d.e+]+) "
+    r"(?:inter=(?P<inter>\d) )?raw=(?P<raw>[-\d.e+]+) inset=(?P<inset>[-\d.e+]+) cont=(?P<cont>[-\d.e+]+) "
     r"(?:working=(?P<working>\d) )?-> (?P<out>\S+)"
 )
 
@@ -35,12 +36,12 @@ def decide(s):
     """`ComposerCollapse.decide`, verbatim."""
     if not (s["phone"] and s["settled"] and not s["empty"] and s["fills"]
             and not s["kb"] and not s["card"] and not s["listen"]
-            and not s["dict"] and not s["glide"] and not s["user"]):
+            and not s["dict"] and not s["glide"] and not s["user"] and not s["inter"]):
         return False
     if is_at_end(s["eff"], s["later"]):
         return False
     if s["was"] == "collapsed":
-        return True
+        return s["later"] or s["eff"] > s["delta"] + RETURN_TOLERANCE
     thr = collapse_threshold(s["delta"])
     if not (s["later"] or s["eff"] > thr):
         return False
@@ -65,7 +66,7 @@ def load(path):
             "empty": d["empty"] == "1", "fills": d["fills"] == "1",
             "kb": d["kb"] == "1", "card": d["card"] == "1",
             "listen": d["listen"] == "1", "dict": d["dict"] == "1",
-            "glide": d["glide"] == "1", "user": d["user"] == "1",
+            "glide": d["glide"] == "1", "user": d["user"] == "1", "inter": d["inter"] == "1",
             # Absent in logs taken before the field was added; None means "not recorded".
             "working": None if d.get("working") is None else d["working"] == "1",
             "raw": float(d["raw"]), "inset": float(d["inset"]), "cont": float(d["cont"]),
@@ -96,15 +97,16 @@ def main(path):
     print("  exact - the replay can be used to predict a changed decision")
 
     # 2. Recorded flips, and how close together they came.
-    flips = [i for i in range(1, len(rows)) if rows[i - 1]["was"] != rows[i]["was"]]
+    # Report the decision that changed the bar. The next frame already has different geometry.
+    flips = [i for i, row in enumerate(rows) if (row["was"] == "collapsed") != row["recorded"]]
     gaps = [flips[i] - flips[i - 1] for i in range(1, len(flips))]
     print(f"\nflips: {len(flips)}  (collapsed->expanded and back)")
     if gaps:
         print(f"  smallest gap: {min(gaps)} decisions")
         print(f"  {'OK - no per-frame flipping' if min(gaps) > 3 else 'OSCILLATION: flips within 3 decisions'}")
 
-    exp = [rows[i] for i in flips if rows[i]["was"] == "expanded"]
-    col = [rows[i] for i in flips if rows[i]["was"] == "collapsed"]
+    exp = [rows[i] for i in flips if not rows[i]["recorded"]]
+    col = [rows[i] for i in flips if rows[i]["recorded"]]
     if exp:
         print(f"  expand at raw = {[round(r['raw'], 2) for r in exp]}")
         print(f"  expand at eff = {[round(r['eff'], 2) for r in exp]}")
@@ -132,14 +134,14 @@ def main(path):
                 print(f"  {label:>9}: no decisions recorded")
                 continue
             sub_flips = [i for i in flips if rows[i]["working"] == want]
-            sub_exp = [rows[i] for i in sub_flips if rows[i]["was"] == "expanded"]
+            sub_exp = [rows[i] for i in sub_flips if not rows[i]["recorded"]]
             line = f"  {label:>9}: {len(sub):>5} decisions, {len(sub_flips)} flips"
             if sub_exp:
                 worst = min(r["raw"] for r in sub_exp)
                 line += f", bar returns at raw = {worst:.1f}"
                 line += f" ({-worst:.0f} pt past the bottom)" if worst < 0 else " (no overscroll)"
             print(line)
-            cols = [rows[i] for i in sub_flips if rows[i]["was"] == "collapsed"]
+            cols = [rows[i] for i in sub_flips if rows[i]["recorded"]]
             if cols:
                 print(f"             raw range {min(r['raw'] for r in sub):.0f}..{max(r['raw'] for r in sub):.0f}"
                       f", cont {sorted({round(r['cont']) for r in sub})}"

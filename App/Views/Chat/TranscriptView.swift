@@ -952,6 +952,12 @@ struct TranscriptView: View {
         guard next != was else { return }
         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : Theme.snappy) {
             isComposerCollapsed.wrappedValue = next
+            // Lift the last row with the bar, even on a slow drag. A short, streaming turn
+            // still has runway, so its target needs the height *after* the bar returns.
+            if was, state.isAtEnd, !keepsTop, !state.isLandingOrGliding, !state.keyboardUp {
+                if isScrolledByHand { holdsTurn = false }
+                scrollToLatest(restoringComposer: true)
+            }
         }
     }
 
@@ -1948,7 +1954,7 @@ struct TranscriptView: View {
     /// reply. With Reduce Motion on as well, that follow goes at once rather than easing each time.
     private var followsAtOnce: Bool { keepsAtBottom && reduceMotion }
 
-    private func scrollToLatest() {
+    private func scrollToLatest(restoringComposer: Bool = false) {
         #if os(macOS)
         // The very end, above the composer: the bottom anchor holds on to the content only while
         // it's exactly there (the end marker sits the stack's bottom padding short of it).
@@ -1956,8 +1962,9 @@ struct TranscriptView: View {
         #else
         // The newest turn keeps its room after it (`runway`): the end of what's there goes on the
         // composer, not the end of the room. (A point scroll puts that point under the top bar.)
-        if runway > 0, let end = edge.tailEnd, edge.container > 0 {
-            position.scrollTo(y: end - edge.container)
+        let height = restoringComposer && edge.expandedContainerHeight > 0 ? edge.expandedContainerHeight : edge.container
+        if runway > 0, let end = edge.tailEnd, height > 0 {
+            position.scrollTo(y: end - height)
             return
         }
         // The same request twice is no change to a scroll position, so a second follow while the

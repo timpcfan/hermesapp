@@ -1035,7 +1035,9 @@ Check with the mock: "video links".
   queued follow-up waits) — after a 120 ms drag debounce and a hysteresis margin above the bar's
   height drop (`ComposerCollapse`). Distance checks normalize against the expanded bar's bottom
   inset while folded and keep `minInset` unchanged so folding never flips following or shifts the
-  transcript. Scrolling back within 72 pt expands the bar; tapping Reply, quoting or editing
+  transcript. The bar returns when the latest row reaches the folded viewport's bottom
+  (within 8 pt), or sooner if already in the 72 pt follow range. The last row moves up with
+  the returning bar, without opening the keyboard. Tapping Reply, quoting or editing
   expands and focuses the field; raising the keyboard hides both buttons until the keyboard goes
   away. Empty or short chats, pending approvals or requests, Listen playback, dictation or voice
   recording, and the send glide keep the bar expanded. iPad and Mac are unchanged. Settings → Chat → Keep chat at bottom when sending (off by default) turns the page

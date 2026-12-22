@@ -209,7 +209,8 @@ its states, audio and system integration, is in [voice.md](voice.md) §4.
   folds into two 44 pt round glass buttons at the bottom corners (16 pt from each edge): `↓` on
   the left to jump to unread/latest, and `bubble.left` on the right to expand and focus the
   composer (with an orange dot whenever text, attachments, files, idle skills, quotes, an edit,
-  a command or queued follow-ups are waiting). Raising the keyboard hides both buttons; once the
+  a command or queued follow-ups are waiting). Scrolling back to the end brings the bar back
+  without an extra pull and keeps the last reply visible. Raising the keyboard hides both buttons. Once the
   keyboard dismisses, they return if the chat is still scrolled away from the bottom. Empty or
   short chats, approval/request cards, active Listen playback, dictation or voice recording, and
   the post-send glide keep the bar expanded (`ComposerCollapse`, [chat.md](chat.md) §4). iPad

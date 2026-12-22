@@ -13,6 +13,10 @@ public enum ComposerCollapse {
     /// `UIScrollView`'s maximum offset past the current position and pushes content down.
     public static let hysteresisMargin: Double = 16
 
+    /// The last row can settle 8 pt short of the scroll limit after a jump to latest.
+    /// Keep this below the folding margin so the two transitions cannot trigger each other.
+    private static let returnTolerance: Double = 8
+
     /// Minimum time after an interactive drag starts before folding the bar, so a quick tap on a
     /// link or button never flickers the composer away.
     public static let debounceMilliseconds: Int = 120
@@ -48,6 +52,13 @@ public enum ComposerCollapse {
         public var userExpanded: Bool
         /// A composer-hosted picker, sheet, popover, trim queue, alert, or attachment import is active.
         public var isInteracting: Bool
+
+        /// At the folded viewport's end the normalized distance still includes the height
+        /// freed by the bar. Count that space only when bringing the bar back.
+        public var isAtEnd: Bool {
+            ComposerCollapse.isAtEnd(effectiveDistance: effectiveDistance, hasLaterRows: hasLaterRows)
+                || (isCollapsed && !hasLaterRows && effectiveDistance <= collapseDelta + ComposerCollapse.returnTolerance)
+        }
 
         public init(
             isCollapsed: Bool = false,
@@ -271,7 +282,7 @@ public enum ComposerCollapse {
         return rawDistance + max(insetDelta, containerDelta)
     }
 
-    /// The single `atEnd` predicate shared by `TranscriptView` (`isFollowing`) and collapse logic.
+    /// Normal follow distance. The folded composer also accounts for its freed height in `State.isAtEnd`.
     public static func isAtEnd(effectiveDistance: Double, hasLaterRows: Bool) -> Bool {
         effectiveDistance <= expandThreshold && !hasLaterRows
     }
@@ -332,15 +343,8 @@ public enum ComposerCollapse {
               !state.isInteracting
         else { return false }
 
-        // Back at the end: always expand.
-        if isAtEnd(effectiveDistance: state.effectiveDistance, hasLaterRows: state.hasLaterRows) {
-            return false
-        }
-
-        // Already collapsed and still away from the end: stay collapsed down to `expandThreshold`.
-        if state.isCollapsed {
-            return true
-        }
+        if state.isAtEnd { return false }
+        if state.isCollapsed { return true }
 
         // Expanding → collapsing requires clearing the hysteresis threshold so shrinking the bottom
         // inset cannot hit `UIScrollView`'s maximum-offset clamp.

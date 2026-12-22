@@ -68,18 +68,62 @@ struct ComposerCollapseTests {
         #expect(ComposerCollapse.collapseThreshold(estimatedCollapseDelta: -20) == 72)
     }
 
+    @Test func foldedComposerReturnsAtTheBottomWithoutOverscroll() {
+        // iPhone 17 Pro, no keyboard. At rest the last row is flush with the folded viewport.
+        let distance = ComposerCollapse.effectiveDistance(
+            rawDistance: 0, isCollapsed: true, expandedBottomInset: 132, currentBottomInset: 34,
+            expandedContainerHeight: 626, currentContainerHeight: 724
+        )
+        let atBottom = ComposerCollapse.State(
+            isCollapsed: true, effectiveDistance: distance, rawDistance: 0, collapseDelta: 98
+        )
+        #expect(distance == 98)
+        #expect(ComposerCollapse.decide(atBottom) == false)
+    }
+
+    @Test(arguments: [48.0, 98.0, 144.0, 216.0])
+    func foldingDoesNotTriggerItsOwnReturn(height: Double) {
+        let fold = ComposerCollapse.collapseThreshold(estimatedCollapseDelta: height)
+        var state = ComposerCollapse.State(effectiveDistance: fold + 1, collapseDelta: height)
+        #expect(ComposerCollapse.decide(state))
+        state.isCollapsed = true
+        // The container can grow before the inset changes. The fold alone must never reopen it.
+        state.effectiveDistance = ComposerCollapse.effectiveDistance(
+            rawDistance: fold + 1 - height, isCollapsed: true,
+            expandedBottomInset: height + 34, currentBottomInset: height + 34,
+            expandedContainerHeight: 600, currentContainerHeight: 600 + height
+        )
+        #expect(ComposerCollapse.decide(state))
+        state.effectiveDistance = height + 0.33
+        state.scrollElapsedMs = 30
+        #expect(!ComposerCollapse.decide(state))
+        state.hasLaterRows = true
+        #expect(ComposerCollapse.decide(state))
+    }
+
+    @Test func jumpToLatestCanSettleJustShortOfThePhysicalBottom() {
+        // A jump to the latest row settled at 8 pt on the iPhone simulator.
+        var state = ComposerCollapse.State(isCollapsed: true, effectiveDistance: 106, collapseDelta: 98)
+        #expect(!ComposerCollapse.decide(state))
+        state.effectiveDistance += 1
+        #expect(ComposerCollapse.decide(state))
+    }
+
     @Test func nearBottomRangeDoesNotOscillate() {
-        // With a tall bar (Δ = 100 -> collapseThreshold = 116), distance 90 stays expanded when
-        // expanded, and stays collapsed when already collapsed (until <= 72).
-        var expanded = ComposerCollapse.State(isCollapsed: false, effectiveDistance: 90, collapseDelta: 100)
+        // A distance within the gap between reopening (108) and folding (116) preserves either state.
+        var expanded = ComposerCollapse.State(isCollapsed: false, effectiveDistance: 112, collapseDelta: 100)
         #expect(ComposerCollapse.decide(expanded) == false)
 
         expanded.effectiveDistance = 117
         #expect(ComposerCollapse.decide(expanded) == true)
 
-        var collapsed = ComposerCollapse.State(isCollapsed: true, effectiveDistance: 90, collapseDelta: 100)
+        var collapsed = ComposerCollapse.State(isCollapsed: true, effectiveDistance: 112, collapseDelta: 100)
         #expect(ComposerCollapse.decide(collapsed) == true)
 
+        collapsed.effectiveDistance = 108
+        #expect(ComposerCollapse.decide(collapsed) == false)
+        collapsed.effectiveDistance = 90
+        #expect(ComposerCollapse.decide(collapsed) == false)
         collapsed.effectiveDistance = 72
         #expect(ComposerCollapse.decide(collapsed) == false)
     }
