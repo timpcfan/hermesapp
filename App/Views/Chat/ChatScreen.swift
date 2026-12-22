@@ -619,19 +619,27 @@ struct ChatScreen: View {
     /// Who reads this chat's replies aloud (`docs/voice.md` §3).
     private var listenContext: ListenContext {
         let audio = conversation.audioBackend
-        let speaker = conversation.botName.map { roster?.bot(named: $0)?.title ?? $0 } ?? "Hermes"
-        var appearance = BotAppearance(profile: "hermes")
-        if let roster = workspace.roster {
-            if let name = conversation.botName, let bot = roster.bot(named: name) {
-                appearance = roster.appearance(for: bot)
-            } else if let main = roster.visibleBots.first(where: \.isDefault) {
-                appearance = roster.appearance(for: main)
-            }
+        let botName = conversation.botName
+        let profile = botName ?? conversation.chatProfile
+        let roster = workspace.roster
+        var bot = profile.flatMap { roster?.bot(named: $0) }
+        // chatProfile already resolves a named gateway home. Only the primary profile
+        // can use the roster's default Bot when there is no exact match.
+        if let roster, bot == nil, botName == nil, profile == nil || profile == "default" {
+            bot = roster.visibleBots.first(where: \.isDefault) ?? roster.profiles.first(where: \.isDefault)
+        }
+        let speaker = bot?.title ?? profile ?? "Hermes"
+        let appearance: BotAppearance
+        if let bot, let roster {
+            appearance = roster.appearance(for: bot)
+        } else if let profile, !profile.isEmpty {
+            appearance = BotAppearance(profile: profile)
+        } else {
+            appearance = BotAppearance(profile: "hermes")
         }
         let title = navigationTitle
         // When Listen falls back to this device's voice, the mini player says why (`docs/voice.md` §6.1).
         let setup = VoiceSetup.of(workspace)
-        let botName = conversation.botName
         let note = setup.status("listen", profile: botName).flatMap { $0.state == .limited ? $0 : nil }
         return ListenContext(title: title.isEmpty ? speaker : title, speaker: speaker, appearance: appearance,
                              backend: audio?.client, profile: audio?.profile, setupNote: note,
