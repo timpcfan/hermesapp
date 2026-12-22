@@ -323,7 +323,8 @@ private struct ReplyMediaTile: View {
     @ViewBuilder
     private var tile: some View {
         let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
-        ZStack {
+        let phase = self.phase
+        let content = ZStack {
             switch phase {
             case .shown(let image?, _):
                 let picture = Image(decorative: image, scale: displayScale)
@@ -338,7 +339,15 @@ private struct ReplyMediaTile: View {
             }
             if file.kind == .video { videoMarks }
         }
-        .frame(maxWidth: single ? 480 : .infinity, maxHeight: single ? 480 : .infinity, alignment: .leading)
+        Group {
+            if case .shown(let image?, _) = phase, ReplyMediaLayout.usesPictureFrame(kind: file.kind, single: single) {
+                ReplySinglePictureLayout(pixelSize: CGSize(width: image.width, height: image.height), displayScale: displayScale) {
+                    content
+                }
+            } else {
+                content.frame(maxWidth: single ? 480 : .infinity, maxHeight: single ? 480 : .infinity, alignment: .leading)
+            }
+        }
         .clipShape(shape)
         .overlay(shape.strokeBorder(Theme.hairline, lineWidth: 0.5))
         .contentShape(shape)
@@ -445,6 +454,24 @@ private struct ReplyMediaTile: View {
 }
 
 private struct ReplyMediaUndecodable: Error {}
+
+/// Draws a single picture at the size its tile takes, so the tile's border hugs a narrow
+/// picture instead of stretching to the reply column (`docs/chat.md` §3a).
+private nonisolated struct ReplySinglePictureLayout: Layout {
+    let pixelSize: CGSize
+    let displayScale: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        ReplyMediaLayout.singleTileSize(pixelSize: pixelSize, displayScale: displayScale,
+                                        availableWidth: proposal.width, availableHeight: proposal.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for subview in subviews {
+            subview.place(at: bounds.origin, anchor: .topLeading, proposal: ProposedViewSize(bounds.size))
+        }
+    }
+}
 
 /// The tile the viewer grows from on iPhone and iPad; the Mac crossfades instead.
 private struct ReplyMediaTransitionSource: ViewModifier {
