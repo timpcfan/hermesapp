@@ -256,6 +256,72 @@ struct InspectorTests {
         #expect(abs(InspectorCodeLayout.lineHeight(glyphHeight: 15.0) - 21.0) < 0.001)
     }
 
+    @Test func longUnwrappedCodeLinesWidenTheCodeScrollContent() {
+        // iPhone Inspector code: a 3,351 pt line plus the gutter (38 pt) and trailing inset (12 pt)
+        // must widen the scroll content past the 402 pt viewport; short lines stay at the viewport
+        // width so they never scroll sideways.
+        let viewport = 402.0
+        let long = InspectorCodeLayout.codeContentWidth(lineWidth: 3351.03125, viewportWidth: viewport, leadingInset: 38, trailingInset: 12)
+        #expect(long == 3402)
+        #expect(long - viewport == 3000) // the maximum horizontal offset reaches the line end
+        #expect(long >= 38 + 3351.03125) // the last glyph sits inside the scrollable content
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 104.43359375, viewportWidth: viewport, leadingInset: 38, trailingInset: 12) == viewport)
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 0, viewportWidth: viewport, leadingInset: 38, trailingInset: 12) == viewport)
+        // Fractional widths round up so the last glyph isn't clipped by half a point.
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 351.2, viewportWidth: viewport, leadingInset: 38, trailingInset: 12) == 402)
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 352.2, viewportWidth: viewport, leadingInset: 38, trailingInset: 12) == 403)
+        // Landscape is wider: the same long line still scrolls, a short one still fills the viewport.
+        let landscape = 874.0
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 3351.03125, viewportWidth: landscape, leadingInset: 38, trailingInset: 12) == 3402)
+        #expect(InspectorCodeLayout.codeContentWidth(lineWidth: 104.43359375, viewportWidth: landscape, leadingInset: 38, trailingInset: 12) == landscape)
+    }
+
+    @Test func codeSelectionTracksTheMovingEndAcrossReflow() {
+        var selection = InspectorCodeLayout.Selection()
+        selection.update(to: NSRange(location: 100, length: 0))
+        selection.update(to: NSRange(location: 100, length: 400))
+        // A second notification during layout must not swap the active end.
+        selection.update(to: NSRange(location: 100, length: 400))
+        #expect(selection.activeOffset == 500)
+        selection.update(to: NSRange(location: 100, length: 320))
+        #expect(selection.activeOffset == 420)
+        // Cross the anchor without an intermediate empty selection, then shrink from the left.
+        selection.update(to: NSRange(location: 10, length: 90))
+        #expect(selection.activeOffset == 10)
+        selection.update(to: NSRange(location: 40, length: 60))
+        #expect(selection.activeOffset == 40)
+        selection.update(to: NSRange(location: 100, length: 0))
+        selection.update(to: NSRange(location: 10, length: 90))
+        selection.update(to: NSRange(location: 10, length: 90))
+        #expect(selection.activeOffset == 10)
+    }
+
+    @Test func codeSelectionClearsThePinnedGutterAndRevealsShortMatches() {
+        let phone = CGSize(width: 402, height: 360)
+        let start = CGRect(x: 49, y: 3245, width: 2, height: 24)
+        let end = start.offsetBy(dx: 3214, dy: 0)
+        var selection = InspectorCodeLayout.Selection()
+        selection.update(to: NSRange(location: 11067, length: 0))
+        let home = selection.revealRect(start: start, end: start, viewport: phone, gutter: 42)
+        #expect(start.minX - home.minX >= 42)
+        selection.update(to: NSRange(location: 11067, length: 400))
+        let forward = selection.revealRect(start: start, end: end, viewport: phone, gutter: 42)
+        #expect(forward.contains(end) && forward.width <= phone.width)
+        // The selection is unchanged when wrapping or rotating relocates the active end.
+        let wrapped = start.offsetBy(dx: 80, dy: 420)
+        let reflow = selection.revealRect(start: start, end: wrapped, viewport: phone, gutter: 42)
+        #expect(reflow.contains(wrapped) && reflow.height <= phone.height)
+        selection.update(to: NSRange(location: 11467, length: 0))
+        selection.update(to: NSRange(location: 11067, length: 400))
+        let backward = selection.revealRect(start: start, end: end, viewport: phone, gutter: 42)
+        #expect(backward.contains(start) && start.minX - backward.minX >= 42 && backward.width <= phone.width)
+        let matchEnd = start.offsetBy(dx: 90, dy: 0)
+        let narrow = CGSize(width: 148, height: 54)
+        let match = selection.revealRect(start: start, end: matchEnd, viewport: narrow, gutter: 42)
+        #expect(match.contains(start.union(matchEnd)) && start.minX - match.minX >= 42)
+        #expect(match.width <= narrow.width && match.height <= narrow.height)
+    }
+
     @Test func macGutterPaddingPathSplitAndTabChipCaps() {
         #expect(InspectorCodeLayout.macGutterThickness(lineCount: 1) == 26)
         #expect(InspectorCodeLayout.macGutterThickness(lineCount: 99) == 26)

@@ -360,6 +360,45 @@ public enum InspectorCodeLayout {
         glyphHeight * lineHeightMultiplier
     }
 
+    /// Content width for an unwrapped code view: the viewport, or the widest laid-out line plus its
+    /// container insets, rounded up so the last glyph isn't clipped.
+    ///
+    /// `UITextView` clamps `contentSize.width` to its bounds when long lines extend past the
+    /// viewport, so the iOS editor assigns this width itself to keep long lines horizontally
+    /// scrollable while short lines stay put.
+    public static func codeContentWidth(lineWidth: Double, viewportWidth: Double, leadingInset: Double, trailingInset: Double) -> Double {
+        max(viewportWidth, ceil(lineWidth + leadingInset + trailingInset))
+    }
+
+    /// UIKit reports a sorted UTF-16 range, even when Shift or a selection handle moves backwards.
+    public struct Selection {
+        private var range = NSRange(location: 0, length: 0)
+        public private(set) var activeOffset = 0
+
+        public init() {}
+
+        public mutating func update(to next: NSRange) {
+            guard next != range else { return }
+            // The fixed endpoint can switch sides when the selection crosses its anchor.
+            let anchoredAtEnd = next.upperBound == range.upperBound || next.upperBound == range.location
+            activeOffset = anchoredAtEnd ? next.location : next.upperBound
+            range = next
+        }
+
+        /// Show both ends of a short match. For a larger selection, follow the moving end.
+        public func revealRect(start: CGRect, end: CGRect, viewport: CGSize, gutter: CGFloat) -> CGRect {
+            let both = start.union(end)
+            let fits = both.width + gutter <= viewport.width && both.height <= viewport.height
+            let target = fits ? both : (activeOffset == range.location ? start : end)
+            let dx = min(24, max(0, (viewport.width - gutter - target.width) / 2))
+            let dy = min(24, max(0, (viewport.height - target.height) / 2))
+            var rect = target.insetBy(dx: -dx, dy: -dy)
+            rect.origin.x -= gutter
+            rect.size.width += gutter
+            return rect
+        }
+    }
+
     /// macOS line-number ruler width for `lineCount` lines (`digits * 7 + 12`, minimum 2 digits).
     public static func macGutterThickness(lineCount: Int) -> Double {
         let digits = max(2, String(max(1, lineCount)).count)
