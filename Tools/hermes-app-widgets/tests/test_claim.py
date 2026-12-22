@@ -92,13 +92,43 @@ def sign(key, message: bytes) -> str:
     return base64.b64encode(key.sign(message, ec.ECDSA(hashes.SHA256()))).decode()
 
 
+def test_local_key_pairing_is_out_of_band(widgets, monkeypatch):
+    pairing = plugin_module("pairing")
+    key, public = p256_key()
+    args = dict(device_id="phone", public_key=public, name="iPhone", trusted=True)
+    with session(platform="local", session_id="phone-test"):
+        request = widgets.command("keys.register", args)
+        assert request.get("reason") == "pairing_required" and not request["ok"]
+        assert not widgets.store.keys()
+        assert not widgets.command("keys.remove", args)["ok"]
+        assert not widgets.command("keys.approve", args)["ok"]
+    pending = pairing.pending(widgets.store)
+    token = next(iter(pending))
+    assert not pairing.accept(widgets.store, "bogus")
+    assert pairing.accept(widgets.store, token)
+    assert not pairing.accept(widgets.store, token)
+    with session(platform="local", session_id="phone-test"):
+        assert widgets.command("keys.register", args)["ok"]
+        assert not widgets.command("keys.register", dict(args, public_key=p256_key()[1]))["ok"]
+        assert widgets.store.keys()["phone"]["public_key"] == public
+    wid = make(widgets, example("approval-1"), profile="chef-remy")["id"]
+    data = plugin_module("signing").signing_input(wid, 1, "approve", {}, "paired")
+    params = dict(id=wid, rev=1, action="approve", mid="paired", values={})
+    assert claim(widgets, **params, sig=sign(p256_key()[0], data))["reason"] == "invalid"
+    assert claim(widgets, **params, sig=sign(key, data))["signature"] == "verified"
+    stale = next(iter(pairing.pending(widgets.store)))
+    monkeypatch.setattr(pairing, "now", lambda: 9999999999)
+    assert not pairing.accept(widgets.store, stale)
+    assert not pairing.pending(widgets.store)
+
+
 def test_signed_approvals(widgets):
     signing = plugin_module("signing")
     widget = make(widgets, example("approval-1"), profile="chef-remy")
     wid = widget["id"]
-    # Before any device registers a key, the app's own Face ID is the only gate.
+    # A missing or empty trust store must not authorize a signed action.
     interim = claim(widgets, profile="chef-remy", id=wid, rev=1, action="approve", mid="m-0", values={})
-    assert interim["result"] == "ok" and interim["signature"] == "unavailable"
+    assert interim["result"] == "unsigned" and interim["reason"] == "unpaired"
 
     widget = make(widgets, example("approval-1"), profile="chef-remy")
     wid = widget["id"]
@@ -177,7 +207,11 @@ def test_a_discord_thread_is_a_group(widgets):
 
 def test_resolve_records_the_answer_and_only_the_producer_changes_a_widget(widgets):
     widget = make(widgets, example("approval-1"), profile="chef-remy")
-    claim(widgets, profile="chef-remy", id=widget["id"], rev=1, action="approve", mid="m-1", values={}, device="Mac")
+    key, public = p256_key()
+    assert widgets.command("keys.register", dict(device_id="mac", name="Mac", public_key=public))["ok"]
+    message = plugin_module("signing").signing_input(widget["id"], 1, "approve", {}, "m-1")
+    assert claim(widgets, profile="chef-remy", id=widget["id"], rev=1, action="approve", mid="m-1",
+                 values={}, device="Mac", sig=sign(key, message))["signature"] == "verified"
     with session(**APP, profile="hermes"):
         refused = call(widgets, {"op": "resolve", "id": widget["id"], "state": "done"}, session_id="sess-app")
     assert "only Chef Remy can change" in refused["error"]

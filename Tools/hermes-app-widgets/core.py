@@ -768,8 +768,8 @@ class Widgets:
                                "never approves it: don't act, and tell the person to open the app."}
         keys = self.store.keys()
         if not keys:
-            # No device has registered a key yet: the app's Face ID check is the only gate (§6.3).
-            return {"result": "ok", "signature": "unavailable"}
+            return {"result": "unsigned", "reason": "unpaired",
+                    "message": "No trusted signing key. Pair this device on the gateway host first."}
         if not sig:
             return {"result": "unsigned", "reason": "missing",
                     "message": "This approval needs the app's signature and the answer has none. Don't act; ask the "
@@ -1053,6 +1053,17 @@ class Widgets:
     def command(self, name: str, args: dict) -> dict:
         platform = (_session_env("HERMES_SESSION_PLATFORM") or "").lower()
         local_display = platform == "local" and name in ("session", "client")
+        if platform == "local" and name == "keys.register" and args.get("device_id"):
+            from . import pairing
+            device = str(args["device_id"])
+            public = str(args.get("public_key") or "")
+            if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", device) or len(public) > 256:
+                return {"ok": False, "error": "Invalid device or public key"}
+            try:
+                signing.load_public_key(public)
+            except Exception:
+                return {"ok": False, "error": "Invalid public key"}
+            return pairing.request(self.store, device, public, str(args.get("name") or "")[:40])
         if (name in ("session", "client", "room", "keys.register", "keys.remove") and platform
                 and platform not in ("cli", "api_server") and not local_display):
             return {"ok": False, "error": f"/app-widgets {name} is for the Hermes app, not {platform}"}
@@ -1120,7 +1131,7 @@ class Widgets:
                 validator = False
             count = len([p for p in self.store.dir.glob("w_*.json")]) if self.store.dir.exists() else 0
             return {"ok": True, "version": VERSION, "spec": _spec_version(self.spec), "widgets": count,
-                    "keys": len(self.store.keys()), "validator": validator,
+                    "keys": len(self.store.keys()), "validator": validator, "local_pairing": "host-confirmed-v1",
                     "app_platforms": sorted(self.app_platforms()), "store_media": bool(self.setting("store_media", False)),
                     "text_answers": bool(self.setting("text_answers", True))}
         return {"ok": False, "error": f"unknown command {name!r}"}
