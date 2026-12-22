@@ -59,11 +59,26 @@ public struct WidgetAnswer: Hashable, Sendable {
         return .object(Dictionary(object, uniquingKeysWith: { first, _ in first }))
     }
 
+    /// The plugin resolves a specific revision by appending one successor.
+    public func approvalLabel(revision: Int?, resolution: WidgetResolution?) -> String {
+        guard let revision, revision > rev else { return String(localized: "Pending verification") }
+        guard revision - 1 == rev, let resolution else { return String(localized: "Superseded") }
+        switch resolution.state {
+        case .done where resolution.action == "approve": return String(localized: "Approved")
+        case .failed: return String(localized: "Failed")
+        case .rejected: return String(localized: "Rejected")
+        case .cancelled: return String(localized: "Cancelled")
+        case .expired: return String(localized: "Expired")
+        default: return String(localized: "Closed")
+        }
+    }
+
     /// A built-in answer as a past action, in a whole phrase ("Approved"); `nil` for a payload's
-    /// own action, whose button label says it.
-    public static func pastTense(_ action: String) -> String? {
+    /// own action, whose button label says it. An approval is "Pending verification" until the
+    /// gateway's resolution confirms it.
+    public static func pastTense(_ action: String, confirmed: Bool = true) -> String? {
         switch action {
-        case "approve": String(localized: "Approved")
+        case "approve": confirmed ? String(localized: "Approved") : String(localized: "Pending verification")
         case "reject": String(localized: "Rejected")
         case "edit": String(localized: "Asked for changes")
         case "answer": String(localized: "Answered")

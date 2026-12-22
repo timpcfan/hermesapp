@@ -32,7 +32,8 @@ public struct LastLine: Hashable, Sendable, Codable {
                 if !text.isEmpty { return LastLine(speaker: .hermes, text: text, at: turn.finishedAt ?? turn.startedAt) }
             case .user(let entry):
                 // A widget answer reads as what it did ("Approved"), without its words: they may be private.
-                let text = WidgetAnswer.parse(entry.text).map { WidgetAnswer.pastTense($0.action) ?? String(localized: "Answered a widget") }
+                // An approval says "Pending verification" until a later reply confirms it.
+                let text = WidgetAnswer.parse(entry.text).map { WidgetAnswer.pastTense($0.action, confirmed: false) ?? String(localized: "Answered a widget") }
                     ?? flatten(entry.text)
                 guard !text.isEmpty else { continue }
                 if let sender = entry.sender { return LastLine(speaker: .named(sender.name), text: text, at: entry.timestamp) }

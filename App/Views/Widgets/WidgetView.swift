@@ -1090,6 +1090,12 @@ private struct WidgetAuthAlert: ViewModifier {
             if problem?.opensSettings == true {
                 Button("Open Settings") { DeviceSetup.openSettings(.app) }
             }
+            if let retry = problem?.retry {
+                Button("Try Again") {
+                    host?.store.authProblem[id] = nil
+                    host?.send(retry)
+                }
+            }
             Button("OK", role: .cancel) {}
         } message: {
             Text(problem?.message ?? "")

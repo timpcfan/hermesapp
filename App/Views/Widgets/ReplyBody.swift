@@ -102,15 +102,20 @@ struct ActionBubble: View {
 
     var body: some View {
         let payload = host?.store.payload(answer.widgetID)
+        // An approval is confirmed only once the gateway records its resolution.
+        let resolution = payload?.envelope.resolution
+        let pending = answer.action == "approve" && (payload?.rev ?? answer.rev) <= answer.rev
+        let successful = answer.action != "approve" || (resolution?.state == .done && resolution?.action == "approve" && answer.rev < Int.max && payload?.rev == answer.rev + 1)
+        let label = answer.action == "approve" ? answer.approvalLabel(revision: payload?.rev, resolution: resolution) : Self.label(answer, payload: payload)
         let detail = [payload?.title, answer.words].compactMap { $0 }.joined(separator: " · ")
         HStack(spacing: 10) {
-            Image(systemName: Self.symbol(answer.action))
+            Image(systemName: pending ? "hourglass" : (successful ? Self.symbol(answer.action) : "info.circle"))
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(Theme.inkForeground)
                 .frame(width: 30, height: 30)
                 .background(Theme.ink, in: Circle())
             VStack(alignment: .leading, spacing: 1) {
-                Text(Self.label(answer, payload: payload)).font(WidgetFont.body.weight(.semibold)).foregroundStyle(Theme.primaryText)
+                Text(label).font(WidgetFont.body.weight(.semibold)).foregroundStyle(Theme.primaryText)
                 if !detail.isEmpty {
                     Text(detail).font(WidgetFont.caption).foregroundStyle(Theme.secondaryText).lineLimit(2)
                 }
@@ -123,12 +128,13 @@ struct ActionBubble: View {
         .overlay(Capsule().strokeBorder(Theme.hairline, lineWidth: 0.5))
         .frame(maxWidth: .infinity, alignment: .trailing)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel([Self.label(answer, payload: payload), detail].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityLabel([label, detail].filter { !$0.isEmpty }.joined(separator: ", "))
     }
 
     /// The answer as a past action, in whole phrases ("Approved"), or the payload's own button label.
-    static func label(_ answer: WidgetAnswer, payload: WidgetPayload?) -> String {
-        WidgetAnswer.pastTense(answer.action)
+    /// An approval reads "Pending verification" until its resolution confirms it.
+    static func label(_ answer: WidgetAnswer, payload: WidgetPayload?, confirmed: Bool = false) -> String {
+        WidgetAnswer.pastTense(answer.action, confirmed: confirmed)
             ?? payload.flatMap { label(of: answer.action, in: $0) }
             ?? answer.action.replacingOccurrences(of: "_", with: " ").capitalized
     }

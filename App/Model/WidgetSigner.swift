@@ -5,18 +5,27 @@ import HermesPush
 import LocalAuthentication
 import os
 
+/// The signature and the key that made it: the gateway must confirm this exact key before the
+/// answer goes.
+struct WidgetSignatureProof: Equatable, Sendable {
+    let signature: String
+    let publicKey: String
+    /// The key generation that signed, so the gateway's confirmation is for this key.
+    let generation: Int
+}
+
 /// Signs answers that need it (`docs/widgets.md` §6, contract §6.3): Face ID or Touch ID first,
 /// then the device key's signature over `WidgetAnswer.signingInput`.
 @MainActor
 protocol WidgetAnswerSigning: AnyObject {
     /// The key the gateway checks signatures with (P-256, X9.63, base64), or `nil` on a device
-    /// without a Secure Enclave: there the check alone gates the answer.
+    /// without a Secure Enclave.
     var publicKey: String? { get }
     /// Counts the keys this device has made: a new one has to reach the gateway.
     var generation: Int { get }
     /// Asks for Face ID, Touch ID or the device passcode, then signs. Throws when the person
-    /// cancels or can't authenticate.
-    func authorize(_ answer: WidgetAnswer, reason: String) async throws -> String?
+    /// cancels, can't authenticate or the device can't produce a signature (fail closed).
+    func authorize(_ answer: WidgetAnswer, reason: String) async throws -> WidgetSignatureProof
 }
 
 /// A Secure Enclave P-256 key only this device holds, that only Face ID or Touch ID unlocks
@@ -30,6 +39,8 @@ final class DeviceWidgetSigner: WidgetAnswerSigning {
         case cancelled
         /// No Face ID, Touch ID or passcode on this device.
         case unavailable
+        /// No key could sign (no Secure Enclave, or the key couldn't be used or made).
+        case missingSignature
         case failed
     }
 
@@ -45,7 +56,7 @@ final class DeviceWidgetSigner: WidgetAnswerSigning {
         (try? currentKey())?.publicKey.x963Representation.base64EncodedString()
     }
 
-    func authorize(_ answer: WidgetAnswer, reason: String) async throws -> String? {
+    func authorize(_ answer: WidgetAnswer, reason: String) async throws -> WidgetSignatureProof {
         let context = LAContext()
         context.localizedCancelTitle = String(localized: "Cancel")
         let policy: LAPolicy = Self.hasBiometry ? .deviceOwnerAuthenticationWithBiometrics : .deviceOwnerAuthentication
@@ -63,26 +74,29 @@ final class DeviceWidgetSigner: WidgetAnswerSigning {
         case .biometryNotEnrolled?, .biometryNotAvailable?, .passcodeNotSet?: throw Failure.unavailable
         default: throw Failure.failed
         }
-        guard Self.hasSecureEnclave else { return nil }
+        guard Self.hasSecureEnclave else { throw Failure.missingSignature }
         let input = Data(answer.signingInput.utf8)
         // The context just checked unlocks the key once, without asking again.
-        if let signature = try? currentKey(context: context).signature(for: input) {
-            return signature.derRepresentation.base64EncodedString()
+        if let key = try? currentKey(context: context), let signature = try? key.signature(for: input) {
+            return WidgetSignatureProof(signature: signature.derRepresentation.base64EncodedString(),
+                                       publicKey: key.publicKey.x963Representation.base64EncodedString(),
+                                       generation: generation)
         }
         // Faces or fingers changed since the key was made: it can never sign again. A new one signs,
         // and the gateway gets it before the answer goes (`WidgetStore`).
         discardKey()
-        if let signature = try? currentKey(context: context).signature(for: input) {
-            return signature.derRepresentation.base64EncodedString()
+        guard let key = try? currentKey(context: context), let signature = try? key.signature(for: input) else {
+            // No key works on this device: fail closed rather than send the approval unsigned.
+            Self.logger.notice("widgets: no signing key works on this device; the answer was not sent")
+            throw Failure.missingSignature
         }
-        // No key works on this device: the person passed the check, so the answer goes without a
-        // signature, as on a device with no Secure Enclave (the plugin decides what that's worth).
-        Self.logger.notice("widgets: no signing key works on this device; answering with the check alone")
-        return nil
+        return WidgetSignatureProof(signature: signature.derRepresentation.base64EncodedString(),
+                                   publicKey: key.publicKey.x963Representation.base64EncodedString(),
+                                   generation: generation)
     }
 
     /// A simulator reports a Secure Enclave but can't use a key bound to Face ID (LocalAuthentication
-    /// −1020), so there the check alone gates the answer, as on a device without one.
+    /// −1020), so it signs nothing: a signed approval fails closed there.
     private static var hasSecureEnclave: Bool {
         #if targetEnvironment(simulator)
         false

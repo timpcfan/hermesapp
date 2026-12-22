@@ -55,7 +55,7 @@ final class WidgetHost {
     /// Sends a tap's answer: through Face ID and the device's signature when the plugin will
     /// check one (`WidgetSignature`), else at once.
     func send(_ answer: WidgetAnswer) {
-        guard let sender = sender else { return }
+        guard let sender = sender, store.acceptsApproval(answer) else { return }
         if let payload = store.payload(answer.widgetID), WidgetSignature.isRequired(payload.json, action: answer.action) {
             store.sendSigned(answer, title: payload.title, via: sender)
         } else {
@@ -66,6 +66,14 @@ final class WidgetHost {
     private var sender: (any WidgetAnswerSender)? { conversation ?? room }
 
     func resend(_ text: String) {
+        guard let answer = WidgetAnswer.parse(text), store.acceptsApproval(answer) else { return }
+        if let payload = store.payload(answer.widgetID),
+           WidgetSignature.isRequired(payload.json, action: answer.action),
+           answer.sig?.isEmpty != false {
+            store.authProblem[answer.widgetID] = WidgetStore.AuthProblem(
+                message: String(localized: "This approval has no signature, so it can’t be sent again. Approve it again to sign it."))
+            return
+        }
         conversation?.resendWidgetAnswer(text)
         room?.sendWidgetText(text)
     }

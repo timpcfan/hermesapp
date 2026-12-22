@@ -99,11 +99,16 @@ public struct AppWidgetsClient: Sendable {
         _ = try await run("room", ["room_id": .string(roomID)])
     }
 
-    /// Registers this device's signing key (P-256, X9.63, base64). Answers its fingerprint.
+    /// Registers this device's signing key (P-256, X9.63, base64). Answers its fingerprint; an
+    /// answer naming another key's fingerprint is refused rather than trusted.
     @discardableResult
     public func registerKey(deviceID: String, publicKey: String, name: String) async throws -> String {
         let answer = try await run("keys.register", ["device_id": .string(deviceID), "public_key": .string(publicKey), "name": .string(name)])
-        guard let fingerprint = answer["fingerprint"]?.stringValue else { throw Failure.malformed }
+        guard answer["ok"]?.boolValue == true, answer["device_id"]?.stringValue == deviceID,
+              let fingerprint = answer["fingerprint"]?.stringValue,
+              let expected = WidgetSignature.fingerprint(of: publicKey),
+              fingerprint == expected
+        else { throw Failure.malformed }
         return fingerprint
     }
 

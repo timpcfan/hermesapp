@@ -166,14 +166,15 @@ struct WidgetPrivacyTests {
         let client = AppWidgetsClient(profile: "ops") { method, params in
             #expect(method == "command.dispatch")
             sent.withLock { $0.append(params) }
-            return ["type": "plugin", "output": #"{"ok":true,"device_id":"d1","fingerprint":"ab12","devices":1}"#]
+            return ["type": "plugin", "output": #"{"ok":true,"device_id":"d1","fingerprint":"0ed3a6ab957ff6f5","devices":1}"#]
         }
-        let fingerprint = try await client.registerKey(deviceID: "d1", publicKey: "BASE64", name: "iPhone")
-        #expect(fingerprint == "ab12")
+        let publicKey = "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
+        let fingerprint = try await client.registerKey(deviceID: "d1", publicKey: publicKey, name: "iPhone")
+        #expect(fingerprint == "0ed3a6ab957ff6f5")
         let params = try #require(sent.withLock { $0.first })
         #expect(params["name"] == "app-widgets")
         #expect(params["profile"] == "ops")
-        #expect(params["arg"]?.stringValue == #"keys.register {"device_id":"d1","name":"iPhone","public_key":"BASE64"}"#)
+        #expect(params["arg"]?.stringValue == #"keys.register {"device_id":"d1","name":"iPhone","public_key":"BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="}"#)
     }
 
     /// Where only a Bot has the plugin, commands about no chat go through that Bot's open chat:

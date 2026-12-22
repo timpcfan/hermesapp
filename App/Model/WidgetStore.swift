@@ -214,6 +214,12 @@ final class WidgetStore {
         var message: String
         /// The device has no Face ID, Touch ID or passcode: Settings can fix it (`docs/setup.md`).
         var opensSettings = false
+        /// The answer to send again when the person retries from the alert, when retrying can help.
+        var retry: WidgetAnswer?
+    }
+
+    private enum RegistrationFailure: Error {
+        case unavailable
     }
 
     /// The plugin's commands that aren't about one chat (the signing key, marking known chats) go
@@ -229,16 +235,25 @@ final class WidgetStore {
         return AppWidgetsClient(profile: bot, session: session) { method, params in try await roster.request(method, params) }
     }
 
-    /// Gives the gateway this device's key, once per key (contract §6.3). Without a Secure
-    /// Enclave there's no key, and the plugin's check is the app's Face ID alone.
+    /// Registers `publicKey` and requires the gateway's fingerprint to name that same key. Anything
+    /// else throws, so callers can fail closed.
+    @discardableResult
+    private func registerKey(publicKey: String, generation: Int) async throws -> String {
+        guard let client = pluginClient() else { throw RegistrationFailure.unavailable }
+        let fingerprint = try await client.registerKey(deviceID: PushShared.current.deviceID, publicKey: publicKey, name: ConversationModel.widgetDevice)
+        registeredGeneration = generation
+        return fingerprint
+    }
+
+    /// Gives the gateway this device's key, once per key (contract §6.3).
     func registerKeyIfNeeded() async {
         guard isAvailable, registeredGeneration != signer.generation,
-              let publicKey = signer.publicKey, let client = pluginClient() else { return }
+              let publicKey = signer.publicKey, pluginClient() != nil else { return }
         let generation = signer.generation
         do {
-            try await client.registerKey(deviceID: PushShared.current.deviceID, publicKey: publicKey, name: ConversationModel.widgetDevice)
-            registeredGeneration = generation
+            try await registerKey(publicKey: publicKey, generation: generation)
         } catch {
+            registeredGeneration = nil
             WidgetStore.logger.notice("widgets: registering the signing key failed (\(BotRoster.describe(error), privacy: .private))")
         }
     }
@@ -250,8 +265,20 @@ final class WidgetStore {
         Task { try? await client.removeKey(deviceID: deviceID) }
     }
 
+    func acceptsApproval(_ answer: WidgetAnswer) -> Bool {
+        guard answer.action == "approve" else { return true }
+        guard let current = payload(answer.widgetID), current.rev == answer.rev,
+              current.envelope.resolution == nil else {
+            authProblem[answer.widgetID] = AuthProblem(message: String(localized: "This approval has changed. Review the latest request before trying again."))
+            return false
+        }
+        return true
+    }
+
     /// An answer that needs Face ID or Touch ID and the device's signature: asked first, signed,
-    /// then sent like any other. Offline, it isn't sent at all (approvals don't queue).
+    /// then the signing key is registered afresh and its fingerprint confirmed before sending.
+    /// Missing signatures and registration failures fail closed. Offline, it isn't sent at all
+    /// (approvals don't queue).
     func sendSigned(_ answer: WidgetAnswer, title: String, via conversation: any WidgetAnswerSender) {
         guard conversation.canSendWidgetAnswer else {
             noteNotSent(answer)
@@ -262,9 +289,13 @@ final class WidgetStore {
         Task {
             defer { authorizing.remove(answer.widgetID) }
             do {
+                let authorization = try await signer.authorize(answer, reason: reason)
+                guard !authorization.signature.isEmpty else { throw DeviceWidgetSigner.Failure.missingSignature }
+                try await registerKey(publicKey: authorization.publicKey, generation: authorization.generation)
+                guard acceptsApproval(answer) else { return }
+                guard conversation.canSendWidgetAnswer else { noteNotSent(answer); return }
                 var signed = answer
-                signed.sig = try await signer.authorize(answer, reason: reason)
-                if signed.sig != nil { await registerKeyIfNeeded() }
+                signed.sig = authorization.signature
                 conversation.sendWidgetAnswer(signed)
             } catch DeviceWidgetSigner.Failure.cancelled {
                 // Nothing was sent; the buttons are as they were.
@@ -272,8 +303,17 @@ final class WidgetStore {
                 authProblem[answer.widgetID] = AuthProblem(
                     message: String(localized: "This needs Face ID, Touch ID or a passcode, and this device has none set up. Answer it on another device, or set one up.") + " " + DeviceSetup.passcodePath,
                     opensSettings: true)
+            } catch DeviceWidgetSigner.Failure.missingSignature {
+                authProblem[answer.widgetID] = AuthProblem(
+                    message: String(localized: "Couldn’t sign this approval on this device, so nothing was sent. Answer it on another device."))
+            } catch DeviceWidgetSigner.Failure.failed {
+                authProblem[answer.widgetID] = AuthProblem(
+                    message: String(localized: "Couldn’t confirm it’s you, so nothing was sent."), retry: answer)
             } catch {
-                authProblem[answer.widgetID] = AuthProblem(message: String(localized: "Couldn’t confirm it’s you, so nothing was sent."))
+                registeredGeneration = nil
+                WidgetStore.logger.notice("widgets: verifying this device before a signed answer failed (\(BotRoster.describe(error), privacy: .private))")
+                authProblem[answer.widgetID] = AuthProblem(
+                    message: String(localized: "Couldn’t verify this device with the gateway, so nothing was sent. Try again."), retry: answer)
             }
         }
     }

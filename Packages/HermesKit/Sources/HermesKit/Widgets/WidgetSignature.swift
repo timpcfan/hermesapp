@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Signed answers (`docs/widgets.md` §6, contract §6.3): the answers that need Face ID or Touch ID
@@ -5,6 +6,16 @@ import Foundation
 /// `WidgetAnswer.signingInput`. The rule is the plugin's own (`fallback.requires_signature` and
 /// `needs_signature`), so the app asks exactly when the plugin will check.
 public enum WidgetSignature {
+    /// The fingerprint the gateway answers for a registered key: SHA-256 of the base64-decoded
+    /// public key, lowercase hex, its first 16 characters (`signing.fingerprint` in the plugin).
+    /// `nil` when `publicKey` isn't base64.
+    public static func fingerprint(of publicKey: String) -> String? {
+        let trimmed = publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let data = Data(base64Encoded: trimmed) else { return nil }
+        let hex = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return String(hex.prefix(16))
+    }
+
     /// Approving an approval that costs money, can't be undone, needs authentication or is a
     /// transfer, and any action marked `requires: authentication`.
     public static func isRequired(_ payload: JSONValue, action: String) -> Bool {
