@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-22: 版本 `1.0`，构建号 `2612220754`，commit `1ff206012563605a0287de2fa6b0e2cffb89a5f8`，Delivery `d298c611-4e5e-44cf-adbf-b4037274c58e`（按本轮发送客户端识别 Pilot 并显示原生卡片）
+
 - 2026-12-18: 版本 `1.0`，构建号 `2612181648`，commit `df0aa1f0e5bc6b3d2af13ab9a4644d2a98a4305e`，Delivery `8fd49e72-ba75-4f72-b811-cfae8a1d88a1`（Keep model and photo pickers open when reading older messages）
 
 - 2026-12-18: 版本 `1.0`，构建号 `2612181604`，commit `6debfc5cda1a0873e91b5fb54629e3404df7cba7`，Delivery `e2b0fa30-1013-4673-aea2-5baf031cf90c`（照片和视频分开选择，照片直接添加，视频支持预览和剪辑。）
