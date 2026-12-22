@@ -1306,6 +1306,27 @@ struct AppBehaviorProbeTests {
         let focusIdx = try #require(modeChip.range(of: "focused.wrappedValue = false")?.lowerBound)
         #expect(showIdx < focusIdx)
     }
+
+    @Test func macMainWindowClaimsDeepLinksWhileInspectorWindowsStayIndependent() throws {
+        let app = try AppProbe.source("App/HermesApp.swift")
+        let body = try AppProbe.declaration(in: app, signature: "var body: some Scene")
+        let mainWindow = try AppProbe.declaration(in: body, signature: "WindowGroup(id: Self.mainWindow)")
+        let inspectorTab = try AppProbe.declaration(in: body, signature: "WindowGroup(\"Inspector\", for: InspectorWindowRef.self)")
+        let inspectorPanel = try AppProbe.declaration(in: body, signature: "WindowGroup(\"Inspector\", for: InspectorPanelWindowRef.self)")
+
+        // Main window is first (so SwiftUI opens one when no chats window is open) and claims
+        // external links on macOS so an open chats window is reused.
+        let mainIdx = try #require(body.range(of: "WindowGroup(id: Self.mainWindow)")?.lowerBound)
+        let tabIdx = try #require(body.range(of: "WindowGroup(\"Inspector\", for: InspectorWindowRef.self)")?.lowerBound)
+        let panelIdx = try #require(body.range(of: "WindowGroup(\"Inspector\", for: InspectorPanelWindowRef.self)")?.lowerBound)
+        #expect(mainIdx < tabIdx)
+        #expect(mainIdx < panelIdx)
+        #expect(mainWindow.contains(".handlesExternalEvents(preferring: [\"*\"], allowing: [\"*\"])"))
+
+        // Detached Inspector tab and panel windows stay independent and never claim deep links.
+        #expect(!inspectorTab.contains(".handlesExternalEvents("))
+        #expect(!inspectorPanel.contains(".handlesExternalEvents("))
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")

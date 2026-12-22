@@ -107,3 +107,14 @@ and other Bots' messages can all carry injected instructions, so:
   published address answers 301 to where its docs are hosted, and the Mac's updates (Sparkle, in
   `HermesMacSupport`), whose appcast and downloads GitHub serves from its release-asset host and
   which Sparkle trusts by their EdDSA signature, not by where they're hosted.
+
+## Windows and links (Mac)
+
+Hermes has one main window group (`WindowGroup(id: HermesApp.mainWindow)`). On the Mac, opening a
+`hermesapp://` link (Settings, a chat, a Board card, a share, a plugin, pairing) never adds another
+chats window while one is open: the main window's content claims every link with
+`handlesExternalEvents(preferring: ["*"], allowing: ["*"])`, because SwiftUI on the Mac otherwise
+opens another one for each. Detached Inspector windows (`InspectorWindowRef` tabs and
+`InspectorPanelWindowRef` separate Inspector windows) stay independent and do not claim links; with
+no main chats window open (all closed, or only a detached Inspector window left), a link still opens
+a main window.
