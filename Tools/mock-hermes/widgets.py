@@ -719,6 +719,8 @@ def client_args(args):
         return f"unknown client field {sorted(extra)[0]!r}"
     checked = {}
     for key, pattern in CLIENT_FIELDS.items():
+        if key == "id" and PLUGIN.get("tolerant"):
+            pattern = r"hermes-(?:app|pilot)"
         value = client.get(key)
         if not isinstance(value, str) or not re.fullmatch(pattern, value):
             return f"client.{key} is missing or not allowed"
