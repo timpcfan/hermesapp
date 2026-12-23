@@ -177,11 +177,13 @@ the missed-note actions below handle it. Send as Message uses the original files
   - Drag to reorder.
   - Tap to edit (`composerQueueEditing`): the item leaves the queue while it is in the field, its
     attachments and skills come with it, its quotes go back in the reply bar and its own words in
-    the field, and anything already typed or quoted is set aside until it goes. The strip says
-    "Editing queued message 2 · Send puts it back", and Send returns it to its place; the close
-    button puts it back unchanged. Picking another mode on the chip while editing sends it now
-    that way instead. Edited down to attachments with no words, it goes without its quotes, which
-    stay in the bar; what was set aside comes back beside them, while the bar has room.
+    the field, and anything already in the composer (text, references, quotes and passage comments,
+    images, files, skills, a command waiting for its argument) is set aside until it goes
+    (`ComposerDraft`). The strip says "Editing queued message 2 · Send puts it back", and Send
+    returns it to its place; the close button puts it back unchanged. Picking another mode on the
+    chip while editing sends it now that way instead, and brings back what was set aside either way.
+    Edited down to attachments with no words, it goes without its quotes, which stay in the bar;
+    what was set aside comes back beside them.
   - Long press (`queueItemMenu`): Edit, Steer Now (sends it as a steer into the running turn; Send
     Now when nothing runs), Move to Top, Remove.
 - **A turn that can't be seen (Check).** A turn can hold the chat with nothing on screen: the last
@@ -275,6 +277,7 @@ Next while a turn runs, or sends normally otherwise. With no turn running, ⌥Re
 - A steer the turn can't take goes first in Up Next, its row saying why; one whose answer was lost
   and never read ends as `steerMissed`. Never silently lost, never sent twice.
 - Stop leaves the queue intact, gives back what the gateway held (Not sent), and Send then sends the first item.
+- Editing a queued message sets aside the whole composer draft (text, references, quotes and passage comments, images, files, skills, and a command waiting for its argument), even when there is no text, and Cancel, Send, or sending it another way brings it back whole.
 - Up Next never says "sends when this reply is done" with no reply on screen or above messages that only go with a Send; a turn that holds the chat unseen says Hermes is still working, for how long, with Check.
 - Check attaches a turn the chat wasn't showing (it streams here), and with nothing running it settles the hold and sends the first message of the queue, once.
 - A steer Hermes carries into the next turn shows as that turn's message, once, even when the turn

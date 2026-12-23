@@ -635,8 +635,9 @@ final class ConversationModel: Identifiable {
     /// it queued), so that turn shows the message as it starts.
     @ObservationIgnored private var expectedFromGateway: [(text: String, caption: FollowUpCaption)] = []
     @ObservationIgnored private var carryOverTimeout: Task<Void, Never>?
-    /// The draft set aside while a queued message is edited in the field.
-    @ObservationIgnored private var stashedDraft: (text: String, references: [MessageReference], quotes: QuotedReply.Draft)?
+    /// The draft set aside while a queued message is edited in the field, attachments and skills
+    /// included.
+    @ObservationIgnored private var stashedDraft: ComposerDraft<ImageAttachment, FileAttachment>?
 
     /// Side answers (Ask Aside), shown apart from the turn and not part of the history.
     private(set) var asides: [Aside] = []
@@ -2770,6 +2771,11 @@ final class ConversationModel: Identifiable {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             draft = ""
             helperSteerTarget = nil
+            if editingQueued != nil {
+                editingQueued = nil
+                composerDraft = ComposerDraft()
+                restoreStashedDraft()
+            }
             if let helper = helpers.helper(target.helperID) { helpers.steer(helper, text: text) }
             return
         }
@@ -2791,6 +2797,14 @@ final class ConversationModel: Identifiable {
             guard canSendCommand else { return }
             draftCommand = nil
             runCommand(command, argument: argument.isEmpty ? nil : argument)
+            if editingQueued != nil {
+                editingQueued = nil
+                if composerDraft.isEmpty {
+                    restoreStashedDraft()
+                } else {
+                    stashedDraft = nil
+                }
+            }
             sentPast(passing)
             return
         }
@@ -3621,6 +3635,7 @@ final class ConversationModel: Identifiable {
     }
 
     func beginEditing(_ entry: UserEntry) {
+        if editingQueued != nil { cancelEditingQueued() }
         editing = entry
         draftCommand = nil
         draftReferences = MessageParts.valid(entry.parts?.references ?? referenceVocabulary.references(in: entry.text), in: entry.text)
@@ -3869,6 +3884,7 @@ final class ConversationModel: Identifiable {
         let originalIndex = editingQueued?.index
         draft = ""
         draftReferences = []
+        draftCommand = nil
         attachments = []
         files = []
         skills = []
@@ -4562,44 +4578,55 @@ final class ConversationModel: Identifiable {
         if editingQueued != nil { cancelEditingQueued() }
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         discardHandTypedPrompt(submissionID: item.id.uuidString)
-        if hasDraftText || !replyingTo.isEmpty { stashedDraft = (draft, draftReferences, replyingTo) }
+        quoteEdit = nil
+        stashedDraft = composerDraft.setAside
         queue.remove(at: index)
         editingQueued = EditingQueued(original: item, index: index)
-        draftCommand = nil
         // Its quotes go back in the bar and its own words in the field; Send puts them together
         // again.
         let opened = openQuoted(item.text, localRowID: "queue-\(item.id)")
         let shift = item.text.utf16.count - opened.message.utf16.count
-        replyingTo = opened.draft
-        draft = opened.message
-        draftReferences = MessageParts.valid((item.parts?.references ?? []).map { var moved = $0; moved.location -= shift; return moved }, in: opened.message)
-        attachments = item.images
-        files = item.files
-        skills = item.skills
+        composerDraft = ComposerDraft(
+            text: opened.message,
+            references: MessageParts.valid((item.parts?.references ?? []).map { var moved = $0; moved.location -= shift; return moved }, in: opened.message),
+            quotes: opened.draft, images: item.images, files: item.files, skills: item.skills
+        )
     }
 
     /// The strip's close button: the message goes back as it was.
     func cancelEditingQueued() {
         guard let editing = editingQueued else { return }
         editingQueued = nil
+        quoteEdit = nil
         queue.insert(editing.original, at: min(editing.index, queue.count))
-        draft = ""
-        draftReferences = []
-        replyingTo.removeAll()
-        attachments = []
-        files = []
-        skills = []
+        composerDraft = ComposerDraft()
         restoreStashedDraft()
     }
 
-    /// The draft set aside by `editQueued` comes back. Quotes still in the bar stay first: an
-    /// edited message sent without words of its own leaves its quotes there.
+    /// The draft set aside by `editQueued` comes back, beside any quotes the edited message left
+    /// in the bar (`ComposerDraft.restored`).
     private func restoreStashedDraft() {
         guard let stashed = stashedDraft else { return }
         stashedDraft = nil
-        draft = stashed.text
-        draftReferences = MessageParts.valid(stashed.references, in: stashed.text)
-        replyingTo = replyingTo.merging(stashed.quotes)
+        composerDraft = stashed.restored(beside: replyingTo)
+    }
+
+    /// All the composer holds for the next message, read and replaced as one.
+    private var composerDraft: ComposerDraft<ImageAttachment, FileAttachment> {
+        get {
+            ComposerDraft(text: draft, references: draftReferences, command: draftCommand, quotes: replyingTo,
+                          images: attachments, files: files, skills: skills)
+        }
+        set {
+            // The text first: setting it drops references that don't fit it.
+            draft = newValue.text
+            draftReferences = newValue.references
+            draftCommand = newValue.command
+            replyingTo = newValue.quotes
+            attachments = newValue.images
+            files = newValue.files
+            skills = newValue.skills
+        }
     }
 
     /// Sends the last user message again after a failed turn, images included.
