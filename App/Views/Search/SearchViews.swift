@@ -56,7 +56,7 @@ struct SearchResultsSection: View {
     }
 
     private func isSelected(_ hit: ChatSearch.Hit) -> Bool {
-        if let botName = hit.botName { return workspace.selection == .bot(botName) }
+        if let botName = hit.canonicalBot(in: workspace.roster) { return workspace.selection == .bot(botName) }
         let keys = hit.result.rowKeys(home: workspace.bot.profileName)
         return keys.contains { workspace.selection == .session($0) }
     }

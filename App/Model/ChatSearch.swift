@@ -41,6 +41,11 @@ final class ChatSearch {
         /// The Bot whose chats it was found in (the face shown under it).
         var botName: String?
         var id: String { result.id }
+
+        @MainActor func canonicalBot(in roster: BotRoster?) -> String? {
+            guard let botName, result.matchesBotChat(roster?.bot(named: botName)?.canonicalSession) else { return nil }
+            return botName
+        }
     }
 
     @ObservationIgnored private weak var workspace: BotWorkspace?
@@ -309,9 +314,8 @@ final class ChatSearch {
     private func rowTime(of hit: Hit, in workspace: BotWorkspace) -> Date? {
         let result = hit.result
         if let botName = hit.botName {
-            // A Bot's result opens its Bot Chat, but only the Bot Chat itself has the Bot's row time.
-            guard let roster = workspace.roster, let bot = roster.bot(named: botName), let chat = bot.canonicalSession,
-                  [chat.id, chat.resolvedID].contains(result.sessionID) || result.lineageRoot == chat.id else { return nil }
+            guard let roster = workspace.roster, let bot = roster.bot(named: botName),
+                  result.matchesBotChat(bot.canonicalSession) else { return nil }
             return roster.rowTime(for: bot)
         }
         let keys = result.rowKeys(home: workspace.bot.profileName)

@@ -1885,8 +1885,8 @@ final class BotWorkspace: Identifiable {
         allSessions.insert(session, at: index ?? allSessions.endIndex)
     }
 
-    /// Opens a search result at the message that matched (`docs/search.md`). A Bot's result opens
-    /// that Bot's chat. It picks like a sidebar row, so the result already selected shows its
+    /// Opens a search result at the message that matched (`docs/search.md`). Only a canonical
+    /// Bot Chat opens the Bot screen. It picks like a sidebar row, so the result already selected shows its
     /// screen again. `query` is the search the result's snippet was highlighted with (the ⌘K
     /// palette's own search); nil uses the sidebar's.
     func open(_ hit: ChatSearch.Hit, query: String? = nil) {
@@ -1894,7 +1894,7 @@ final class BotWorkspace: Identifiable {
         let home = bot.profileName
         LoadTrace.mark(result.rowKey(home: home), "search result opened")
         let focus = SearchFocus(result: result, query: query ?? search.shownQuery)
-        if let botName = hit.botName, let roster, roster.bot(named: botName) != nil {
+        if let botName = hit.canonicalBot(in: roster), let roster {
             sidebarMode = .bots
             pick(.bot(botName))
             roster.conversation(for: botName).searchFocus = focus

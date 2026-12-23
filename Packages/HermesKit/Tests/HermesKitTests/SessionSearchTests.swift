@@ -4,6 +4,19 @@ import Testing
 
 @Suite("Search")
 struct SessionSearchTests {
+    @Test func onlyCanonicalHitsOpenTheBotChat() {
+        let chat = BotSessionRef(id: "root", resolvedID: "tip")
+        let first = SessionSearchResult(sessionID: "analysis", profile: "demo")
+        let second = SessionSearchResult(sessionID: "article", profile: "demo")
+        #expect(!first.matchesBotChat(chat))
+        #expect(!second.matchesBotChat(chat))
+        #expect(first.session(home: "home").stableID != second.session(home: "home").stableID)
+        #expect(!first.matchesBotChat(nil))
+        #expect(SessionSearchResult(sessionID: "root").matchesBotChat(chat))
+        #expect(SessionSearchResult(sessionID: "tip").matchesBotChat(chat))
+        #expect(SessionSearchResult(sessionID: "older", lineageRoot: "root").matchesBotChat(chat))
+    }
+
     @Test func markersBecomeHighlightsAndNeverShow() {
         let runs = SnippetRun.parse("…the socket now >>>reconnect<<<s with backoff when the Mac >>>wakes<<<")
         #expect(runs == [

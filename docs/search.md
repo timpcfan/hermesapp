@@ -97,7 +97,7 @@ is one row; branches stay separate rows. Each result (`SessionSearchResult`):
   selected shows its screen again.
 - **Opening a settled result** leaves it settled: it shows in the inbox's Settled region while
   it's open, never in Main (`docs/inbox.md` §5 Settle).
-- **Opening a result** opens the chat (a Bot's result opens that Bot's chat) and lands on the first
+- **Opening a result** opens the matched chat in its profile (only the canonical Bot Chat opens the Bot screen) and lands on the first
   message that has the snippet's phrase (all its matched words without one; for a plain CJK excerpt,
   the words typed in). If the message isn't
   loaded yet, the app loads up to five older pages to find it, and only then settles for a message

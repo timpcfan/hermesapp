@@ -106,6 +106,12 @@ public struct SessionSearchResult: Identifiable, Hashable, Sendable {
     /// The words the search matched, for finding the message in the chat.
     public var matchedWords: [String] { SearchFocus.matchedWords(in: snippetRuns) }
 
+    /// A profile can own many chats. Only its registered Bot Chat uses the Bot screen.
+    public func matchesBotChat(_ chat: BotSessionRef?) -> Bool {
+        guard let chat else { return false }
+        return sessionID == chat.id || sessionID == chat.resolvedID || lineageRoot == chat.id
+    }
+
     /// The result's profile with the gateway's own normalized to nil: the profile its row key
     /// carries (`ProfileRowKey`). A home result stays untagged, whichever name the gateway uses.
     public func foreignProfile(home: String?) -> String? {
