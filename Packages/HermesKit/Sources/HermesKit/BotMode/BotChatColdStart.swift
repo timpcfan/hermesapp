@@ -1,0 +1,46 @@
+import Foundation
+
+/// Decisions for loading a Bot chat as the app launches, when opening the chat and connecting to
+/// the Bots interleave (`ConversationModel.reloadBotChat`, `botChatReconnected`, `botRosterChanged`).
+public enum BotChatColdStart {
+    /// Whether an in-flight load token still owns the chat and may write state or ask again.
+    public static func isActiveLoad(token: UUID, currentToken: UUID?, isCancelled: Bool) -> Bool {
+        !isCancelled && currentToken == token
+    }
+
+    /// A load started offline with no stored session id yet ended after checking the device copy.
+    /// If the roster came online (or reported the Bot's session) meanwhile, its callback left the
+    /// chat to this load: ask once more so the chat doesn't stay on its placeholder.
+    public static func shouldReloadAfterOfflineMiss(
+        isConnected: Bool,
+        hasCanonicalSession: Bool,
+        isActive: Bool
+    ) -> Bool {
+        isActive && (isConnected || hasCanonicalSession)
+    }
+
+    /// A load failed while the Bots came back or moved; ask once more before showing an error.
+    /// Bounded: once a reload starts connected and no new reconnect occurs, `startedConnected` is
+    /// true and `reconnectsChanged` is false, so a repeat failure settles as failed.
+    public static func shouldReloadAfterFailure(
+        startedConnected: Bool,
+        reconnectsChanged: Bool,
+        fetchAgain: Bool,
+        isEmpty: Bool,
+        isActive: Bool
+    ) -> Bool {
+        guard isActive else { return false }
+        let cameBack = !startedConnected || reconnectsChanged
+        return fetchAgain || (cameBack && isEmpty)
+    }
+
+    /// News about a Bot arrived: load its chat when it is still on the loading placeholder with
+    /// no load under way and no quiet retry scheduled.
+    public static func shouldReloadOnRosterChange(
+        isLoading: Bool,
+        isFetching: Bool,
+        hasQuietRetry: Bool
+    ) -> Bool {
+        isLoading && !isFetching && !hasQuietRetry
+    }
+}

@@ -1788,8 +1788,10 @@ final class ConversationModel: Identifiable {
         quietRetry?.cancel()
         quietRetry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(wait))
+            guard let self, !Task.isCancelled else { return }
+            self.quietRetry = nil
             // While a turn runs, only for the history nothing shows yet (`showHistoryUnderTurn`).
-            guard let self, !Task.isCancelled, !self.isWorking || self.items.isEmpty, !self.isFinishing, !self.isFetching else { return }
+            guard !self.isWorking || self.items.isEmpty, !self.isFinishing, !self.isFetching else { return }
             self.reload()
         }
         return true
@@ -6085,6 +6087,7 @@ final class ConversationModel: Identifiable {
         deliveryWatch?.cancel()
         turnTask?.cancel()
         loadTask?.cancel()
+        fetchToken = nil
         storedReplyWait?.cancel()
         midTurnRecovery?.cancel()
         unheardRunCheck?.cancel()
@@ -6108,6 +6111,7 @@ final class ConversationModel: Identifiable {
         midTurnWatch?.cancel()
         notifiedCatchUp?.cancel()
         quietRetry?.cancel()
+        quietRetry = nil
         chatWaitRetry?.cancel()
         queuedRunWatch?.cancel()
         runStatusWatch?.cancel()
@@ -6150,10 +6154,12 @@ extension ConversationModel {
         guard let roster, let botName else { return }
         LoadTrace.begin(stableKey ?? "?", "bot reload (connected: \(roster.isConnected))")
         loadTask?.cancel()
+        fetchToken = nil // A cancelled load brings nothing: the roster's call back mustn't wait for it
         fetchAgain = false
         let opening = items.isEmpty
         if opening { loadState = .loading }
         let connected = roster.isConnected
+        let reconnects = reconnectGeneration
         if !connected {
             roster.retryNow() // Reload means now, not after the backoff; the roster calls back once online
             // The stored chat is read all the same: it's plain HTTP, which a busy Mac answers long
@@ -6176,11 +6182,22 @@ extension ConversationModel {
                     stored = sessionID ?? kept?.sessionID
                     guard stored != nil else {
                         _ = await shown
+                        // Once online already, its call back came while this load was out and left
+                        // the chat to it (`botChatReconnected`): ask again, or nothing would.
+                        if BotChatColdStart.shouldReloadAfterOfflineMiss(
+                            isConnected: roster.isConnected,
+                            hasCanonicalSession: roster.bot(named: botName)?.canonicalSession != nil,
+                            isActive: BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled)
+                        ) {
+                            LoadTrace.mark(stableKey, "the roster came meanwhile")
+                            reload()
+                        }
                         return
                     }
                 } else {
                     stored = try await roster.resolveBotChat(botName)
                 }
+                guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled) else { return }
                 LoadTrace.mark(stableKey, "resolved \(stored ?? "nil")")
                 if let stored {
                     if sessionID != stored {
@@ -6190,7 +6207,7 @@ extension ConversationModel {
                     if await shown { fetchGeneration += 1 }
                     let transcript = try await latest(page, overKept: kept, id: stored)
                     LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
-                    guard !Task.isCancelled else { return }
+                    guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled) else { return }
                     guard !isWorking, !isFinishing else {
                         await showHistoryUnderTurn(transcript)
                         return
@@ -6199,6 +6216,7 @@ extension ConversationModel {
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                 }
                 _ = await shown
+                guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled) else { return }
                 let bot = roster.bot(named: botName)
                 seenActivity = bot?.activitySession?.lastActive
                 seenChat = bot?.canonicalSession.map(BotChatMark.init)
@@ -6213,14 +6231,31 @@ extension ConversationModel {
                     LoadTrace.mark(stableKey, "attached")
                 }
                 // As for a chat (`reload`): idle once loaded, Up Next goes.
-                if attaching, !checksQueueAfterLoad, !Task.isCancelled { drainQueueIfIdle(afterLoad: true) }
-                if fetchAgain, !Task.isCancelled { reload() }
+                if attaching, !checksQueueAfterLoad, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled) {
+                    drainQueueIfIdle(afterLoad: true)
+                }
+                if fetchAgain, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled) {
+                    reload()
+                }
             } catch is CancellationError {
             } catch {
                 // Offline: what the device kept stays up, and the roster reloads once it's back.
                 _ = await shown
-                guard !Task.isCancelled, connected || roster.isConnected else { return }
+                let isActive = BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled)
+                guard isActive, connected || roster.isConnected else { return }
                 if retriesQuietly(after: error) { return }
+                // The roster came back or moved while this load was out, and left the chat to it:
+                // it's asked again before anything reads as failed.
+                if BotChatColdStart.shouldReloadAfterFailure(
+                    startedConnected: connected,
+                    reconnectsChanged: reconnectGeneration != reconnects,
+                    fetchAgain: fetchAgain,
+                    isEmpty: items.isEmpty,
+                    isActive: isActive
+                ) {
+                    reload()
+                    return
+                }
                 if items.isEmpty {
                     loadState = .failed(HermesError.botMode(error))
                 } else {
@@ -8659,7 +8694,8 @@ extension ConversationModel {
             return // not opened yet
         case .loading, .failed:
             if !isWorking {
-                // A load already under way carries on; starting it again would fetch twice.
+                // A load already under way carries on; starting it again would fetch twice. One
+                // that ends with nothing to show asks again itself (`reloadBotChat`).
                 if !isFetching { reload() }
                 return
             }
@@ -8907,7 +8943,18 @@ extension ConversationModel {
 
     func botRosterChanged(_ bot: BotProfile, previous: BotProfile?) {
         // A turn shown here, even one whose reply is in, ends with its own fetch (`applyLoaded`).
-        guard loadState == .loaded, !isWorking, !isFinishing, live == nil else { return }
+        guard !isWorking, !isFinishing, live == nil else { return }
+        // Still on its placeholder with no load under way and none waiting its turn
+        // (`retriesQuietly`): the roster is here, so the chat can load.
+        if BotChatColdStart.shouldReloadOnRosterChange(
+            isLoading: loadState == .loading,
+            isFetching: isFetching,
+            hasQuietRetry: quietRetry != nil
+        ) {
+            reload()
+            return
+        }
+        guard loadState == .loaded else { return }
         // Shown from the device's copy while the first fetch is out (a launch): that fetch isn't
         // thrown away for the roster's news, it goes once more after (`fetchAgain`).
         func reloadAfterAnyFetch() {
