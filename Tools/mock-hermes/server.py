@@ -449,13 +449,19 @@ def seed_routine_runs():
 TURN_KINDS = {}
 
 
+def next_row_id(chats):
+    """The id of the next stored row: above every id there is, as SQLite's AUTOINCREMENT. Counting the rows
+    would give one out again, now that a compaction stores the rows it keeps under new ones."""
+    return max((row["id"] for rows in chats for row in rows), default=0) + 1
+
+
 def add_message(sid, role, content, **extra):
     if role == "user" and "display_kind" not in extra and (kind := TURN_KINDS.pop(sid, None)):
         extra["display_kind"] = kind
     with LOCK:
         rows = MESSAGES.setdefault(sid, [])
         row = {
-            "id": sum(len(v) for v in MESSAGES.values()) + 1, "session_id": sid, "role": role,
+            "id": next_row_id(MESSAGES.values()), "session_id": sid, "role": role,
             "content": content, "tool_call_id": None, "tool_calls": None, "tool_name": None,
             "timestamp": extra.pop("timestamp", time.time()), "token_count": None, "finish_reason": None,
             "reasoning": None, "reasoning_content": None, "display_kind": None,

@@ -6,10 +6,14 @@ old one-call methods answering -32601.
     python3 -I -m unittest discover -s Tools/mock-hermes/tests -p test_mutations.py
 """
 
+import importlib.util
+import pathlib
 import time
 import unittest
 
 from test_sending import MockCase, TOKEN
+
+MOCK = pathlib.Path(__file__).resolve().parent.parent
 
 
 class Mutations(MockCase):
@@ -193,6 +197,54 @@ class Mutations(MockCase):
             answer = self.rpc(ws, method, {"session_id": sid})
             self.assertEqual(answer["error"]["code"], -32601, method)
 
+class CompactedRows(unittest.TestCase):
+    """The rows of a long chat after `compact_rows`, id by id (docs/development.md)."""
+
+    def test_ids_as_hermes_shows_them_after_one_and_two_compactions(self):
+        spec = importlib.util.spec_from_file_location("mock_backend", MOCK / "backend.py")
+        backend = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(backend)
+        rows = []
+
+        def store(content):
+            rows.append({"id": max((row["id"] for row in rows), default=0) + 1, "content": content})
+            return rows[-1]
+
+        def compact():
+            backend.compact_rows(rows, lambda: store(backend.COMPACTION_SUMMARY))
+
+        for index in range(120):
+            store(f"message {index + 1}")
+        compact()
+        store("message 121")
+        self.assertEqual([row["id"] for row in rows],
+                         [121, 122, 123, *range(4, 101), *range(125, 145), 124, 145])
+        compact()
+        # The first summary keeps its id and its place; the row after it is one of the last 20 now.
+        self.assertEqual([row["id"] for row in rows],
+                         [146, 147, 148, *range(4, 101), 125, *range(150, 169), 124, 169, 149])
+        said = [row["content"] for row in rows if row["content"] != backend.COMPACTION_SUMMARY]
+        self.assertEqual(said, [f"message {index + 1}" for index in range(121)])
+
+
+class LegacyCompress(MockCase):
+    """A gateway without the session authority keeps the one-call `session.compress`."""
+
+    def test_session_compress_still_compacts(self):
+        ws, sid, stored = self.open_chat(title="Bot Chat")
+        self.submit(ws, sid, "hello")
+        self.until_event(ws, "message.complete")
+        time.sleep(0.3)
+        path = f"/api/sessions/{stored}/messages?profile=default"
+        before = self.call("GET", path)[1]["messages"]
+        answer = self.rpc(ws, "session.compress", {"session_id": sid})
+        self.assertEqual(answer["result"]["status"], "compressed")
+        after = self.call("GET", path)[1]["messages"]
+        self.assertEqual([row["content"] for row in after[:-1]], [row["content"] for row in before])
+        self.assertGreater(min(row["id"] for row in after), max(row["id"] for row in before))
+        self.assertTrue(answer["result"]["summary"]["headline"].startswith("Compressed: "))
+        unknown = self.rpc(ws, "session.mutate", {"session_id": sid})
+        self.assertEqual(unknown["error"]["code"], -32601)
 
 if __name__ == "__main__":
     unittest.main()

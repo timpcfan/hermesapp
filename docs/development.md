@@ -692,7 +692,9 @@ provider?, reasoning?, confirm?}`) switches the model and level (an `opus`/`expe
 as `status: "confirmation_required"` until its target-bound `confirm` token comes back), and
 `reasoning` (`payload {effort}`, null for Auto) sets the level. A running turn answers `status:
 "deferred"` for a model or reasoning change and takes it over as the next turn starts; other
-operations are refused `session_busy`. A mutation on a gone runtime answers 4001 `not_found`. A
+operations are refused `session_busy`. `session.compress` stores the summary and the kept rows (the
+first 3 messages and the last 20 keep their places and get new ids, higher than the summary's for the
+last 20: `compact_rows` in `backend.py`). A mutation on a gone runtime answers 4001 `not_found`. A
 stale fence answers `revision_conflict` or `stale_generation` with the fresh `revision` and
 `execution_generation` in `data`, and the same `request_id` again answers the first result.
 `mock.mutate.conflict {count}` makes the next mutations lose a race, to see the app's one retry.

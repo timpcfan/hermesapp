@@ -602,7 +602,7 @@ final class ConversationModel: Identifiable {
         guard upNextWait == .hiddenTurn, !isCheckingHiddenTurn, sessionID != nil, gatewayRoster?.isConnected == true else { return }
         isCheckingHiddenTurn = true
         let heldSince = hiddenHoldSince ?? .now
-        let newestBefore = rawMessages.last?.id
+        let newestBefore = SessionTranscript.newestID(rawMessages)
         Task { [weak self] in
             guard let self else { return }
             let running = await self.gatewayRunning()
@@ -1841,14 +1841,9 @@ final class ConversationModel: Identifiable {
     }
 
     private func fold(_ transcript: SessionTranscript) -> FoldedPage {
-        var merged = transcript.messages
-        var earlier = transcript.hasEarlier
-        if transcript.hasEarlier, let first = transcript.messages.first?.id, let newest = rawMessages.last?.id, first <= newest {
-            merged = transcript.appending(toEarlier: rawMessages)
-            earlier = hasEarlierMessages
-        }
-        let changed = merged != rawMessages || items.isEmpty || !turnReceipts.isEmpty
-        return FoldedPage(messages: merged, hasEarlier: earlier, changed: changed)
+        let merged = transcript.caughtUp(with: rawMessages, hasEarlier: hasEarlierMessages)
+        let changed = merged.messages != rawMessages || items.isEmpty || !turnReceipts.isEmpty
+        return FoldedPage(messages: merged.messages, hasEarlier: merged.hasEarlier, changed: changed)
     }
 
     /// Adopts a page's metadata once its rows are the ones kept.
@@ -1872,7 +1867,7 @@ final class ConversationModel: Identifiable {
     /// animating meanwhile) only takes the result.
     private func applyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async {
         if let fetchGeneration,
-           transcript.isStale(rowsChangedSinceFetch: fetchGeneration != rowsGeneration, heldNewest: rawMessages.last, heldSessionID: sessionID) {
+           transcript.isStale(rowsChangedSinceFetch: fetchGeneration != rowsGeneration, held: rawMessages, heldSessionID: sessionID) {
             ConnectionLog.logger.notice("chat: dropped stale transcript page before merge (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
             return
         }
@@ -1889,7 +1884,7 @@ final class ConversationModel: Identifiable {
         // page's newest rows still belong after them rather than waiting for the next load. A
         // page behind the rows now held is stale and must not roll them back.
         if generation != rowsGeneration {
-            guard !transcript.isStale(rowsChangedSinceFetch: true, heldNewest: rawMessages.last, heldSessionID: sessionID) else {
+            guard !transcript.isStale(rowsChangedSinceFetch: true, held: rawMessages, heldSessionID: sessionID) else {
                 ConnectionLog.logger.notice("chat: dropped stale transcript page after prepare (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
                 return
             }
@@ -2372,7 +2367,7 @@ final class ConversationModel: Identifiable {
         let size = held.isEmpty ? SessionTranscript.firstPage : SessionTranscript.catchUpPage
         var page = try await fetchPage(id, limit: size, offset: 0)
         var rounds = 0
-        while page.hasEarlier, let newest = (rawMessages.last ?? held.last)?.id, let first = page.messages.first?.id, first > newest, rounds < 10 {
+        while !page.reaches(rawMessages.isEmpty ? held : rawMessages), rounds < 10 {
             let more = try await fetchPage(id, limit: 200, offset: page.messages.count)
             page = SessionTranscript(
                 sessionID: page.sessionID,
@@ -2418,15 +2413,17 @@ final class ConversationModel: Identifiable {
         guard hasEarlierMessages, !isLoadingEarlier, let sessionID else { return }
         isLoadingEarlier = true
         defer { isLoadingEarlier = false }
-        guard let page = try? await fetchPage(sessionID, limit: 200, offset: rawMessages.count),
-              self.sessionID == sessionID, !isFinishing else { return }
+        let held = rawMessages
+        guard let page = try? await SessionTranscript.above(held, fetch: { offset in
+            try await fetchPage(sessionID, limit: 200, offset: offset)
+        }), self.sessionID == sessionID, !isFinishing, startsWhere(held) else { return }
         // Folded off the main thread, with the replies that go in just above what's on screen
         // parsed ahead (scrolling up shows them next).
         let base = rawMessages
         let merged = SessionTranscript.merge(earlier: page.messages, before: base)
         let built = await Self.prepare(merged, hasEarlier: page.hasEarlier, hidesSilence: botName != nil, warming: items.count)
         await preloadImages(for: built)
-        guard self.sessionID == sessionID else { return }
+        guard self.sessionID == sessionID, startsWhere(held) else { return }
         // Said with the rows, in the same update: said as the page arrived, the chat showed its
         // start (no loading row) while the page was still being folded.
         hasEarlierMessages = page.hasEarlier
@@ -2437,6 +2434,13 @@ final class ConversationModel: Identifiable {
             rebuild(from: SessionTranscript.merge(earlier: page.messages, before: rawMessages))
         }
         saveCache()
+    }
+
+    /// Whether the transcript still starts at the message `rows` start at, so a page read to go
+    /// above them still fits. A turn that ended meanwhile can bring a page that replaced them all.
+    private func startsWhere(_ rows: [SessionMessage]) -> Bool {
+        guard let first = rows.first, let current = rawMessages.first else { return rows.isEmpty && rawMessages.isEmpty }
+        return current.isSameMessage(as: first)
     }
 
     /// Everything from the start, for a branch. Returns whether every earlier page is held: a
@@ -5676,7 +5680,7 @@ final class ConversationModel: Identifiable {
         deliveryWatch?.cancel()
         delivery = .sending
         outgoingIsKept = false
-        outgoing = OutboxItem(message: message, sentAt: .now, knownNewestID: rawMessages.last?.id)
+        outgoing = OutboxItem(message: message, sentAt: .now, knownNewestID: SessionTranscript.newestID(rawMessages))
         if sessionID == nil, !isBotChat, waitingChat == nil {
             waitingChat = WaitingChat(title: message.line, model: model, effort: reasoningEffort,
                                       projectID: nil, profile: newChatProfile, requestedID: newSessionID)
@@ -6519,7 +6523,7 @@ extension ConversationModel {
                 await announceClient(runtime: runtime, prompt: prompt)
                 try Task.checkCancellation()
                 turnGate.send()
-                submitted = SentPrompt(at: .now, knownNewestID: rawMessages.last?.id)
+                submitted = SentPrompt(at: .now, knownNewestID: SessionTranscript.newestID(rawMessages))
                 waitingChatLeft()
                 // A new message never becomes a steer or a redirect of a turn this device hasn't
                 // seen yet (a process's notice, a held message Hermes sends as a turn ends, another
@@ -6534,7 +6538,7 @@ extension ConversationModel {
                 // dies fails it at once. One that goes quiet never answers, so the stored chat is read
                 // meanwhile (`submitWatched`), counted from here.
                 heardAt = .now
-                heldAtSend = rawMessages.compactMap(\.id).max()
+                heldAtSend = SessionTranscript.newestID(rawMessages)
                 watchQuietTurn()
                 // The backend forgot this runtime id (a restart): resume, set the chat's model and
                 // effort on the new one, and send it again, once.
@@ -6880,7 +6884,8 @@ extension ConversationModel {
         let headline = result["summary"]?["headline"]?.stringValue ?? String(localized: "Compacted the conversation.")
         resetReadingContinuity()
         live = nil
-        if let botName, let stored = sessionID, let transcript = try? await roster.transcript(storedSessionID: stored, profile: botName) {
+        // Read like any catch-up, so messages scrolled to stay.
+        if botName != nil, let stored = sessionID, let transcript = try? await fetchLatest(stored) {
             guard await apply(transcript) else { return }
         }
         guard !Task.isCancelled else { return }
@@ -8106,7 +8111,7 @@ extension ConversationModel {
         // Over the API server alone there's no gateway to ask; its reads end by their timeouts.
         guard stuckTurnWatch == nil, gatewayRoster != nil else { return }
         let heldSince = Date.now
-        let newestBefore = rawMessages.last?.id
+        let newestBefore = SessionTranscript.newestID(rawMessages)
         stuckTurnWatch = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(for: StuckTurn.grace)
