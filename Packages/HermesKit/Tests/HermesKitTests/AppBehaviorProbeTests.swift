@@ -1939,7 +1939,7 @@ struct AppBehaviorProbeTests {
         enum ConnectionLog {
             static let logger = Logger(subsystem: "probe", category: "test")
         }
-        enum TranscriptCache { struct Entry { var sessionID: String?; var messages: [SessionMessage] } }
+        enum TranscriptCache { struct Entry { var sessionID: String; var messages: [SessionMessage] } }
         struct QueuedFollowUp: Equatable {
             enum Note { case mayHaveArrived }
             var text: String
@@ -2000,9 +2000,9 @@ struct AppBehaviorProbeTests {
             var switchingToSessionID: String? = nil
             var isSwitchingBotSession: Bool {
                 guard isBotChat, let botName else { return false }
-                if let pending = switchingToSessionID, pending != sessionID { return true }
-                guard let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID else { return false }
                 let loadedID = sessionID ?? rowsSessionID
+                if let pending = switchingToSessionID, pending != loadedID { return true }
+                guard let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID else { return false }
                 return loadedID != nil && loadedID != canonical
             }
             var needsReconcile = false
@@ -3764,7 +3764,7 @@ struct AppBehaviorProbeTests {
         #expect(attachForSendSrc.contains("throw BotSessionSwitchRequired()"))
         #expect(attachGatewayChatSrc.contains("guard !isTornDown, !isSwitchingBotSession, sessionID == stored else { return nil }"))
         #expect(attachGatewayChatSrc.contains("canonical != stored"))
-        #expect(runGatewayTurnSrc.contains("if isSwitchingBotSession {\n                    throw BotSessionSwitchRequired()"))
+        #expect(runGatewayTurnSrc.contains("if !isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID) {\n                    throw BotSessionSwitchRequired()"))
         #expect(runGatewayTurnSrc.contains("if error is BotSessionSwitchRequired"))
         #expect(runGatewayTurnSrc.contains("await takeBack(staged, runtime: stagedOn, roster: roster)"))
         #expect(runGatewayTurnSrc.contains("restoreDraft("))
@@ -3824,7 +3824,7 @@ struct AppBehaviorProbeTests {
         }
         enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
         enum ConnectionLog { static let logger = Logger(subsystem: "probe", category: "test") }
-        enum TranscriptCache { struct Entry { var sessionID: String?; var messages: [SessionMessage]; var hasEarlier: Bool } }
+        enum TranscriptCache { struct Entry { var sessionID: String; var messages: [SessionMessage]; var hasEarlier: Bool } }
         struct QueuedFollowUp: Equatable {
             enum Note { case mayHaveArrived }
             var text: String
@@ -3986,6 +3986,7 @@ struct AppBehaviorProbeTests {
             \#(isSwitchingBotSession)
             \#(ensureRuntime)
 
+            var switchingFlag: Bool { isSwitchingBotSession }
             func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
         }
 
@@ -4338,7 +4339,7 @@ struct AppBehaviorProbeTests {
         enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
         enum ConnectionLog { static let logger = Logger(subsystem: "probe", category: "test") }
         enum TranscriptCache {
-            struct Entry { var sessionID: String?; var messages: [SessionMessage]; var hasEarlier: Bool }
+            struct Entry { var sessionID: String; var messages: [SessionMessage]; var hasEarlier: Bool }
             nonisolated(unsafe) static var saved: [(sessionID: String, messageIDs: [Int])] = []
             static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
                 saved.append((sessionID, messages.compactMap(\.id)))
@@ -4510,6 +4511,7 @@ struct AppBehaviorProbeTests {
             \#(ensureRuntime)
             \#(resolveFinishedTurnSession)
 
+            var switchingFlag: Bool { isSwitchingBotSession }
             func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
             func invokeResolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool) {
                 resolveFinishedTurnSession(finished)
@@ -4722,7 +4724,588 @@ struct AppBehaviorProbeTests {
         #expect(output.contains("r6 single-identity + compressed-outbox probe passed"))
         #expect(finishTurnSrc.contains("let turnSession = resolveFinishedTurnSession(finished)"))
         #expect(finishTurnSrc.contains("shouldReloadCanonical = turnSession.reloadCanonical"))
-        #expect(finishTurnSrc.contains("if shouldReloadCanonical, !isTornDown {\n                reload(attaching: true)"))
+        #expect(finishTurnSrc.contains("if shouldReloadCanonical {\n                nextTurn = NextTurnHold()\n                pendingRemoteTurn = nil"))
+    }
+
+    /// R7: Reproduces and verifies all four review blockers using real `ConversationModel` methods:
+    /// 1. P2 (Same-session cached send): Cold start displays cached A (`rowsSessionID == "sess-A"`,
+    ///    `sessionID == nil`); while fresh page of A is in `prepare(A)`, `isSwitchingBotSession`
+    ///    must stay `false` and sending via `ensureRuntime()` must succeed normally.
+    /// 2. P1 (Mid-upload canonical switch A -> B): Uncached send acquires runtime A bound to A;
+    ///    canonical moves A -> B during upload and `showHistoryUnderTurn(B)` runs — must NOT
+    ///    overwrite A's in-flight turn session to B, and bound-runtime validation must reject
+    ///    submitting to stale local runtime A while preserving the message.
+    /// 3. P1 (Mid-finishTurn await canonical switch A -> B) &
+    /// 4. P1 (Stale `nextTurn` / `pendingRemoteTurn` leak into B): Canonical moves A -> B while
+    ///    `finishTurn` awaits `fetch("sess-A")` or `Self.prepare(...)` and `nextTurn` holds old A
+    ///    replay events — `finishTurn` must NOT commit/rebuild/cache stale A, must clear `nextTurn`
+    ///    and `pendingRemoteTurn` so B never replays A's events, and must reload canonical B.
+    @Test func realR7SwitchBoundariesFinishTurnNextTurnAndSameSessionCache() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
+        let coldStart = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
+        let submitCheck = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/SubmitCheck.swift")
+        let nextTurnHold = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/NextTurnHold.swift")
+        let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
+        let isSwitchingBotSession = try AppProbe.declaration(in: model, signature: "private var isSwitchingBotSession: Bool")
+        let isBotRuntimeStillValid = try AppProbe.declaration(in: model, signature: "private func isBotRuntimeStillValid(_ runtime: String, boundSessionID: String?) -> Bool")
+        let fetchLatest = try AppProbe.declaration(in: model, signature: "private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript")
+        let reloadBotChat = try AppProbe.declaration(in: model, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
+        let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
+        let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
+        let showHistoryUnderTurn = try AppProbe.declaration(in: model, signature: "private func showHistoryUnderTurn(_ transcript: SessionTranscript) async")
+        let saveCache = try AppProbe.declaration(in: model, signature: "private func saveCache()")
+        let ensureRuntime = try AppProbe.declaration(in: model, signature: "private func ensureRuntime() async throws -> String")
+        let resolveFinishedTurnSession = try AppProbe.declaration(in: model, signature: "private func resolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool)")
+        let isFinishedTurnSuperseded = try AppProbe.declaration(in: model, signature: "private func isFinishedTurnSuperseded(_ finished: LiveTurn, fetchID: String) -> Bool")
+        let finishTurn = try AppProbe.declaration(in: model, signature: "private func finishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        import OSLog
+
+        public enum JSONValue: Equatable, Sendable {
+            case string(String), number(Double), bool(Bool), null
+            var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+        }
+        public struct ToolCall: Equatable, Sendable { public var id: String; public var name: String; public var arguments: String }
+        public enum MessageContent: Equatable, Sendable {
+            case text(String)
+            public var text: String { switch self { case .text(let s): return s } }
+        }
+        public struct SessionMessage: Equatable, Sendable {
+            public var id: Int?
+            public var role: String
+            public var content: MessageContent
+            public var toolCalls: [ToolCall] = []
+            public var toolCallID: String? = nil
+            public var timestamp: Date? = nil
+            public var displayKind: String? = nil
+            public var isWaitingInQueue: Bool = false
+
+            public func isSameMessage(as other: SessionMessage) -> Bool {
+                if let a = id, let b = other.id, a == b { return true }
+                guard let a = timestamp, let b = other.timestamp,
+                      abs(a.timeIntervalSince(b)) < 0.001,
+                      role == other.role,
+                      content == other.content,
+                      toolCallID == other.toolCallID,
+                      toolCalls.map(\.id) == other.toolCalls.map(\.id) else { return false }
+                return true
+            }
+        }
+        \#(sessionTranscriptDecl)
+        \#(coldStart.replacingOccurrences(of: "import Foundation", with: ""))
+        \#(submitCheck.replacingOccurrences(of: "import Foundation", with: ""))
+        \#(nextTurnHold.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum LoadState: Equatable { case idle, loading, loaded, failed(HermesError) }
+        enum HermesError: Error, Equatable {
+            case notFound(message: String?)
+            case invalidResponse(String)
+            static func botMode(_ e: any Error) -> HermesError { .invalidResponse("\(e)") }
+        }
+        enum GatewaySocket { enum Failure: Error { case notConnected } }
+        struct GatewayRPCError: Error { var code: Int }
+        enum BackendClient {
+            enum Failure: Error { case http(Int, String?) }
+            static func isSlowAnswer(_ e: any Error) -> Bool { false }
+            static func isUnroutedPath(_ s: String) -> Bool { false }
+        }
+        enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
+        enum ConnectionLog { static let logger = Logger(subsystem: "probe", category: "test") }
+        enum TranscriptCache {
+            struct Entry { var sessionID: String; var messages: [SessionMessage]; var hasEarlier: Bool }
+            nonisolated(unsafe) static var saved: [(sessionID: String, messageIDs: [Int])] = []
+            static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
+                saved.append((sessionID, messages.compactMap(\.id)))
+            }
+        }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil; var messageCount: Int? = nil; var preview: String? = nil }
+        struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil; var activitySession: BotSession? = nil }
+        struct BotChatMark: Equatable {
+            var count: Int?; var preview: String?
+            init(_ s: BotSession) { count = s.messageCount; preview = s.preview }
+        }
+        struct ReplayCursor {}
+        struct SessionCall { var method: String; var params: [String: JSONValue] }
+        enum SessionWire { static func createBotChat(profile: String, sessionAuthority: Bool) -> [String: JSONValue] { [:] } }
+        struct WidgetsStub { var gatewayID = UUID() }
+        struct WorkspaceStub {
+            var client: Int? = 1
+            var widgets = WidgetsStub()
+            var currentConversation: AnyObject? = nil
+            func skillsChanged() {}
+            func turnFinished(in _: AnyObject) {}
+        }
+        enum TurnEvent { case sessionChanged(String) }
+        enum TurnState: Equatable { case streaming, finished, stopped, failed(String) }
+        struct SteerNote {}
+        struct AssistantTurn {
+            var id: String
+            var state: TurnState = .finished
+            var createdSkills: [String] = []
+            var providerProblem: String? = nil
+            var endedEmpty = false
+            var steers: [SteerNote] = []
+            var finishedAt: Date? = .now
+        }
+        struct PersistedTurn {
+            var userRowID: Int? = nil
+            func isStored(in messages: [SessionMessage]) -> Bool { !messages.isEmpty }
+        }
+        struct LiveTurn {
+            var turn: AssistantTurn
+            var sessionID: String?
+            var didChangeSession = false
+            var persisted: PersistedTurn? = PersistedTurn()
+            var endedUnheard = false
+            var cutOff: Set<String> = []
+            var heldTurn: AssistantTurn { turn }
+            init(id: String, sessionID: String?, didChangeSession: Bool = false) {
+                self.turn = AssistantTurn(id: id)
+                self.sessionID = sessionID
+                self.didChangeSession = didChangeSession
+            }
+        }
+        struct UserEntry { var id: String = "u1"; var text: String }
+        enum TranscriptItem {
+            case user(UserEntry)
+            case assistant(AssistantTurn)
+            case text(String)
+            var id: String {
+                switch self {
+                case .user(let u): return u.id
+                case .assistant(let t): return t.id
+                case .text(let s): return s
+                }
+            }
+        }
+        struct TurnFailure { var message: String; var canRetry: Bool; var provider: String? }
+        struct HeldTurn { var shown: [TranscriptItem]; var after: Int?; var before: Set<String>?; var persisted: PersistedTurn?; var endUnheard: Bool; var cutOff: Set<String> }
+        enum TurnRecovery {
+            enum Look: Equatable { case unreachable, partway }
+            static func timeout(elapsed: TimeInterval) -> TimeInterval { 10 }
+            static func look(after _: any Error) -> Look { .unreachable }
+        }
+        enum TranscriptBuilder {
+            static func holdsTurn(_ messages: [SessionMessage], after: Int?, stopped: Bool) -> Bool { !messages.isEmpty }
+        }
+        enum TurnPlacement {
+            static func place(_ held: [TranscriptItem], userRowID: Int?, after: Int?, in items: [TranscriptItem], messages: [SessionMessage]) -> [TranscriptItem] { items + held }
+        }
+        enum QuoteMemory { static func bind(message: String, passages: [String], rowID: Int?, chat: String?) {} }
+        enum ChatSounds { enum Sound { case received }; static func play(_: Sound) {} }
+        struct RunQuestionsStub { func endAll() -> [String] { [] } }
+        struct RunApprovalsStub { func endAll() {} }
+        enum RunQuestionAction { case drop(id: String) }
+        struct QueuedFollowUp {}
+        struct NextTurnItem: Sendable { var label: String }
+
+        final class RosterStub: @unchecked Sendable {
+            var botID = UUID()
+            var isConnected = true
+            var bots: [String: BotProfile] = [:]
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func retryNow() {}
+            func turnFinished(in _: String) {}
+            func resolveBotChat(_ name: String) async throws -> String? {
+                bots[name]?.canonicalSession?.resolvedID
+            }
+            func request(_ builder: (Bool) -> SessionCall) async throws -> [String: JSONValue] {
+                ["session_id": .string("rt-created"), "stored_session_id": .string("sess-created")]
+            }
+            func request(_ method: String, _ params: [String: JSONValue]) async throws -> [String: JSONValue] { [:] }
+        }
+
+        @MainActor
+        final class Probe {
+            private struct FoldedPage {
+                var messages: [SessionMessage]
+                var hasEarlier: Bool
+                var changed: Bool
+            }
+            private struct BotSessionSwitchRequired: Error {}
+
+            var isTornDown = false
+            var isBotChat = true
+            var botName: String? = "alpha"
+            var botChatTitle = "Bot"
+            var roster: RosterStub? = nil
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var canLoadTranscript = true
+            var stableKey: String? = "k"
+            var cacheKey: String? = "cache-k"
+            var inboxKey: String? = "inbox-k"
+            var sessionID: String? = nil
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
+            var runtimeSessionID: String? = nil
+            var replayCursor = ReplayCursor()
+            var rawMessages: [SessionMessage] = []
+            var items: [TranscriptItem] = []
+            var turnReceipts: [TranscriptItem] = []
+            var heldReceipts: [TranscriptItem] = []
+            var hasEarlierMessages = false
+            var isWorking = false
+            var isFinishing = false
+            var isStopping = false
+            var isRemoteTurn = false
+            var live: LiveTurn? = nil
+            var pendingUser: UserEntry? = nil
+            var shownPendingUser: UserEntry? { pendingUser }
+            var redirectedParts: [TranscriptItem] = []
+            var turnInFlight: Bool { pendingUser != nil || live != nil }
+            var turnQuote: (text: String, passages: [String])? = nil
+            var turnBaseline: (turnID: String, newest: Int?, rows: Set<String>)? = nil
+            var newestBeforeTurn: Int? = nil
+            var turnError: TurnFailure? = nil
+            var failureIsRetryable = true
+            var heldOver: HeldTurn? = nil
+            var settlesLostTurn = false
+            var storedReplyWait: Task<Void, Never>? = nil
+            var settleFallback: Task<Void, Never>? = nil
+            var connectionNote: String? = nil
+            var finishingTurn: UUID? = nil
+            var runQuestions = RunQuestionsStub()
+            var runApprovals = RunApprovalsStub()
+            var nextTurn = NextTurnHold<NextTurnItem>()
+            var pendingRemoteTurn: (startedAt: Date?, continuingStored: Bool)? = nil
+            var completedTurns = 0
+            var queue: [QueuedFollowUp] = []
+            var queuePaused = false
+            var sendsAfterStop = false
+            var loadState: LoadState = .idle
+            var banner: HermesError? = nil
+            var lastFetchedAt: Date? = nil
+            var latestFetchedSessionID: String? = nil
+            var needsReconcile = false
+            var checksQueueAfterLoad = false
+            var quietRetries = 0
+            var quietRetry: Task<Void, Never>? = nil
+            var loadTask: Task<Void, Never>? = nil
+            var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
+            var fetchAgain = false
+            var reconnectGeneration = 0
+            var rowsGeneration = 0
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+            var keptFromBefore: [String] = []
+            var isFetching: Bool { fetchToken != nil }
+
+            var cachedEntry: TranscriptCache.Entry? = nil
+            var reloadAttachingCalls: [Bool] = []
+            var releaseNextTurnCalls = 0
+            var beginPendingRemoteTurnCalls = 0
+            var rebuildCount = 0
+            var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
+            nonisolated(unsafe) static var onPrepare: (([SessionMessage]) async -> [TranscriptItem])? = nil
+
+            func keptTranscript() async -> TranscriptCache.Entry? { cachedEntry }
+            func historyUnderTurn(_ messages: [SessionMessage]) -> [SessionMessage] { messages }
+            func latest(_ page: SessionTranscript, overKept kept: TranscriptCache.Entry?, id: String) async throws -> SessionTranscript { page }
+            func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript {
+                try await onFetchPage!(id, limit, offset)
+            }
+            static func prepare(_ messages: [SessionMessage], hasEarlier: Bool, hidesSilence: Bool, warming end: Int = 0) async -> [TranscriptItem] {
+                if let onPrepare { return await onPrepare(messages) }
+                return messages.map { .text($0.content.text) }
+            }
+            func preloadImages(for built: [TranscriptItem]) async {}
+            func rebuild(from messages: [SessionMessage], built: [TranscriptItem]? = nil) {
+                rebuildCount += 1
+                rawMessages = messages
+                items = built ?? messages.map { .text($0.content.text) }
+                rowsGeneration += 1
+            }
+            func apply(_ event: TurnEvent) {
+                if case .sessionChanged(let id) = event {
+                    if live?.sessionID != id { live?.didChangeSession = true }
+                    live?.sessionID = id
+                }
+            }
+            func applyRunQuestion(_ action: RunQuestionAction) {}
+            func releaseNextTurn() { releaseNextTurnCalls += 1 }
+            func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
+            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?) {}
+            func carryOverExtras(from turn: AssistantTurn) {}
+            func markLastTurnStopped() {}
+            func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}
+            func keepStoppedMark(_ state: TurnState, rows: [SessionMessage]) {}
+            func announceSettledTurn() {}
+            func recoverHeldTurn(after: TurnRecovery.Look, since: Date) {}
+            func awaitStoredReply() {}
+            func displayID(for item: TranscriptItem) -> String { item.id }
+            func settleOutbox() {}
+            func settleLostTurn() {}
+            func settleUncertainTurn() {}
+            func attachGatewayChat() async -> Bool? {
+                runtimeSessionID = sessionID.map { "rt-\($0)" }
+                return true
+            }
+            func attachForSend() async throws -> String {
+                let rt = "rt-\(sessionID ?? "nil")"
+                runtimeSessionID = rt
+                return rt
+            }
+            func ensureChatRuntime() async throws -> String { "rt-chat" }
+            func drainQueueIfIdle(afterLoad: Bool = false) {}
+            func animateRows(_ body: () -> Void) { body() }
+            func isQuietlyRetryable(_ error: any Error) -> Bool { false }
+            func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool { false }
+            func fetchLatest(_ id: String, within limit: TimeInterval?) async throws -> SessionTranscript {
+                try await fetchLatest(id)
+            }
+            func reload(attaching: Bool = true) {
+                reloadAttachingCalls.append(attaching)
+                reloadBotChat(attaching: attaching)
+            }
+
+            \#(isSwitchingBotSession)
+            \#(isBotRuntimeStillValid)
+            \#(fetchLatest)
+            \#(reloadBotChat)
+            \#(fold)
+            \#(commitPage)
+            \#(merge)
+            \#(applyLoaded)
+            \#(showKept)
+            \#(showHistoryUnderTurn)
+            \#(saveCache)
+            \#(ensureRuntime)
+            \#(resolveFinishedTurnSession)
+            \#(isFinishedTurnSuperseded)
+            \#(finishTurn)
+
+            var switchingFlag: Bool { isSwitchingBotSession }
+            func checkBotRuntimeValid(_ runtime: String, boundSessionID: String?) -> Bool {
+                isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID)
+            }
+            func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
+            func invokeShowHistoryUnderTurn(_ t: SessionTranscript) async { await showHistoryUnderTurn(t) }
+            func invokeFinishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async {
+                await finishTurn(fetch: fetch)
+            }
+        }
+
+        func row(_ id: Int, _ text: String) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        actor SyncGate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+            func enterAndSuspend() async {
+                didEnter = true
+                entered?.resume()
+                entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+            func resumeSuspended() {
+                didRelease = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        Task { @MainActor in
+            // 1. R7 P2: Cold start shows cached A (`rowsSessionID == "sess-A"`, `sessionID == nil`);
+            // fresh page of A has a new row and suspends in `prepare(A)`. Same-session send MUST NOT
+            // be blocked!
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = nil
+                p.cachedEntry = TranscriptCache.Entry(sessionID: "sess-A", messages: [row(1, "A1")], hasEarlier: false)
+                let prepareGate = SyncGate()
+                var prepareCalls = 0
+                Probe.onPrepare = { msgs in
+                    prepareCalls += 1
+                    // Call 1 is showKept(cache), Call 2 is applyLoaded(fresh A)
+                    if prepareCalls == 2 {
+                        await prepareGate.enterAndSuspend()
+                    }
+                    return msgs.map { .text($0.content.text) }
+                }
+                p.onFetchPage = { _, _, _ in
+                    SessionTranscript(sessionID: "sess-A", messages: [row(1, "A1"), row(2, "A2")], hasEarlier: false)
+                }
+                p.reload(attaching: true)
+                await prepareGate.waitUntilEntered()
+                precondition(p.rowsSessionID == "sess-A" && p.sessionID == nil,
+                             "R7 P2 setup: expected cached A shown before commit (rowsSessionID=\(String(describing: p.rowsSessionID)), sessionID=\(String(describing: p.sessionID)))")
+                precondition(!p.switchingFlag,
+                             "R7 P2: same-session cold-start cache A + prepare(A) falsely flagged isSwitchingBotSession!")
+                do {
+                    let rt = try await p.invokeEnsureRuntime()
+                    precondition(rt == "rt-sess-A", "R7 P2: wrong runtime \(rt)")
+                } catch {
+                    fatalError("R7 P2: same-session send during prepare(A) was falsely blocked: \(error)")
+                }
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+            }
+
+            // 2. R7 P1 (mid-upload canonical switch + showHistoryUnderTurn): Uncached cold start,
+            // send resolves A and gets runtime A; canonical moves A -> B during upload and
+            // showHistoryUnderTurn(B) arrives -> must NOT overwrite sessionID to B under A's turn!
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = nil
+                p.items = []
+                p.pendingUser = UserEntry(text: "photo-msg")
+                p.live = LiveTurn(id: "live-1", sessionID: nil)
+                let rtA: String
+                do {
+                    rtA = try await p.invokeEnsureRuntime()
+                } catch {
+                    fatalError("R7 P1-upload setup failed: \(error)")
+                }
+                precondition(rtA == "rt-sess-A" && p.sessionID == "sess-A" && p.live?.sessionID == "sess-A",
+                             "R7 P1-upload setup: expected rt-sess-A bound to sess-A")
+                // Canonical moves A -> B while upload is in flight, and B's history arrives under turn!
+                let boundSessionID = p.sessionID
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                let transcriptB = SessionTranscript(sessionID: "sess-B", messages: [row(10, "B-old")], hasEarlier: false)
+                await p.invokeShowHistoryUnderTurn(transcriptB)
+                precondition(p.sessionID == "sess-A" && p.rowsSessionID != "sess-B",
+                             "R7 P1-upload: showHistoryUnderTurn(B) prematurely overwrote A's in-flight turn sessionID to \(String(describing: p.sessionID))!")
+                // Bound-runtime final check MUST reject stale local runtime A even if sessionID were
+                // externally switched to B!
+                precondition(!p.checkBotRuntimeValid(rtA, boundSessionID: boundSessionID),
+                             "R7 P1-upload: isBotRuntimeStillValid accepted stale runtime A after canonical moved to B!")
+                p.sessionID = "sess-B"
+                p.rowsSessionID = "sess-B"
+                precondition(!p.checkBotRuntimeValid(rtA, boundSessionID: boundSessionID),
+                             "R7 P1-upload: isBotRuntimeStillValid accepted stale local runtime A even when self.sessionID == canonical B!")
+            }
+
+            // 3. R7 P1 (finishTurn mid-await canonical switch + stale nextTurn leak):
+            // A's turn finishes -> enters finishTurn while canonical is A -> suspends in fetch("sess-A") ->
+            // canonical moves A -> B while nextTurn holds buffered events from A -> fetch returns A ->
+            // must NOT merge/rebuild/cache A, must clear nextTurn & pendingRemoteTurn, and must reload B!
+            do {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "A1")]
+                p.items = [.text("A1")]
+                p.live = LiveTurn(id: "t-A", sessionID: "sess-A")
+                // Simulate reconnect replay buffering a next-turn event from A while A finishes!
+                _ = p.nextTurn.holds(NextTurnItem(label: "stale-A-next-turn"), startsTurn: true, turnEnded: true)
+                p.pendingRemoteTurn = (startedAt: Date(), continuingStored: false)
+                precondition(p.nextTurn.isHolding, "R7 P1-finish setup: nextTurn not holding")
+
+                let fetchGate = SyncGate()
+                let finishTask = Task { @MainActor in
+                    await p.invokeFinishTurn { id in
+                        await fetchGate.enterAndSuspend()
+                        return SessionTranscript(sessionID: id, messages: [row(1, "A1"), row(2, "A2-stale")], hasEarlier: false)
+                    }
+                }
+                await fetchGate.waitUntilEntered()
+                // Canonical switches A -> B while finishTurn is awaiting fetch("sess-A")!
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                p.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: [row(20, "B-fresh")], hasEarlier: false)
+                }
+                await fetchGate.resumeSuspended()
+                await finishTask.value
+                await p.loadTask?.value
+
+                precondition(!p.nextTurn.isHolding && p.pendingRemoteTurn == nil,
+                             "R7 P1-nextTurn: stale nextTurn/pendingRemoteTurn from A survived canonical switch into B!")
+                precondition(!TranscriptCache.saved.contains { $0.sessionID == "sess-A" && $0.messageIDs.contains(2) },
+                             "R7 P1-finish: finishTurn cached stale A2 after canonical switched to B! saved=\(TranscriptCache.saved)")
+                precondition(p.reloadAttachingCalls == [true],
+                             "R7 P1-finish: finishTurn did not trigger canonical reload for B! calls=\(p.reloadAttachingCalls)")
+                precondition(p.sessionID == "sess-B" && p.rawMessages.map(\.content.text) == ["B-fresh"],
+                             "R7 P1-finish: chat did not switch cleanly to B! session=\(String(describing: p.sessionID)) rows=\(p.rawMessages.map(\.content.text))")
+            }
+
+            // 3b. R7 P1 (finishTurn mid-prepare canonical switch A -> B):
+            // fetch("sess-A") finishes while canonical is still A, then canonical switches A -> B
+            // while finishTurn is awaiting `Self.prepare(...)`! Must NOT commit/rebuild/cache A,
+            // must clear nextTurn, and must reload canonical B.
+            do {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "A1")]
+                p.items = [.text("A1")]
+                p.live = LiveTurn(id: "t-A2", sessionID: "sess-A")
+                _ = p.nextTurn.holds(NextTurnItem(label: "stale-A-event-2"), startsTurn: true, turnEnded: true)
+
+                let prepareGate = SyncGate()
+                var prepareCount = 0
+                Probe.onPrepare = { msgs in
+                    prepareCount += 1
+                    if prepareCount == 1 {
+                        await prepareGate.enterAndSuspend()
+                    }
+                    return msgs.map { .text($0.content.text) }
+                }
+                p.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: [row(30, "B-after-prepare")], hasEarlier: false)
+                }
+                let finishTask = Task { @MainActor in
+                    await p.invokeFinishTurn { id in
+                        SessionTranscript(sessionID: id, messages: [row(1, "A1"), row(3, "A3-stale")], hasEarlier: false)
+                    }
+                }
+                await prepareGate.waitUntilEntered()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                await prepareGate.resumeSuspended()
+                await finishTask.value
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+
+                precondition(!p.nextTurn.isHolding, "R7 P1-finish (3b): stale nextTurn survived mid-prepare canonical switch!")
+                precondition(!TranscriptCache.saved.contains { $0.sessionID == "sess-A" && $0.messageIDs.contains(3) },
+                             "R7 P1-finish (3b): cached stale A3 after mid-prepare switch! saved=\(TranscriptCache.saved)")
+                precondition(p.sessionID == "sess-B" && p.rawMessages.map(\.content.text) == ["B-after-prepare"],
+                             "R7 P1-finish (3b): did not switch cleanly to B! session=\(String(describing: p.sessionID))")
+            }
+
+            print("r7 switch-boundaries probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r7 switch-boundaries probe passed"))
     }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {

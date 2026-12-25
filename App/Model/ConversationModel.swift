@@ -1716,12 +1716,29 @@ final class ConversationModel: Identifiable {
     /// an old runtime nor silently retarget `sessionID` behind `rawMessages` and `LiveTurn`.
     private var isSwitchingBotSession: Bool {
         guard isBotChat, let botName else { return false }
-        if let pending = switchingToSessionID, pending != sessionID {
+        let loadedID = sessionID ?? rowsSessionID
+        if let pending = switchingToSessionID, pending != loadedID {
             return true
         }
         guard let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID else { return false }
-        let loadedID = sessionID ?? rowsSessionID
         return loadedID != nil && loadedID != canonical
+    }
+
+    /// Whether a runtime acquired earlier in `runGatewayTurn` still belongs to the active canonical
+    /// Bot Chat session (checked against the session ID bound when the runtime was acquired).
+    private func isBotRuntimeStillValid(_ runtime: String, boundSessionID: String?) -> Bool {
+        guard isBotChat else { return true }
+        if isSwitchingBotSession { return false }
+        if runtimeSessionID != runtime { return false }
+        if let boundSessionID {
+            if let current = sessionID, current != boundSessionID { return false }
+            if let botName,
+               let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID,
+               canonical != boundSessionID {
+                return false
+            }
+        }
+        return true
     }
 
     func reload() {
@@ -2395,7 +2412,7 @@ final class ConversationModel: Identifiable {
         await preloadImages(for: built)
         guard items.isEmpty, !isFinishing, !Task.isCancelled else { return false }
         hasEarlierMessages = cached.hasEarlier
-        rowsSessionID = cached.sessionID ?? sessionID
+        rowsSessionID = cached.sessionID.isEmpty ? sessionID : cached.sessionID
         rebuild(from: messages, built: built)
         loadState = .loaded
         LoadTrace.mark(stableKey, "showed cache (\(messages.count) rows\(turnInFlight ? ", under a turn" : ""))")
@@ -2416,16 +2433,28 @@ final class ConversationModel: Identifiable {
     /// brings its stored copy as it always does.
     private func showHistoryUnderTurn(_ transcript: SessionTranscript) async {
         guard items.isEmpty, turnInFlight, !isFinishing else { return }
+        if !transcript.sessionID.isEmpty,
+           let current = live?.sessionID ?? sessionID,
+           current != transcript.sessionID {
+            return
+        }
         let history = historyUnderTurn(transcript.messages)
-        guard !history.isEmpty,
-              let merged = merge(SessionTranscript(sessionID: transcript.sessionID, messages: history, hasEarlier: transcript.hasEarlier))
-        else { return }
-        let built = await Self.prepare(merged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+        guard !history.isEmpty else { return }
+        let historyTranscript = SessionTranscript(sessionID: transcript.sessionID, messages: history, hasEarlier: transcript.hasEarlier)
+        let page = fold(historyTranscript)
+        guard page.changed else { return }
+        let built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
         await preloadImages(for: built)
         guard !Task.isCancelled, items.isEmpty, turnInFlight, !isFinishing else { return }
-        rebuild(from: merged, built: built)
+        if !transcript.sessionID.isEmpty,
+           let current = live?.sessionID ?? sessionID,
+           current != transcript.sessionID {
+            return
+        }
+        commitPage(historyTranscript, page)
+        rebuild(from: page.messages, built: built)
         loadState = .loaded
-        LoadTrace.mark(stableKey, "history under a turn (\(merged.count) rows)")
+        LoadTrace.mark(stableKey, "history under a turn (\(page.messages.count) rows)")
     }
 
     /// A page of the stored transcript, from wherever this chat is served.
@@ -5682,6 +5711,20 @@ final class ConversationModel: Identifiable {
         return (fetchID: sessionID, reloadCanonical: false)
     }
 
+    /// Whether `finished` has been superseded by a newer Bot Chat canonical session (or a different
+    /// session identity) during `finishTurn`'s async awaits.
+    private func isFinishedTurnSuperseded(_ finished: LiveTurn, fetchID: String) -> Bool {
+        if let botName,
+           let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID,
+           canonical != fetchID {
+            return true
+        }
+        if let current = sessionID, current != fetchID {
+            return true
+        }
+        return false
+    }
+
     private func finishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async {
         let wasStopping = isStopping
         isStopping = false
@@ -5702,8 +5745,12 @@ final class ConversationModel: Identifiable {
                 finishingTurn = nil
                 isFinishing = false
             }
-            if shouldReloadCanonical, !isTornDown {
-                reload(attaching: true)
+            if shouldReloadCanonical {
+                nextTurn = NextTurnHold()
+                pendingRemoteTurn = nil
+                if !isTornDown {
+                    reload(attaching: true)
+                }
             } else {
                 // The turn Hermes started as this one ended (a carried-over steer, its queue) shows now.
                 releaseNextTurn()
@@ -5735,7 +5782,7 @@ final class ConversationModel: Identifiable {
         var transcript: SessionTranscript?
         // Folded off the main thread, the reply's Markdown parsed ahead: the swap below is then
         // only the swap, not a whole chat built in one frame as the reply ends.
-        var prepared: (messages: [SessionMessage], items: [TranscriptItem])?
+        var prepared: (page: FoldedPage, items: [TranscriptItem])?
         // What these reads found, for a turn that never heard its end (`TurnRecovery`): once one read
         // the chat stopping partway, that's known, whatever the next ones say. Its reads end within
         // the recovery's minute, however slow the backend is.
@@ -5747,6 +5794,11 @@ final class ConversationModel: Identifiable {
             for wait in [0, 500, 1500] {
                 if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
                 guard live?.turn.id == finished.turn.id else { return }
+                if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                    shouldReloadCanonical = true
+                    runtimeSessionID = nil
+                    break
+                }
                 // Fetch in an unstructured task: a turn that ended by cancellation must still reconcile.
                 let fetched: SessionTranscript
                 do {
@@ -5756,8 +5808,18 @@ final class ConversationModel: Identifiable {
                         return try await fetch(fetchID)
                     }).value
                 } catch {
+                    if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                        shouldReloadCanonical = true
+                        runtimeSessionID = nil
+                        break
+                    }
                     if found != .partway { found = TurnRecovery.look(after: error) }
                     continue
+                }
+                if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                    shouldReloadCanonical = true
+                    runtimeSessionID = nil
+                    break
                 }
                 found = .partway
                 newestRows = fetched.messages
@@ -5765,33 +5827,64 @@ final class ConversationModel: Identifiable {
                 guard finished.persisted?.isStored(in: fetched.messages)
                         ?? TranscriptBuilder.holdsTurn(fetched.messages, after: newestBefore, stopped: stoppedByUser) else { continue }
                 transcript = fetched
-                if live?.turn.id == finished.turn.id, let merged = merge(fetched) {
+                let initialPage = fold(fetched)
+                if live?.turn.id == finished.turn.id, initialPage.changed {
                     let generation = rowsGeneration
-                    let items = await Self.prepare(merged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+                    let items = await Self.prepare(initialPage.messages, hasEarlier: initialPage.hasEarlier, hidesSilence: botName != nil)
                     await preloadImages(for: items)
+                    if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                        shouldReloadCanonical = true
+                        runtimeSessionID = nil
+                        transcript = nil
+                        prepared = nil
+                        break
+                    }
                     // A page loaded above meanwhile: put this page after it rather than drop it.
                     if generation == rowsGeneration {
-                        prepared = (merged, items)
-                    } else if let remerged = merge(fetched) {
-                        let rebuilt = await Self.prepare(remerged, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
-                        await preloadImages(for: rebuilt)
-                        prepared = (remerged, rebuilt)
+                        prepared = (initialPage, items)
+                    } else {
+                        let remerged = fold(fetched)
+                        if remerged.changed {
+                            let rebuilt = await Self.prepare(remerged.messages, hasEarlier: remerged.hasEarlier, hidesSilence: botName != nil)
+                            await preloadImages(for: rebuilt)
+                            if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                                shouldReloadCanonical = true
+                                runtimeSessionID = nil
+                                transcript = nil
+                                prepared = nil
+                                break
+                            }
+                            prepared = (remerged, rebuilt)
+                        } else {
+                            prepared = (remerged, self.items)
+                        }
                     }
                 }
                 break
+            }
+            if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
+                shouldReloadCanonical = true
+                runtimeSessionID = nil
+                transcript = nil
+                prepared = nil
             }
         }
         guard let ending = live, ending.turn.id == finished.turn.id else { return }
         // The stored rows take over from the live ones in place (same identities), in one
         // animated step: the reply's actions fade in where it ends instead of shoving it up.
         animateRows {
-            if transcript != nil {
+            if let transcript {
                 // What was on screen before the stored rows came: older rows, never this turn's.
                 var existing: Set<String> = []
                 if let prepared {
-                    existing = Set(items.map(\.id))
-                    rebuild(from: prepared.messages, built: prepared.items)
-                    saveCache()
+                    commitPage(transcript, prepared.page)
+                    if prepared.page.changed {
+                        existing = Set(items.map(\.id))
+                        rebuild(from: prepared.page.messages, built: prepared.items)
+                        saveCache()
+                    }
+                } else {
+                    commitPage(transcript, fold(transcript))
                 }
                 handOverIdentity(shown: shownRows, existing: existing, before: rowsBefore)
                 needsReconcile = false
@@ -5834,7 +5927,7 @@ final class ConversationModel: Identifiable {
             }))
         }
         // Its end was heard (Hermes said it, or the person stopped it), not guessed.
-        if !finished.endedUnheard, failureIsRetryable || finished.turn.state == .stopped {
+        if !shouldReloadCanonical, !finished.endedUnheard, failureIsRetryable || finished.turn.state == .stopped {
             keepStoppedMark(finished.turn.state, rows: newestRows ?? rawMessages)
         }
         loadState = .loaded
@@ -6678,12 +6771,13 @@ extension ConversationModel {
                             return
                         }
                         let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
-                        if sessionID != targetSessionID {
+                        let currentLoadedSessionID = sessionID ?? rowsSessionID
+                        if currentLoadedSessionID != targetSessionID {
                             // Old session is no longer canonical: invalidate its runtime and mark
                             // the switch in progress before async `prepare` without relabelling old
                             // `rawMessages` as the new session.
                             runtimeSessionID = nil
-                            if sessionID != nil || !rawMessages.isEmpty {
+                            if currentLoadedSessionID != nil || !rawMessages.isEmpty {
                                 switchingToSessionID = targetSessionID
                             }
                         }
@@ -7109,6 +7203,7 @@ extension ConversationModel {
                 }
                 guard await roster.untilConnected() else { throw CancellationError() }
                 var runtime = try await ensureRuntime()
+                var boundSessionID = sessionID
                 guard try await roster.allowsPromptPhotos(images.count + videoCount) else {
                     discardHandTypedPrompt(submissionID: messageID.uuidString)
                     isBotTurnOpen = false
@@ -7118,6 +7213,9 @@ extension ConversationModel {
                     return
                 }
                 if isBotChat, videoCount == 0, ["/new", "/reset", "/compact", "/compress"].contains(command) {
+                    if !isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID) {
+                        throw BotSessionSwitchRequired()
+                    }
                     endDelivery()
                     try await compactBotChat(runtime: runtime, wasReset: command == "/new" || command == "/reset")
                     isBotTurnOpen = false
@@ -7160,6 +7258,7 @@ extension ConversationModel {
                         staged = StagedImages()
                         runtimeSessionID = nil
                         runtime = try await ensureRuntime()
+                        boundSessionID = sessionID
                         // A new runtime starts from what Hermes reports: set the chat's pick on it
                         // again, so this message still runs on it.
                         runtime = try await applyRunSettings(runtime: runtime, roster: roster)
@@ -7202,7 +7301,7 @@ extension ConversationModel {
                 await prepareInAppBrowser(.socket(sessionID: runtime))
                 await announceClient(runtime: runtime, prompt: prompt)
                 try Task.checkCancellation()
-                if isSwitchingBotSession {
+                if !isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID) {
                     throw BotSessionSwitchRequired()
                 }
                 turnGate.send()
@@ -7244,11 +7343,15 @@ extension ConversationModel {
                     } resume: {
                         runtimeSessionID = nil
                         runtime = try await ensureRuntime()
+                        boundSessionID = sessionID
                         if !isBotChat {
                             runtime = try await applyRunSettings(runtime: runtime, roster: roster)
                         }
                         await announceClient(runtime: runtime, prompt: submit.text)
                         try Task.checkCancellation()
+                        if !isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID) {
+                            throw BotSessionSwitchRequired()
+                        }
                         return runtime
                     }
                 }
