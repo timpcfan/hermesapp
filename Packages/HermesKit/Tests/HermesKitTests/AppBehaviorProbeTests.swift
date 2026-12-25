@@ -1576,6 +1576,245 @@ struct AppBehaviorProbeTests {
         let output = try AppProbe.run(program)
         #expect(output.contains("draft probe passed"))
     }
+
+    /// P1-6 & P2-2: Verifies on the real `BotRoster.refresh()`, `ConversationModel.cancelAll()`,
+    /// `botRosterChanged()`, `reloadBotChat()`, and `readForSync()` implementations that:
+    /// 1. A late `profiles.list` response arriving after `tearDown()` neither applies/saves cache
+    ///    nor wakes a torn-down conversation's placeholder into reloading.
+    /// 2. `readForSync()` keeps `attaching: false` across cold-start retries, never calls
+    ///    `attachGatewayChat()` or `drainQueueIfIdle`, and awaits follow-up retries before returning.
+    @Test func realBotRosterTeardownAndReadForSyncKeepIsolationAndReadOnlySemantics() throws {
+        let rosterSource = try AppProbe.source("App/Model/BotRoster.swift")
+        let modelSource = try AppProbe.source("App/Model/ConversationModel.swift")
+        let coldStartSource = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
+
+        let refresh = try AppProbe.declaration(in: rosterSource, signature: "func refresh() async")
+        let apply = try AppProbe.declaration(in: rosterSource, signature: "private func apply(_ fresh: [BotProfile], fromGateway: Bool = true)")
+        let readForSync = try AppProbe.declaration(in: modelSource, signature: "func readForSync() async")
+        let reloadBotChat = try AppProbe.declaration(in: modelSource, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let botRosterChanged = try AppProbe.declaration(in: modelSource, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
+
+        let program = #"""
+        import Foundation
+        \#(coldStartSource.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum JSONValue: Equatable {
+            case array([JSONValue]), object([String: JSONValue]), string(String), null
+            subscript(key: String) -> JSONValue? {
+                if case .object(let d) = self { return d[key] }
+                return nil
+            }
+        }
+        struct BotSession: Equatable { var id: String; var lastActive: Date? = nil }
+        struct BotProfile: Equatable {
+            var name: String
+            var canonicalSession: BotSession? = nil
+            var activitySession: BotSession? = nil
+            init(json: JSONValue) { self.name = (json["name"].flatMap { if case .string(let s) = $0 { return s } else { return nil } }) ?? "" }
+            init(name: String, canonicalSession: BotSession? = nil) { self.name = name; self.canonicalSession = canonicalSession }
+        }
+        struct BotChatMark: Equatable { init(_ s: BotSession) {} }
+        enum LoadState: Equatable { case idle, loading, loaded, failed(String) }
+        struct SessionTranscript { var sessionID: String; var messages: [String] = [] }
+        struct KeptCopy { var sessionID: String?; var messages: [String] = [] }
+        enum HermesError: Error { static func botMode(_ e: any Error) -> String { "\(e)" } }
+        enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
+        enum LaunchTrace { static func mark(_ a: String, id: String) {} }
+        struct BusyTicket {}
+        struct BusySignal {
+            mutating func began() -> BusyTicket { BusyTicket() }
+            mutating func ended(_ t: BusyTicket) {}
+            mutating func answered(_ t: BusyTicket) {}
+            mutating func timedOut(_ t: BusyTicket) {}
+        }
+        struct BackendClient { static func isSlowAnswer(_ e: any Error) -> Bool { false } }
+        struct LinkStub { let url = URL(string: "http://127.0.0.1:19119")! }
+        struct GroupRoomsStub { var refreshed = 0; mutating func refresh() async { refreshed += 1 } }
+        enum RosterCache {
+            nonisolated(unsafe) static var saves = 0
+            static func save(_ id: UUID, rows: [JSONValue]) { saves += 1 }
+        }
+        enum RosterState { case offline, failed(String) }
+        struct ProbeError: Error {}
+
+        final class RosterProbe {
+            var isTornDown = false
+            var socket: Int? = 1
+            var isConnected = false
+            var connectGeneration = 0
+            var busySignal = BusySignal()
+            var isBusy = false
+            var busySince: Date? = nil
+            var hasLoaded = false
+            var state: RosterState = .offline
+            var cachedRows: [JSONValue] = []
+            var botID = UUID()
+            var link = LinkStub()
+            var groupRooms = GroupRoomsStub()
+            var appliedCount = 0
+            var retryNowCalls = 0
+            var resolveCalls = 0
+            var bots: [String: BotProfile] = [:]
+            var onRequest: (() async throws -> JSONValue)?
+            var onResolve: (() async throws -> String?)?
+            var onApply: (([BotProfile]) -> Void)?
+
+            static func describe(_ e: any Error, host: String?) -> String { "\(e)" }
+            func updateBusy(_ body: (inout BusySignal) -> Void) { body(&busySignal) }
+            func request(_ method: String, _ params: [String: JSONValue], timeout: Duration) async throws -> JSONValue {
+                try await onRequest!()
+            }
+            func apply(_ profiles: [BotProfile]) {
+                appliedCount += 1
+                onApply?(profiles)
+            }
+            func retryNow() { retryNowCalls += 1 }
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func resolveBotChat(_ name: String) async throws -> String? {
+                resolveCalls += 1
+                return try await onResolve!()
+            }
+
+            \#(refresh)
+        }
+
+        final class ConversationProbe {
+            var roster: RosterProbe?
+            var botName: String? = "alpha"
+            var stableKey: String? = "k"
+            var isBotChat = true
+            var isTornDown = false
+            var sessionID: String? = nil
+            var runtimeSessionID: String? = nil
+            var loadState: LoadState = .loading
+            var loadTask: Task<Void, Never>? = nil
+            var fetchToken: UUID? = nil
+            var isFetching: Bool { fetchToken != nil }
+            var fetchAgain = false
+            var quietRetry: Task<Void, Never>? = nil
+            var quietRetries = 0
+            var reconnectGeneration = 0
+            var rowsGeneration = 0
+            var items: [String] = []
+            var isWorking = false
+            var isFinishing = false
+            var live: String? = nil
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+            var needsReconcile = false
+            var checksQueueAfterLoad = false
+            var banner: String? = nil
+            var reloadAttachingArgs: [Bool] = []
+            var attachCalls = 0
+            var drainCalls = 0
+            var onFetchLatest: ((String) async throws -> SessionTranscript)?
+
+            func reload(attaching: Bool = true) {
+                reloadAttachingArgs.append(attaching)
+                reloadBotChat(attaching: attaching)
+            }
+            func keptTranscript() async -> KeptCopy? { nil }
+            func showKept(_ k: KeptCopy?) async -> Bool { false }
+            func fetchLatest(_ id: String, holding: [String]? = nil) async throws -> SessionTranscript {
+                try await onFetchLatest!(id)
+            }
+            func latest(_ p: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { p }
+            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int) async { items = t.messages }
+            func settleOutbox() {}
+            func settleLostTurn() {}
+            func settleUncertainTurn() {}
+            func attachGatewayChat() async -> Bool? { attachCalls += 1; return false }
+            func drainQueueIfIdle(afterLoad: Bool) { drainCalls += 1 }
+            func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool { false }
+
+            \#(readForSync)
+            \#(reloadBotChat.replacingOccurrences(of: "fileprivate ", with: ""))
+            \#(botRosterChanged)
+        }
+
+        Task {
+            // P1-6: Late profiles.list response after tearDown() must NOT apply, save cache, or restart a torn-down conversation.
+            do {
+                RosterCache.saves = 0
+                let roster = RosterProbe()
+                let conv = ConversationProbe()
+                conv.roster = roster
+                conv.loadState = .loading
+                roster.onApply = { profiles in
+                    if let first = profiles.first {
+                        conv.botRosterChanged(first, previous: nil)
+                    }
+                }
+                var resumeRequest: CheckedContinuation<JSONValue, Never>?
+                roster.onRequest = {
+                    await withCheckedContinuation { cont in resumeRequest = cont }
+                }
+                let refreshTask = Task { await roster.refresh() }
+                while resumeRequest == nil { await Task.yield() }
+
+                // Teardown occurs while profiles.list is in flight.
+                roster.isTornDown = true
+                roster.connectGeneration += 1
+                roster.socket = nil
+                conv.isTornDown = true
+                conv.loadTask?.cancel()
+                conv.fetchToken = nil
+                conv.quietRetry = nil
+
+                resumeRequest?.resume(returning: .object(["profiles": .array([.object(["name": .string("alpha")])])]))
+                await refreshTask.value
+
+                precondition(roster.appliedCount == 0, "P1-6: late refresh applied after tearDown")
+                precondition(RosterCache.saves == 0, "P1-6: late refresh saved RosterCache after tearDown")
+                precondition(conv.reloadAttachingArgs.isEmpty, "P1-6: torn-down conversation reloaded")
+
+                // Even if botRosterChanged is invoked directly on a torn-down conversation, it must not reload.
+                conv.botRosterChanged(BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1")), previous: nil)
+                precondition(conv.reloadAttachingArgs.isEmpty, "P1-6: direct botRosterChanged woke torn-down placeholder")
+            }
+
+            // P2-2: readForSync() keeps attaching == false across cold-start failure + reconnect retry,
+            // never calls attachGatewayChat or drainQueueIfIdle, and waits until the retry completes.
+            do {
+                let roster = RosterProbe()
+                roster.isConnected = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1"))
+                let conv = ConversationProbe()
+                conv.roster = roster
+                conv.sessionID = "s1"
+                conv.loadState = .idle
+                var attempt = 0
+                roster.onResolve = { "s1" }
+                conv.onFetchLatest = { id in
+                    attempt += 1
+                    if attempt == 1 {
+                        // Reconnect happens while first readForSync fetch is in flight, then attempt 1 fails.
+                        roster.isConnected = true
+                        conv.reconnectGeneration += 1
+                        throw ProbeError()
+                    }
+                    try? await Task.sleep(for: .milliseconds(30))
+                    return SessionTranscript(sessionID: id, messages: ["synced"])
+                }
+                await conv.readForSync()
+                precondition(attempt == 2, "P2-2: readForSync returned before retry completed (attempt=\(attempt))")
+                precondition(conv.items == ["synced"], "P2-2: readForSync did not apply synced messages")
+                precondition(conv.reloadAttachingArgs == [false, false], "P2-2: retry upgraded attaching: \(conv.reloadAttachingArgs)")
+                precondition(conv.attachCalls == 0, "P2-2: readForSync called attachGatewayChat")
+                precondition(conv.drainCalls == 0, "P2-2: readForSync drained queue")
+                precondition(roster.retryNowCalls == 0, "P2-2: background readForSync woke socket via retryNow")
+            }
+
+            print("coldstart teardown+sync probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("coldstart teardown+sync probe passed"))
+        #expect(apply.contains("guard !isTornDown else { return }"))
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")

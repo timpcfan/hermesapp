@@ -1846,15 +1846,17 @@ final class BotRoster {
 
     /// Reads the roster (`profiles.list`), the way Desktop polls it every five seconds.
     func refresh() async {
-        guard socket != nil else { return }
+        guard !isTornDown, socket != nil else { return }
+        let generation = connectGeneration
         let ticket = busySignal.began()
         // Every way out ends the ticket; once answered, ending it again does nothing.
         defer { updateBusy { $0.ended(ticket) } }
         do {
             let result = try await request("profiles.list", [:], timeout: .seconds(30))
+            guard !isTornDown, !Task.isCancelled, connectGeneration == generation, socket != nil else { return }
             // A read back slowly is the busy Mac itself (unless the person's own turn explains
             // it); back quickly, busy may clear. Only an open socket's answer counts.
-            if socket != nil { updateBusy { $0.answered(ticket) } }
+            updateBusy { $0.answered(ticket) }
             guard case .array(let rows)? = result["profiles"] else { return }
             apply(rows.map(BotProfile.init(json:)).filter { !$0.name.isEmpty })
             LaunchTrace.mark("Bots fetched (\(rows.count))", id: "Bots fetched")
@@ -1865,6 +1867,7 @@ final class BotRoster {
             await groupRooms.refresh()
         } catch is CancellationError {
         } catch {
+            guard !isTornDown, !Task.isCancelled, connectGeneration == generation else { return }
             // A roster read that timed out on an open socket is a busy backend: the polls ask
             // again, and nothing on screen calls the Bots offline meanwhile.
             if BackendClient.isSlowAnswer(error), socket != nil {
@@ -2103,6 +2106,7 @@ final class BotRoster {
     ///   (`restoreCachedRoster`): the list is rebuilt, but nothing that only a read the gateway
     ///   answered can say (the list is the gateway's, it's not busy, it's online) moves.
     private func apply(_ fresh: [BotProfile], fromGateway: Bool = true) {
+        guard !isTornDown else { return }
         var fresh = fresh
         // Pins and hides still on their way (`saveFlag`): a roster read from before them doesn't
         // move the Bot back.

@@ -55,6 +55,9 @@ struct BotChatColdStartTests {
         #expect(!BotChatColdStart.shouldReloadOnRosterChange(isLoading: true, isFetching: true, hasQuietRetry: false))
         #expect(!BotChatColdStart.shouldReloadOnRosterChange(isLoading: true, isFetching: false, hasQuietRetry: true))
         #expect(!BotChatColdStart.shouldReloadOnRosterChange(isLoading: false, isFetching: false, hasQuietRetry: false))
+        #expect(!BotChatColdStart.shouldReloadOnRosterChange(isLoading: true, isFetching: false, hasQuietRetry: false, isTornDown: true))
+        let token = UUID()
+        #expect(!BotChatColdStart.isActiveLoad(token: token, currentToken: token, isCancelled: false, isTornDown: true))
     }
 
     /// Simulates the exact cold-start interleavings (`reloadBotChat` + `botChatReconnected` +

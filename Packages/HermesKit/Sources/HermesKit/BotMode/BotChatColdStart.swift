@@ -4,8 +4,13 @@ import Foundation
 /// the Bots interleave (`ConversationModel.reloadBotChat`, `botChatReconnected`, `botRosterChanged`).
 public enum BotChatColdStart {
     /// Whether an in-flight load token still owns the chat and may write state or ask again.
-    public static func isActiveLoad(token: UUID, currentToken: UUID?, isCancelled: Bool) -> Bool {
-        !isCancelled && currentToken == token
+    public static func isActiveLoad(
+        token: UUID,
+        currentToken: UUID?,
+        isCancelled: Bool,
+        isTornDown: Bool = false
+    ) -> Bool {
+        !isCancelled && !isTornDown && currentToken == token
     }
 
     /// A load started offline with no stored session id yet ended after checking the device copy.
@@ -35,12 +40,13 @@ public enum BotChatColdStart {
     }
 
     /// News about a Bot arrived: load its chat when it is still on the loading placeholder with
-    /// no load under way and no quiet retry scheduled.
+    /// no load under way, no quiet retry scheduled, and the conversation has not been torn down.
     public static func shouldReloadOnRosterChange(
         isLoading: Bool,
         isFetching: Bool,
-        hasQuietRetry: Bool
+        hasQuietRetry: Bool,
+        isTornDown: Bool = false
     ) -> Bool {
-        isLoading && !isFetching && !hasQuietRetry
+        !isTornDown && isLoading && !isFetching && !hasQuietRetry
     }
 }
