@@ -2510,9 +2510,9 @@ struct AppBehaviorProbeTests {
             func session(forKey: String) -> String? { nil }
             func rename(_ s: String, to: String) async throws {}
         }
-        final class BotRoster: @unchecked Sendable {
+        @MainActor final class BotRoster {
             var requests: [(String, [String: JSONValue])] = []
-            var onRequest: ((String, [String: JSONValue]) async throws -> JSONValue)?
+            var onRequest: (@MainActor (String, [String: JSONValue]) async throws -> JSONValue)?
             func request(_ method: String, _ params: [String: JSONValue], timeout: Duration = .seconds(10)) async throws -> JSONValue {
                 requests.append((method, params))
                 if let onRequest { return try await onRequest(method, params) }
@@ -2520,7 +2520,7 @@ struct AppBehaviorProbeTests {
             }
         }
 
-        final class Probe: @unchecked Sendable {
+        @MainActor final class Probe {
             var isTornDown = false
             var isBotChat = false
             var isWorking = false
@@ -2593,7 +2593,7 @@ struct AppBehaviorProbeTests {
             }
         }
 
-        Task {
+        Task { @MainActor in
             // 1. /undo during active editingQueued must be rejected cleanly without losing edit or stashed draft.
             do {
                 let p = Probe()
