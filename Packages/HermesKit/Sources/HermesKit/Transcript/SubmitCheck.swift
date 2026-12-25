@@ -24,6 +24,27 @@ public enum SubmitCheck {
         !sentSince(sentAt, knownNewestID: knownNewestID, in: messages, clockSkew: clockSkew).isEmpty
     }
 
+    /// Whether `messages` covers the history range where a message sent at `sentAt` (after
+    /// `knownNewestID`) could have been stored, so its absence proves it did not arrive. When
+    /// `hasEarlier` is true and an unread gap remains above `messages`, absence is NOT proven
+    /// (preventing a second reload after an ultra-long gap from falsely re-queuing arrived sends).
+    public static func covers(
+        sentAt: Date,
+        knownNewestID: Int?,
+        in messages: [SessionMessage],
+        hasEarlier: Bool,
+        clockSkew: TimeInterval = 120
+    ) -> Bool {
+        guard hasEarlier else { return true }
+        guard !messages.isEmpty else { return false }
+        if let knownNewestID {
+            guard let oldestID = messages.compactMap(\.id).min() else { return false }
+            return oldestID <= knownNewestID + 1
+        }
+        guard let oldestTime = messages.compactMap(\.timestamp).min() else { return false }
+        return oldestTime <= sentAt.addingTimeInterval(-clockSkew)
+    }
+
     private static func sentSince(
         _ sentAt: Date, knownNewestID: Int?, in messages: [SessionMessage], clockSkew: TimeInterval
     ) -> [SessionMessage] {

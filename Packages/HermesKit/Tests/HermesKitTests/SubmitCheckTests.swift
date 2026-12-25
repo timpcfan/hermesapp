@@ -41,4 +41,17 @@ struct SubmitCheckTests {
         #expect(!SubmitCheck.arrived("Check the NAS then the router", sentAt: sent, knownNewestID: 41,
                                      in: [SessionMessage(id: 42, role: "assistant", content: .text("Check the NAS then the router"))]))
     }
+
+    @Test func coversDistinguishesUnreadHistoryGapsFromCoveredRanges() {
+        // Complete history (hasEarlier == false) always covers the send range.
+        #expect(SubmitCheck.covers(sentAt: sent, knownNewestID: 150, in: [user(977, "later", at: 100)], hasEarlier: false))
+        // Unread gap above 977 when knownNewestID was 150: row 401 could be in the unread gap -> NOT covered!
+        #expect(!SubmitCheck.covers(sentAt: sent, knownNewestID: 150, in: [user(977, "later", at: -1000)], hasEarlier: true))
+        // Once held rows reach <= knownNewestID + 1 (151), range IS covered even with hasEarlier == true.
+        #expect(SubmitCheck.covers(sentAt: sent, knownNewestID: 150, in: [user(151, "next", at: 1)], hasEarlier: true))
+        #expect(SubmitCheck.covers(sentAt: sent, knownNewestID: 400, in: [user(251, "earlier", at: -500)], hasEarlier: true))
+        // Without knownNewestID, covers only when oldest held timestamp predates sentAt - clockSkew.
+        #expect(!SubmitCheck.covers(sentAt: sent, knownNewestID: nil, in: [user(200, "newer", at: 10)], hasEarlier: true))
+        #expect(SubmitCheck.covers(sentAt: sent, knownNewestID: nil, in: [user(50, "older", at: -300)], hasEarlier: true))
+    }
 }

@@ -245,7 +245,11 @@ final class ConversationModel: Identifiable {
     /// Active `readForSync()` waiters keyed by `backgroundSyncChainID` so cancelling one waiter
     /// never aborts a shared read still needed by another waiter or a newer generation.
     @ObservationIgnored private var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
+    /// The in-flight upward pagination task (`loadEarlier`), cancelled on teardown.
+    @ObservationIgnored private var loadEarlierTask: Task<Bool, Never>?
     private var isFetching: Bool { fetchToken != nil }
+    /// Whether an initial or refresh transcript load is currently in flight (`TranscriptView` search).
+    var isFetchingTranscript: Bool { isFetching }
     /// The roster said the Bot Chat moved while a fetch was out: fetch once more after it, rather
     /// than throw away a fetch a busy Mac may be nearly done with (`botRosterChanged`).
     @ObservationIgnored private var fetchAgain = false
@@ -1766,12 +1770,8 @@ final class ConversationModel: Identifiable {
                     guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                     loadState = .loaded
-                    if transcript.reachedHeld {
-                        settleOutbox()
-                        needsReconcile = false
-                    } else {
-                        needsReconcile = true
-                    }
+                    settleOutbox()
+                    needsReconcile = !transcript.reachedHeld || !keptFromBefore.isEmpty
                     quietRetries = 0
                     if attaching, let text = sendOnLoad {
                         sendOnLoad = nil
@@ -1922,8 +1922,9 @@ final class ConversationModel: Identifiable {
     /// Adopts a page's metadata once its rows are the ones kept.
     private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage) {
         lastFetchedAt = .now
-        if transcript.sessionID != sessionID {
+        if !transcript.sessionID.isEmpty, transcript.sessionID != sessionID {
             sessionID = transcript.sessionID
+            runtimeSessionID = nil
         }
         if page.hasEarlier != hasEarlierMessages { hasEarlierMessages = page.hasEarlier }
     }
@@ -1937,39 +1938,57 @@ final class ConversationModel: Identifiable {
 
     /// `apply` for a transcript being opened: the rows are folded into turns and the newest
     /// replies' Markdown parsed off the main thread, so the main thread (and the push or window
-    /// animating meanwhile) only takes the result.
-    private func applyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async {
+    /// animating meanwhile) only takes the result. Defers metadata adoption (`commitPage`) until
+    /// after folding and `canCommit` succeed so a mid-prepare canonical switch never commits stale
+    /// session state.
+    @discardableResult
+    private func applyLoaded(
+        _ transcript: SessionTranscript,
+        startedAt fetchGeneration: Int? = nil,
+        canCommit: (() -> Bool)? = nil
+    ) async -> Bool {
+        guard canCommit?() ?? true else { return false }
         if let fetchGeneration,
            transcript.isStale(rowsChangedSinceFetch: fetchGeneration != rowsGeneration, held: rawMessages, heldSessionID: sessionID) {
             ConnectionLog.logger.notice("chat: dropped stale transcript page before merge (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
-            return
+            return false
         }
-        guard let merged = merge(transcript) else { return }
+        var page = fold(transcript)
+        guard page.changed else {
+            guard canCommit?() ?? true else { return false }
+            commitPage(transcript, page)
+            return true
+        }
         var generation = rowsGeneration
-        var rows = merged
-        var built = await Self.prepare(rows, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+        var built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
         await preloadImages(for: built)
         // Nor under a turn still on screen: one whose reply is in but that hasn't handed over to
         // its stored rows yet showed twice, live and stored, and the turn's end then took its own
         // rows for history and kept the live copy too. The turn's end fetches the chat itself.
-        guard !Task.isCancelled, !isWorking, !isFinishing, live == nil else { return }
+        guard !Task.isCancelled, !isTornDown, !isWorking, !isFinishing, live == nil, canCommit?() ?? true else { return false }
         // Rebuilt meanwhile (a turn ended, a page came): those rows are at least as new, but this
         // page's newest rows still belong after them rather than waiting for the next load. A
         // page behind the rows now held is stale and must not roll them back.
         if generation != rowsGeneration {
             guard !transcript.isStale(rowsChangedSinceFetch: true, held: rawMessages, heldSessionID: sessionID) else {
                 ConnectionLog.logger.notice("chat: dropped stale transcript page after prepare (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
-                return
+                return false
             }
-            guard let remerged = merge(transcript) else { return }
-            rows = remerged
+            page = fold(transcript)
+            guard page.changed else {
+                guard canCommit?() ?? true else { return false }
+                commitPage(transcript, page)
+                return true
+            }
             generation = rowsGeneration
-            built = await Self.prepare(rows, hasEarlier: hasEarlierMessages, hidesSilence: botName != nil)
+            built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
             await preloadImages(for: built)
-            guard !Task.isCancelled, !isWorking, !isFinishing, live == nil, generation == rowsGeneration else { return }
+            guard !Task.isCancelled, !isTornDown, !isWorking, !isFinishing, live == nil, generation == rowsGeneration, canCommit?() ?? true else { return false }
         }
-        rebuild(from: rows, built: built)
+        commitPage(transcript, page)
+        rebuild(from: page.messages, built: built)
         saveCache()
+        return true
     }
 
     /// Off the main thread: the turns, and answers parsed into the Markdown cache: the newest
@@ -2373,6 +2392,7 @@ final class ConversationModel: Identifiable {
 
     /// A page of the stored transcript, from wherever this chat is served.
     private func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript {
+        guard !isTornDown, !Task.isCancelled else { throw CancellationError() }
         if let botName, let roster {
             return try await roster.transcript(storedSessionID: id, profile: botName, limit: limit, offset: offset)
         }
@@ -2483,38 +2503,59 @@ final class ConversationModel: Identifiable {
     /// The page before the earliest message held (scrolling up). Returns whether the read
     /// progressed (loaded new earlier rows or cleanly reached the start of history); `false` stops
     /// automatic scroll-up re-entry while keeping `hasEarlierMessages == true` for manual retry.
+    /// Tracked in `loadEarlierTask` and guarded on every page boundary so `cancelAll()` / teardown
+    /// prevents any follow-up upward fetch from being issued.
     @discardableResult
     func loadEarlier() async -> Bool {
         guard hasEarlierMessages, !isLoadingEarlier, !isTornDown, !Task.isCancelled, let sessionID else { return false }
         isLoadingEarlier = true
-        defer { isLoadingEarlier = false }
-        let held = rawMessages
-        guard let page = try? await SessionTranscript.above(held, fetch: { offset in
-            try await fetchPage(sessionID, limit: 200, offset: offset)
-        }), !Task.isCancelled, !isTornDown, page.status == .loaded, self.sessionID == sessionID, !isFinishing, startsWhere(held) else {
-            return false
+        let task = Task { @MainActor () -> Bool in
+            defer {
+                self.loadEarlierTask = nil
+                self.isLoadingEarlier = false
+            }
+            let held = self.rawMessages
+            guard let page = try? await SessionTranscript.above(held, fetch: { offset in
+                guard !Task.isCancelled, !self.isTornDown, self.sessionID == sessionID, !self.isFinishing else {
+                    throw CancellationError()
+                }
+                let fetched = try await self.fetchPage(sessionID, limit: 200, offset: offset)
+                guard !Task.isCancelled, !self.isTornDown, self.sessionID == sessionID, !self.isFinishing else {
+                    throw CancellationError()
+                }
+                return fetched
+            }), !Task.isCancelled, !self.isTornDown, page.status == .loaded, self.sessionID == sessionID, !self.isFinishing, self.startsWhere(held) else {
+                return false
+            }
+            // Folded off the main thread, with the replies that go in just above what's on screen
+            // parsed ahead (scrolling up shows them next).
+            let base = self.rawMessages
+            let merged = page.prepending(before: base)
+            let built = await Self.prepare(merged, hasEarlier: page.hasEarlier, hidesSilence: self.botName != nil, warming: self.items.count)
+            await self.preloadImages(for: built)
+            guard !Task.isCancelled, !self.isTornDown, self.sessionID == sessionID, !self.isFinishing, self.startsWhere(held) else {
+                return false
+            }
+            // Said with the rows, in the same update: said as the page arrived, the chat showed its
+            // start (no loading row) while the page was still being folded.
+            self.hasEarlierMessages = page.hasEarlier
+            let grew = merged.count > base.count
+            if self.rawMessages == base {
+                self.rebuild(from: merged, built: built)
+            } else {
+                // A turn ended meanwhile: fold the page in with what it brought.
+                self.rebuild(from: page.prepending(before: self.rawMessages))
+            }
+            self.settleOutbox()
+            self.saveCache()
+            return grew || !page.hasEarlier
         }
-        // Folded off the main thread, with the replies that go in just above what's on screen
-        // parsed ahead (scrolling up shows them next).
-        let base = rawMessages
-        let merged = page.prepending(before: base)
-        let built = await Self.prepare(merged, hasEarlier: page.hasEarlier, hidesSilence: botName != nil, warming: items.count)
-        await preloadImages(for: built)
-        guard !Task.isCancelled, !isTornDown, self.sessionID == sessionID, !isFinishing, startsWhere(held) else {
-            return false
+        loadEarlierTask = task
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
         }
-        // Said with the rows, in the same update: said as the page arrived, the chat showed its
-        // start (no loading row) while the page was still being folded.
-        hasEarlierMessages = page.hasEarlier
-        let grew = merged.count > base.count
-        if rawMessages == base {
-            rebuild(from: merged, built: built)
-        } else {
-            // A turn ended meanwhile: fold the page in with what it brought.
-            rebuild(from: page.prepending(before: rawMessages))
-        }
-        saveCache()
-        return grew || !page.hasEarlier
     }
 
     /// Whether the transcript still starts at the message `rows` start at, so a page read to go
@@ -6014,10 +6055,21 @@ final class ConversationModel: Identifiable {
     private func settleOutbox() {
         guard !keptFromBefore.isEmpty else { return }
         let kept = keptFromBefore
-        keptFromBefore = []
-        let missing = kept.filter { item in
-            !SubmitCheck.arrived(item.message.text, sentAt: item.sentAt, knownNewestID: item.knownNewestID, in: rawMessages)
+        var stillPending: [KeptOutboxItem] = []
+        var missing: [KeptOutboxItem] = []
+        for item in kept {
+            if SubmitCheck.arrived(item.message.text, sentAt: item.sentAt, knownNewestID: item.knownNewestID, in: rawMessages) {
+                continue
+            }
+            if SubmitCheck.covers(sentAt: item.sentAt, knownNewestID: item.knownNewestID, in: rawMessages, hasEarlier: hasEarlierMessages) {
+                missing.append(item)
+            } else {
+                // History gap above `rawMessages` has not been read down to `item.knownNewestID`:
+                // keep the item pending instead of falsely re-queuing a message that may have arrived.
+                stillPending.append(item)
+            }
         }
+        keptFromBefore = stillPending
         if !missing.isEmpty {
             animateRows {
                 queue.insert(contentsOf: missing.map { item in
@@ -6029,7 +6081,9 @@ final class ConversationModel: Identifiable {
             }
             ConnectionLog.logger.notice("chat: \(missing.count) message(s) kept from before a relaunch weren't in the chat; held in Up Next")
         }
-        saveOutbox()
+        if stillPending.count != kept.count {
+            saveOutbox()
+        }
     }
 
     private func restoreDraft(text: String, images: [ImageAttachment], files: [FileAttachment], error: any Error) {
@@ -6214,46 +6268,56 @@ final class ConversationModel: Identifiable {
         }
     }
 
+    /// Cancellation-aware waiter for an unstructured `Task<Void, Never>` that exits promptly when
+    /// the caller is cancelled without cancelling the awaited task itself.
+    @MainActor
+    private final class LoadWaiter {
+        private var continuation: CheckedContinuation<Void, Never>?
+        private var done = false
+
+        func wait(for task: Task<Void, Never>) async {
+            guard !Task.isCancelled else { return }
+            let watcher = Task { @MainActor [weak self] in
+                await task.value
+                self?.resume()
+            }
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    if done || Task.isCancelled {
+                        done = true
+                        cont.resume()
+                    } else {
+                        continuation = cont
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor [weak self] in self?.resume() }
+            }
+            watcher.cancel()
+        }
+
+        private func resume() {
+            guard !done else { return }
+            done = true
+            continuation?.resume()
+            continuation = nil
+        }
+    }
+
+    /// Waits for an in-flight transcript fetch (`loadTask`) to finish, exiting promptly on
+    /// cancellation without cancelling the fetch itself.
+    func waitForCurrentFetch() async {
+        guard let task = loadTask else { return }
+        let waiter = LoadWaiter()
+        await waiter.wait(for: task)
+    }
+
     /// A background push said this chat changed (`sync`): its stored rows are read now and kept on
     /// the device, so it shows as it is when the person comes back. Only read: attaching it would
     /// bring the socket back in the background. Returns once read (including bounded retries), or
     /// returns promptly on cancellation — cancelling its own background load while leaving any
     /// foreground load undisturbed.
     func readForSync() async {
-        @MainActor
-        final class LoadWaiter {
-            private var continuation: CheckedContinuation<Void, Never>?
-            private var done = false
-
-            func wait(for task: Task<Void, Never>) async {
-                guard !Task.isCancelled else { return }
-                let watcher = Task { @MainActor [weak self] in
-                    await task.value
-                    self?.resume()
-                }
-                await withTaskCancellationHandler {
-                    await withCheckedContinuation { cont in
-                        if done || Task.isCancelled {
-                            done = true
-                            cont.resume()
-                        } else {
-                            continuation = cont
-                        }
-                    }
-                } onCancel: {
-                    Task { @MainActor [weak self] in self?.resume() }
-                }
-                watcher.cancel()
-            }
-
-            private func resume() {
-                guard !done else { return }
-                done = true
-                continuation?.resume()
-                continuation = nil
-            }
-        }
-
         @MainActor
         final class WaiterBox {
             let id = UUID()
@@ -6333,6 +6397,8 @@ final class ConversationModel: Identifiable {
         deliveryWatch?.cancel()
         turnTask?.cancel()
         loadTask?.cancel()
+        loadEarlierTask?.cancel()
+        loadEarlierTask = nil
         fetchToken = nil
         remainingBackgroundSyncAttempts = nil
         backgroundSyncChainID = nil
@@ -6483,21 +6549,30 @@ extension ConversationModel {
                     guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
                     LoadTrace.mark(stableKey, "resolved \(stored ?? "nil")")
                     var reachedHeld = true
+                    var committedTranscriptID: String?
                     if let stored {
                         let keptForSession = (kept?.sessionID == nil || kept?.sessionID == stored) ? kept?.messages : nil
                         let page = try await fetchLatest(stored, holding: keptForSession)
                         if await shown { fetchGeneration += 1 }
                         let transcript = try await latest(page, overKept: kept, id: stored)
                         reachedHeld = transcript.reachedHeld
+                        committedTranscriptID = transcript.sessionID
                         LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
+                        let isStillCanonical: () -> Bool = {
+                            guard BotChatColdStart.isActiveLoad(token: token, currentToken: self.fetchToken, isCancelled: Task.isCancelled, isTornDown: self.isTornDown) else {
+                                return false
+                            }
+                            let currentCanonical = roster.bot(named: botName)?.canonicalSession?.resolvedID
+                            return BotChatColdStart.matchesCanonical(
+                                resolvedSessionID: stored,
+                                transcriptSessionID: transcript.sessionID,
+                                currentCanonicalID: currentCanonical
+                            )
+                        }
                         guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
-                        let currentCanonical = roster.bot(named: botName)?.canonicalSession?.resolvedID
-                        if !BotChatColdStart.matchesCanonical(
-                            resolvedSessionID: stored,
-                            transcriptSessionID: transcript.sessionID,
-                            currentCanonicalID: currentCanonical
-                        ) {
-                            LoadTrace.mark(stableKey, "canonical moved from \(stored) to \(currentCanonical ?? "nil") mid-load; discarding")
+                        if !isStillCanonical() {
+                            let movedTo = roster.bot(named: botName)?.canonicalSession?.resolvedID
+                            LoadTrace.mark(stableKey, "canonical moved from \(stored) to \(movedTo ?? "nil") mid-load; discarding")
                             if attaching {
                                 reload(attaching: true)
                             } else {
@@ -6509,16 +6584,33 @@ extension ConversationModel {
                             }
                             return
                         }
-                        let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
-                        if sessionID != targetSessionID {
-                            sessionID = targetSessionID
-                            runtimeSessionID = nil
-                        }
                         guard !isWorking, !isFinishing else {
                             await showHistoryUnderTurn(transcript)
                             return
                         }
-                        await applyLoaded(transcript, startedAt: fetchGeneration)
+                        let applied = await applyLoaded(transcript, startedAt: fetchGeneration, canCommit: isStillCanonical)
+                        guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
+                        if !isStillCanonical() {
+                            let movedTo = roster.bot(named: botName)?.canonicalSession?.resolvedID
+                            LoadTrace.mark(stableKey, "canonical moved from \(stored) to \(movedTo ?? "nil") during prepare; discarding")
+                            if attaching {
+                                reload(attaching: true)
+                            } else {
+                                let remaining = maxAttempts - (attempt + 1)
+                                if remaining > 0 {
+                                    remainingBackgroundSyncAttempts = remaining
+                                    reload(attaching: false)
+                                }
+                            }
+                            return
+                        }
+                        if applied {
+                            let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
+                            if sessionID != targetSessionID {
+                                sessionID = targetSessionID
+                                runtimeSessionID = nil
+                            }
+                        }
                         LoadTrace.mark(stableKey, "applied \(items.count) items")
                     } else if let movedTo = roster.bot(named: botName)?.canonicalSession?.resolvedID {
                         LoadTrace.mark(stableKey, "canonical appeared (\(movedTo)) mid-load; reloading")
@@ -6536,14 +6628,29 @@ extension ConversationModel {
                     _ = await shown
                     guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
                     let bot = roster.bot(named: botName)
+                    if let stored,
+                       !BotChatColdStart.matchesCanonical(
+                           resolvedSessionID: stored,
+                           transcriptSessionID: committedTranscriptID ?? stored,
+                           currentCanonicalID: bot?.canonicalSession?.resolvedID
+                       ) {
+                        if attaching {
+                            reload(attaching: true)
+                        } else {
+                            let remaining = maxAttempts - (attempt + 1)
+                            if remaining > 0 {
+                                remainingBackgroundSyncAttempts = remaining
+                                reload(attaching: false)
+                            }
+                        }
+                        return
+                    }
                     seenActivity = bot?.activitySession?.lastActive
                     seenChat = bot?.canonicalSession.map(BotChatMark.init)
                     loadState = .loaded
-                    if stored != nil, reachedHeld {
+                    if stored != nil {
                         settleOutbox()
-                        needsReconcile = false
-                    } else if stored != nil {
-                        needsReconcile = true
+                        needsReconcile = !reachedHeld || !keptFromBefore.isEmpty
                     } else {
                         needsReconcile = false
                     }
@@ -6551,6 +6658,15 @@ extension ConversationModel {
                     settleLostTurn()
                     settleUncertainTurn()
                     if attaching, sessionID != nil, runtimeSessionID == nil, roster.isConnected {
+                        if let stored,
+                           !BotChatColdStart.matchesCanonical(
+                               resolvedSessionID: stored,
+                               transcriptSessionID: committedTranscriptID ?? stored,
+                               currentCanonicalID: roster.bot(named: botName)?.canonicalSession?.resolvedID
+                           ) {
+                            reload(attaching: true)
+                            return
+                        }
                         _ = await attachGatewayChat()
                         LoadTrace.mark(stableKey, "attached")
                     }
@@ -9319,6 +9435,11 @@ extension ConversationModel {
             isTornDown: isTornDown
         ) {
             reload()
+            return
+        }
+        if loadState == .loading, isFetching,
+           bot.canonicalSession?.resolvedID != previous?.canonicalSession?.resolvedID {
+            fetchAgain = true
             return
         }
         guard loadState == .loaded else { return }

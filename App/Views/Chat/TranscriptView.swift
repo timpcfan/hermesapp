@@ -1038,13 +1038,26 @@ struct TranscriptView: View {
         }
         guard !Task.isCancelled else { return }
         // The result's own message, from earlier pages if it takes them; only then a looser match.
-        // If cached rows rendered before `sessionID` resolved (e.g. cold-start Bot Chat) or an
-        // earlier page is already in flight, wait cleanly without busy-looping or burning the
-        // 5-page search budget.
+        // If cached rows rendered while the initial network fetch is still in flight (even when
+        // the old cache has `hasEarlierMessages == false`, or while `sessionID` is still resolving),
+        // wait cleanly for the active fetch without busy-polling or a fixed 6-second timeout.
         var target = focus.match(in: conversation.rows)
+        var fetchHops = 0
+        while target == nil, conversation.isFetchingTranscript, fetchHops < 4, !Task.isCancelled {
+            await conversation.waitForCurrentFetch()
+            fetchHops += 1
+            guard !Task.isCancelled else { return }
+            target = focus.match(in: conversation.rows)
+        }
         var pages = 0
         var readinessWaits = 0
         while target == nil, conversation.hasEarlierMessages, pages < 5, !Task.isCancelled {
+            if conversation.isFetchingTranscript {
+                await conversation.waitForCurrentFetch()
+                guard !Task.isCancelled else { return }
+                target = focus.match(in: conversation.rows)
+                continue
+            }
             if conversation.sessionID == nil || conversation.isLoadingEarlier {
                 guard readinessWaits < 300 else { break }
                 readinessWaits += 1

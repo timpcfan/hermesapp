@@ -1594,6 +1594,7 @@ struct AppBehaviorProbeTests {
 
         let refresh = try AppProbe.declaration(in: rosterSource, signature: "func refresh() async")
         let apply = try AppProbe.declaration(in: rosterSource, signature: "private func apply(_ fresh: [BotProfile], fromGateway: Bool = true)")
+        let loadWaiter = try AppProbe.declaration(in: modelSource, signature: "private final class LoadWaiter")
         let readForSync = try AppProbe.declaration(in: modelSource, signature: "func readForSync() async")
         let reloadBotChat = try AppProbe.declaration(in: modelSource, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
         let botRosterChanged = try AppProbe.declaration(in: modelSource, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
@@ -1732,7 +1733,11 @@ struct AppBehaviorProbeTests {
             }
             func latest(_ p: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { p }
             func showHistoryUnderTurn(_ t: SessionTranscript) async {}
-            func applyLoaded(_ t: SessionTranscript, startedAt: Int) async { items = t.messages }
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
+                guard canCommit?() ?? true else { return false }
+                items = t.messages
+                return true
+            }
             func settleOutbox() {}
             func settleLostTurn() {}
             func settleUncertainTurn() {}
@@ -1740,7 +1745,9 @@ struct AppBehaviorProbeTests {
             func drainQueueIfIdle(afterLoad: Bool) { drainCalls += 1 }
             func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool { false }
             func isQuietlyRetryable(_ error: any Error) -> Bool { false }
+            var keptFromBefore: [String] = []
 
+            \#(loadWaiter)
             \#(readForSync)
             \#(reloadBotChat.replacingOccurrences(of: "fileprivate ", with: ""))
             \#(botRosterChanged)
@@ -1838,6 +1845,7 @@ struct AppBehaviorProbeTests {
         let transcriptView = try AppProbe.source("App/Views/Chat/TranscriptView.swift")
         let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
         let sessionBranch = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/SessionBranch.swift")
+        let submitCheck = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/SubmitCheck.swift")
         let coldStart = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
 
         let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
@@ -1852,7 +1860,8 @@ struct AppBehaviorProbeTests {
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
         let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
         let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
-        let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async")
+        let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
+        let botRosterChanged = try AppProbe.declaration(in: model, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
         let settleOutbox = try AppProbe.declaration(in: model, signature: "private func settleOutbox()")
         let showEarlier = try AppProbe.declaration(in: transcriptView, signature: "private func showEarlier()")
 
@@ -1862,6 +1871,10 @@ struct AppBehaviorProbeTests {
         #expect(showEarlier.contains("let progressed = await conversation.loadEarlier()"))
         #expect(showEarlier.contains("if progressed { showEarlier() }"))
         #expect(showEarlier.contains("if progressed { showEarlierIfNearTop() }"))
+        let cancelAllSrc = try AppProbe.declaration(in: model, signature: "func cancelAll()")
+        #expect(cancelAllSrc.contains("loadEarlierTask?.cancel()"))
+        let fetchPageSrc = try AppProbe.declaration(in: model, signature: "private func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript")
+        #expect(fetchPageSrc.contains("guard !isTornDown, !Task.isCancelled else { throw CancellationError() }"))
 
         let program = #"""
         import Foundation
@@ -1930,11 +1943,7 @@ struct AppBehaviorProbeTests {
             var note: Note? = nil
         }
         struct KeptOutboxItem { var message: QueuedFollowUp; var sentAt: Date; var knownNewestID: Int? }
-        enum SubmitCheck {
-            static func arrived(_ text: String, sentAt: Date, knownNewestID: Int?, in rows: [SessionMessage]) -> Bool {
-                rows.contains { $0.role == "user" && $0.content.text == text && ($0.id ?? 0) > (knownNewestID ?? -1) }
-            }
-        }
+        \#(submitCheck.replacingOccurrences(of: "import Foundation", with: ""))
         struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil }
         struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil; var activitySession: BotSession? = nil }
         struct BotChatMark: Equatable { init(_ s: BotSession) {} }
@@ -1952,7 +1961,8 @@ struct AppBehaviorProbeTests {
             }
         }
 
-        final class Probe: @unchecked Sendable {
+        @MainActor
+        final class Probe {
             private struct FoldedPage {
                 var messages: [SessionMessage]
                 var hasEarlier: Bool
@@ -1989,6 +1999,7 @@ struct AppBehaviorProbeTests {
             var quietRetries = 0
             var quietRetry: Task<Void, Never>? = nil
             var loadTask: Task<Void, Never>? = nil
+            var loadEarlierTask: Task<Bool, Never>? = nil
             var fetchToken: UUID? = nil
             var fetchIsAttaching = true
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
@@ -2007,6 +2018,8 @@ struct AppBehaviorProbeTests {
             var saveCacheCalls = 0
             var rebuildCalls = 0
             var settleOutboxCalls = 0
+            var attachCalls = 0
+            var attachedSessionIDs: [String?] = []
             var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
             nonisolated(unsafe) static var onPrepare: (([SessionMessage]) async -> [String])? = nil
 
@@ -2032,7 +2045,7 @@ struct AppBehaviorProbeTests {
             func send() {}
             func settleLostTurn() {}
             func settleUncertainTurn() {}
-            func attachGatewayChat() async -> Bool? { nil }
+            func attachGatewayChat() async -> Bool? { attachCalls += 1; attachedSessionIDs.append(sessionID); return true }
             func askUnheardRun() async {}
             func drainQueueIfIdle(afterLoad: Bool) {}
             func animateRows(_ body: () -> Void) { body() }
@@ -2052,11 +2065,12 @@ struct AppBehaviorProbeTests {
             \#(merge)
             \#(applyLoaded)
             \#(settleOutbox)
+            \#(botRosterChanged)
 
             func invokeLoadAllEarlier() async -> Bool { await loadAllEarlier() }
             func invokeFetchLatest(_ id: String) async throws -> SessionTranscript { try await fetchLatest(id) }
             func invokeApplyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async {
-                await applyLoaded(transcript, startedAt: fetchGeneration)
+                _ = await applyLoaded(transcript, startedAt: fetchGeneration)
             }
         }
 
@@ -2089,7 +2103,7 @@ struct AppBehaviorProbeTests {
             }
         }
 
-        Task {
+        Task { @MainActor in
             // 1. P1-1: Real ConversationModel.loadEarlier() + loadAllEarlier() on [153,154,155,4]
             // where independent rows 3 (compacted to 155) and 4 share identical role/time/text.
             // Must preserve all 3 rows above 4 with unique IDs, exact order, and legacy count 3.
@@ -2342,7 +2356,8 @@ struct AppBehaviorProbeTests {
                 p.sessionID = "s1"
                 p.rawMessages = (251...400).map { row($0, "m\($0)") }
                 p.items = p.rawMessages.map(\.content.text)
-                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: Date(), knownNewestID: 400)]
+                let row401Time = Date(timeIntervalSince1970: 1_790_000_401)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: row401Time, knownNewestID: 400)]
                 var serverCount = 625
                 var calls = 0
                 p.onFetchPage = { id, limit, offset in
@@ -2372,7 +2387,7 @@ struct AppBehaviorProbeTests {
                 p2.sessionID = "s1"
                 p2.rawMessages = (1...150).map { row($0, "m\($0)") }
                 p2.items = p2.rawMessages.map(\.content.text)
-                p2.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: Date(), knownNewestID: 150)]
+                p2.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: row401Time, knownNewestID: 150)]
                 p2.onFetchPage = { id, limit, offset in
                     let end = max(0, 3000 - offset)
                     let start = max(1, end - limit + 1)
@@ -2384,6 +2399,105 @@ struct AppBehaviorProbeTests {
                 precondition(p2.loadState == .loaded && p2.rawMessages.last?.id == 3000, "B2 (static 3000, bot=\(isBot)): did not show newest rows")
                 precondition(p2.needsReconcile, "B2 (static 3000, bot=\(isBot)): cleared needsReconcile despite unread gap")
                 precondition(p2.keptFromBefore.count == 1 && p2.queue.isEmpty, "B2 (static 3000, bot=\(isBot)): falsely settled outbox against unread gap!")
+
+                // R4 Finding 3: A SECOND reload only needs 24 rows to match 977...3000, so
+                // reachedHeld becomes true, yet row 401 is STILL behind the unread gap (977 > 151)!
+                // Must NOT re-queue row 401 or drop keptFromBefore!
+                p2.reload(attaching: true)
+                await p2.loadTask?.value
+                precondition(p2.keptFromBefore.count == 1 && p2.queue.isEmpty,
+                             "R4 Finding 3 (second reload, bot=\(isBot)): falsely settled/re-queued row 401 across unread gap! queue=\(p2.queue.count)")
+                precondition(p2.needsReconcile,
+                             "R4 Finding 3 (second reload, bot=\(isBot)): cleared needsReconcile while outbox still behind unread gap")
+
+                // Once user scrolls up far enough to load row 401, loadEarlier() settles outbox as ARRIVED!
+                while p2.hasEarlierMessages && !p2.rawMessages.contains(where: { $0.id == 401 }) {
+                    let progressed = await p2.loadEarlier()
+                    if !progressed { break }
+                }
+                precondition(p2.rawMessages.contains { $0.id == 401 }, "R4 Finding 3: could not scroll up to row 401")
+                precondition(p2.keptFromBefore.isEmpty && p2.queue.isEmpty,
+                             "R4 Finding 3: scrolling up past row 401 did not settle it as arrived!")
+            }
+
+            // 9. R4 Finding 4: Cold start (no cache) resolves session A, passes pre-apply canonical
+            // check, then suspends inside real `applyLoaded`'s `Self.prepare(...)`. While suspended,
+            // roster updates canonical A -> B and fires `botRosterChanged`. When `prepare` resumes,
+            // A MUST NOT be committed, B MUST NOT be recorded as `seenChat` with A's rows, A MUST
+            // NOT be attached, and B MUST load cleanly instead.
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                let botA = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A", lastActive: Date()))
+                let botB = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B", lastActive: Date().addingTimeInterval(5)))
+                roster.bots["alpha"] = botA
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = nil
+                p.rawMessages = []
+                p.items = []
+                p.loadState = .idle
+                let prepareGate = SyncGate()
+                var prepareCalls = 0
+                Probe.onPrepare = { msgs in
+                    prepareCalls += 1
+                    if prepareCalls == 1 {
+                        await prepareGate.enterAndSuspend()
+                    }
+                    return msgs.map(\.content.text)
+                }
+                p.onFetchPage = { id, _, _ in
+                    if id == "sess-A" {
+                        return SessionTranscript(sessionID: "sess-A", messages: [row(1, "stale-A")], hasEarlier: false)
+                    }
+                    return SessionTranscript(sessionID: "sess-B", messages: [row(10, "fresh-B")], hasEarlier: false)
+                }
+                p.reload(attaching: true)
+                await prepareGate.waitUntilEntered()
+                // Canonical moves A -> B while applyLoaded is suspended inside Self.prepare!
+                roster.bots["alpha"] = botB
+                p.botRosterChanged(botB, previous: botA)
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+                precondition(p.sessionID == "sess-B", "R4 Finding 4: committed stale sess-A after prepare (\(String(describing: p.sessionID)))")
+                precondition(p.items == ["fresh-B"], "R4 Finding 4: displayed stale sess-A rows (\(p.items))")
+                precondition(!p.attachedSessionIDs.contains("sess-A"), "R4 Finding 4: attached stale sess-A (\(p.attachedSessionIDs))")
+                precondition(p.attachedSessionIDs == ["sess-B"], "R4 Finding 4: did not attach sess-B (\(p.attachedSessionIDs))")
+            }
+
+            // 10. R4 Finding 6: Multi-page `loadEarlier()` suspended in Fetch #1; `isTornDown` /
+            // teardown fires while Fetch #1 is in flight; Fetch #1 returns late without crossing
+            // anchor (`hasEarlier == true`, empty prefix). Must NOT issue Fetch #2!
+            do {
+                let p = Probe()
+                p.sessionID = "s-td"
+                p.rawMessages = (4...153).map { row($0, "m\($0)") }
+                p.items = p.rawMessages.map(\.content.text)
+                p.hasEarlierMessages = true
+                let fetchGate = SyncGate()
+                var fetchCalls = 0
+                p.onFetchPage = { id, _, offset in
+                    fetchCalls += 1
+                    if fetchCalls == 1 {
+                        await fetchGate.enterAndSuspend()
+                        // Return page ending at anchor 4 -> rows = [], hasEarlier = true -> would trigger Fetch #2!
+                        return SessionTranscript(sessionID: id, messages: (4...203).map { row($0, "m\($0)") }, hasEarlier: true)
+                    }
+                    return SessionTranscript(sessionID: id, messages: [row(353, "m1"), row(354, "m2"), row(355, "m3")], hasEarlier: false)
+                }
+                let task = Task { await p.loadEarlier() }
+                await fetchGate.waitUntilEntered()
+                // Simulate teardown (cancelAll) while Fetch #1 is in flight — WITHOUT cancelling `task`
+                // directly, matching TranscriptView's untracked Task { await conversation.loadEarlier() }!
+                p.isTornDown = true
+                await fetchGate.resumeSuspended()
+                let progressed = await task.value
+                precondition(!progressed, "R4 Finding 6: torn-down loadEarlier reported progress")
+                precondition(fetchCalls == 1, "R4 Finding 6: multi-page loadEarlier fired Fetch #\(fetchCalls) after tearDown!")
+                precondition(p.rebuildCalls == 0 && p.saveCacheCalls == 0, "R4 Finding 6: mutated state after tearDown")
             }
 
             print("r2 paging+fetchLatest probe passed")
@@ -2759,6 +2873,7 @@ struct AppBehaviorProbeTests {
         let modelSource = try AppProbe.source("App/Model/ConversationModel.swift")
         let coldStartSource = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
 
+        let loadWaiter = try AppProbe.declaration(in: modelSource, signature: "private final class LoadWaiter")
         let readForSync = try AppProbe.declaration(in: modelSource, signature: "func readForSync() async")
         let reload = try AppProbe.declaration(in: modelSource, signature: "func reload(attaching: Bool)")
         let reloadBotChat = try AppProbe.declaration(in: modelSource, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
@@ -2886,7 +3001,11 @@ struct AppBehaviorProbeTests {
             }
             func latest(_ page: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { page }
             func showHistoryUnderTurn(_ t: SessionTranscript) async {}
-            func applyLoaded(_ t: SessionTranscript, startedAt: Int) async { items = t.messages }
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
+                guard canCommit?() ?? true else { return false }
+                items = t.messages
+                return true
+            }
             func settleOutbox() {}
             func settleLostTurn() {}
             func settleUncertainTurn() {}
@@ -2894,10 +3013,12 @@ struct AppBehaviorProbeTests {
             func askUnheardRun() async {}
             func drainQueueIfIdle(afterLoad: Bool) { drainCalls += 1 }
             func send() { sendCalls += 1 }
+            var keptFromBefore: [String] = []
             private func isQuietlyRetryable(_ error: any Error) -> Bool {
                 BackendClient.isSlowAnswer(error) || error is SessionTranscript.CatchUpIncomplete
             }
 
+            \#(loadWaiter)
             \#(readForSync)
             \#(reload)
             \#(reloadBotChat)
@@ -3310,6 +3431,8 @@ struct AppBehaviorProbeTests {
 
         let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
         let landOnSearchMatch = try AppProbe.declaration(in: transcriptView, signature: "private func landOnSearchMatch() async")
+        let loadWaiter = try AppProbe.declaration(in: model, signature: "private final class LoadWaiter")
+        let waitForCurrentFetch = try AppProbe.declaration(in: model, signature: "func waitForCurrentFetch() async")
         let loadEarlier = try AppProbe.declaration(in: model, signature: "func loadEarlier() async -> Bool")
         let startsWhere = try AppProbe.declaration(in: model, signature: "private func startsWhere(_ rows: [SessionMessage]) -> Bool")
 
@@ -3369,6 +3492,10 @@ struct AppBehaviorProbeTests {
             var items: [TranscriptItem] = []
             var rows: [TranscriptItem] { items }
             var searchFocus: SearchFocus? = nil
+            var loadTask: Task<Void, Never>? = nil
+            var loadEarlierTask: Task<Bool, Never>? = nil
+            var fetchToken: UUID? = nil
+            var isFetchingTranscript: Bool { fetchToken != nil || loadTask != nil }
             var fetchCalls = 0
             var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
 
@@ -3384,8 +3511,11 @@ struct AppBehaviorProbeTests {
                 rawMessages = messages
                 items = built ?? messages.map { TranscriptItem(id: "m\($0.id ?? 0)", text: $0.content.text) }
             }
+            func settleOutbox() {}
             func saveCache() {}
 
+            \#(loadWaiter)
+            \#(waitForCurrentFetch)
             \#(loadEarlier)
             \#(startsWhere)
         }
@@ -3504,6 +3634,62 @@ struct AppBehaviorProbeTests {
                 await view.invokeLandOnSearchMatch()
                 precondition(conv.fetchCalls == 2, "R3-2 non-progress: hammered repeated failing loads (fetchCalls=\(conv.fetchCalls))")
                 precondition(conv.hasEarlierMessages, "R3-2 non-progress: cleared hasEarlierMessages")
+            }
+
+            // 5. R4 Finding 5: Complete old cache (`hasEarlierMessages == false`) displays first
+            // (`loadState == .loaded`) while initial network fetch is STILL in flight. New search
+            // match arrives from server after 80ms -> search MUST wait for the initial fetch
+            // instead of skipping the loop and clearing searchFocus!
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (1...50).map { row($0, "old-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = "sess-complete-cache"
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = false // complete old cache!
+                conv.searchFocus = SearchFocus(needle: "BRAND-NEW-51")
+                let view = ViewProbe(conv)
+                let networkFetch = Task { @MainActor in
+                    defer { conv.loadTask = nil }
+                    try? await Task.sleep(for: .milliseconds(80))
+                    let updated = conv.rawMessages + [row(51, "BRAND-NEW-51 arrived from server")]
+                    conv.rebuild(from: updated)
+                }
+                conv.loadTask = networkFetch
+                await view.invokeLandOnSearchMatch()
+                precondition(view.landedOn?.id == "m51",
+                             "R4 Finding 5: complete old cache missed newly arrived search match! landed=\(String(describing: view.landedOn))")
+                precondition(conv.searchFocus == nil, "R4 Finding 5: searchFocus not cleared after landing")
+            }
+
+            // 6. R4 Finding 5 cancel: cancelling search while waiting on a slow initial network fetch
+            // exits promptly WITHOUT cancelling the conversation's network fetch itself!
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (1...50).map { row($0, "old-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = "sess-slow-cancel"
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = false
+                let focus = SearchFocus(needle: "SLOW-51")
+                conv.searchFocus = focus
+                let view = ViewProbe(conv)
+                var networkCompleted = false
+                let slowFetch = Task { @MainActor in
+                    defer { conv.loadTask = nil }
+                    try? await Task.sleep(for: .milliseconds(120))
+                    networkCompleted = !Task.isCancelled
+                }
+                conv.loadTask = slowFetch
+                let searchTask = Task { @MainActor in await view.invokeLandOnSearchMatch() }
+                try? await Task.sleep(for: .milliseconds(30))
+                let cancelAt = Date()
+                searchTask.cancel()
+                await searchTask.value
+                precondition(Date().timeIntervalSince(cancelAt) < 0.08, "R4 Finding 5 cancel: did not exit promptly")
+                precondition(conv.searchFocus?.id == focus.id, "R4 Finding 5 cancel: cleared searchFocus on cancel")
+                await slowFetch.value
+                precondition(networkCompleted, "R4 Finding 5 cancel: cancelling search killed the underlying network fetch!")
             }
 
             print("r3-2 search focus probe passed")
