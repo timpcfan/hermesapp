@@ -3088,10 +3088,14 @@ final class ConversationModel: Identifiable {
     /// Closes an active queued-message edit before a slash command runs: returns the queued item
     /// to its original position and restores any stashed draft so commands from the `/` menu,
     /// option picks, or Send behave identically and never drop the queued item or stashed draft.
-    /// Commands that only prefill the composer (missing argument for `/model`, `/reasoning`,
+    /// Commands that prefill the composer (`/undo`, or missing argument for `/model`, `/reasoning`,
     /// `/title`) are blocked while editing so they cannot overwrite the edit or stashed draft.
     private func finishQueuedEditForCommand(prefillsComposer: Bool) -> Bool {
         guard let editing = editingQueued else {
+            if self.editing != nil, prefillsComposer {
+                addReceipt(String(localized: "Finish or cancel editing before running a command."), symbol: "info.circle")
+                return false
+            }
             draftCommand = nil
             draft = ""
             return true
@@ -3115,8 +3119,18 @@ final class ConversationModel: Identifiable {
         let name = SlashCommands.canonical(rawName)
         let argument = rawArgument?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasArgument = !(argument ?? "").isEmpty
-        let prefillsComposer = !hasArgument && ["model", "reasoning", "title"].contains(name)
+        let prefillsComposer = name == "undo" || (!hasArgument && ["model", "reasoning", "title"].contains(name))
         guard finishQueuedEditForCommand(prefillsComposer: prefillsComposer) else { return }
+        dispatchCommand(name, argument: argument, fromComposer: true)
+    }
+
+    /// Executes an already-validated command. Late async `alias` directives and approval-denial
+    /// notes pass `fromComposer: false` so they never clear a restored or newly typed draft or
+    /// tear down an active edit.
+    private func dispatchCommand(_ rawName: String, argument rawArgument: String?, fromComposer: Bool) {
+        let name = SlashCommands.canonical(rawName)
+        let argument = rawArgument?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasArgument = !(argument ?? "").isEmpty
         switch name {
         case "new":
             if isBotChat {
@@ -3151,7 +3165,10 @@ final class ConversationModel: Identifiable {
             runInBackground(argument!)
             return
         case "model":
-            guard hasArgument else { draft = "/model "; return }
+            guard hasArgument else {
+                if fromComposer || (composerDraft.isEmpty && editingQueued == nil && editing == nil) { draft = "/model " }
+                return
+            }
             if let selection = modelSelection(for: argument!) {
                 pickModel(selection)
                 appendLocal(.command(CommandEntry(name: name, argument: argument, outcome: .note(String(localized: "Model changed to \(ModelNames.display(selection.model))")))))
@@ -3160,7 +3177,10 @@ final class ConversationModel: Identifiable {
             }
             return
         case "reasoning":
-            guard hasArgument else { draft = "/reasoning "; return }
+            guard hasArgument else {
+                if fromComposer || (composerDraft.isEmpty && editingQueued == nil && editing == nil) { draft = "/reasoning " }
+                return
+            }
             let wanted = argument!.lowercased()
             if let level = ReasoningEffort(rawValue: wanted) ?? ReasoningEffort.allCases.first(where: { ReasoningNames.title(for: $0).lowercased() == wanted }) ?? (wanted == "off" ? .off : nil) {
                 pickEffort(level)
@@ -3171,7 +3191,10 @@ final class ConversationModel: Identifiable {
             }
             return
         case "title" where !isBotChat:
-            guard hasArgument else { draft = "/title "; return }
+            guard hasArgument else {
+                if fromComposer || (composerDraft.isEmpty && editingQueued == nil && editing == nil) { draft = "/title " }
+                return
+            }
             let entry = CommandEntry(name: name, argument: argument, outcome: .running(nil))
             appendLocal(.command(entry))
             Task {
@@ -3220,8 +3243,10 @@ final class ConversationModel: Identifiable {
         let commandLine = entry.argument.map { "\(entry.name) \($0)" } ?? entry.name
         do {
             let runtime = try await ensureRuntime()
+            guard !isTornDown, !Task.isCancelled else { return }
             do {
                 let result = try await roster.request("slash.exec", ["session_id": .string(runtime), "command": .string(commandLine)], timeout: .seconds(120))
+                guard !isTornDown, !Task.isCancelled else { return }
                 // Hermes reroutes some commands (goal, plan, queue, steer, retry, undo, compress,
                 // skills, bundles) to command.dispatch itself and answers with its directive.
                 if result["type"]?.stringValue != nil {
@@ -3233,11 +3258,14 @@ final class ConversationModel: Identifiable {
             } catch is GatewayRPCError {
                 // Older gateways refuse those with an error instead: ask command.dispatch.
             }
+            guard !isTornDown, !Task.isCancelled else { return }
             var params: [String: JSONValue] = ["name": .string(entry.name), "arg": .string(entry.argument ?? ""), "session_id": .string(runtime)]
             if let gatewayProfile { params["profile"] = .string(gatewayProfile) }
             let directive = try await roster.request("command.dispatch", params, timeout: .seconds(120))
+            guard !isTornDown, !Task.isCancelled else { return }
             apply(directive: directive, to: entry, commandLine: commandLine)
         } catch {
+            guard !isTornDown, !Task.isCancelled else { return }
             updateCommand(entry.id) { $0.outcome = .failed((error as? GatewayRPCError)?.message ?? HermesError.botMode(error).errorDescription ?? "") }
         }
     }
@@ -3249,7 +3277,7 @@ final class ConversationModel: Identifiable {
         case "alias":
             removeLocal(entry.id)
             if let target = directive["target"]?.stringValue, let parsed = SlashCommands.parse(target.hasPrefix("/") ? target : "/" + target) {
-                runCommand(parsed.name, argument: parsed.argument ?? entry.argument)
+                dispatchCommand(parsed.name, argument: parsed.argument ?? entry.argument, fromComposer: false)
             }
         case "send", "skill":
             removeLocal(entry.id)
@@ -3264,8 +3292,17 @@ final class ConversationModel: Identifiable {
                 start(text: typed, images: [], files: [], prompt: message)
             }
         case "prefill":
-            removeLocal(entry.id)
-            draft = directive["message"]?.stringValue ?? ""
+            let message = directive["message"]?.stringValue ?? ""
+            if message.isEmpty {
+                removeLocal(entry.id)
+            } else if composerDraft.isEmpty, editingQueued == nil, editing == nil {
+                removeLocal(entry.id)
+                draft = message
+            } else {
+                // Composer is occupied (restored draft, newly typed draft, pure non-text draft,
+                // or active edit): never overwrite it. Keep the returned text on the command card.
+                finishCommand(entry, output: message, warning: nil)
+            }
         default:
             finishCommand(entry, output: directive["output"]?.stringValue ?? directive["notice"]?.stringValue, warning: nil)
         }
@@ -7645,7 +7682,7 @@ extension ConversationModel {
         respond(to: approval, with: .deny)
         let text = note.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        runCommand("steer", argument: text)
+        dispatchCommand("steer", argument: text, fromComposer: false)
     }
 
     /// Every approval waiting, the card's first.

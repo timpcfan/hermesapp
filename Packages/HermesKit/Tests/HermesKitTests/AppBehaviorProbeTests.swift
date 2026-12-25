@@ -2320,6 +2320,357 @@ struct AppBehaviorProbeTests {
         let output = try AppProbe.run(program)
         #expect(output.contains("r2 paging+fetchLatest probe passed"))
     }
+
+    /// P2-1: Runs the real `ConversationModel` command-entry and async directive methods
+    /// (`runCommand`, `executeOnGateway`, `apply(directive:to:commandLine:)`, `finishCommand`,
+    /// `finishQueuedEditForCommand`, `editQueued`, `restoreStashedDraft`, `composerDraft`) to
+    /// prove `/undo` during queued edit is blocked cleanly, late `prefill` and `alias` responses
+    /// never overwrite restored/typed/non-text drafts or active edits, and normal commands work.
+    @Test func realCommandDirectivesProtectRestoredAndTypedDrafts() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let composerDraftSource = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Composer/ComposerDraft.swift")
+        let editQueued = try AppProbe.declaration(in: model, signature: "func editQueued(_ item: QueuedFollowUp)")
+        let cancelEditingQueued = try AppProbe.declaration(in: model, signature: "func cancelEditingQueued()")
+        let restoreStashedDraft = try AppProbe.declaration(in: model, signature: "private func restoreStashedDraft()")
+        let composerDraftProp = try AppProbe.declaration(in: model, signature: "private var composerDraft: ComposerDraft<ImageAttachment, FileAttachment>")
+        let finishQueuedEditForCommand = try AppProbe.declaration(in: model, signature: "private func finishQueuedEditForCommand(prefillsComposer: Bool) -> Bool")
+        let runCommandSrc = try AppProbe.declaration(in: model, signature: "func runCommand(_ rawName: String, argument rawArgument: String?)")
+        let dispatchCommandSrc = try AppProbe.declaration(in: model, signature: "private func dispatchCommand(_ rawName: String, argument rawArgument: String?, fromComposer: Bool)")
+        let executeOnGateway = try AppProbe.declaration(in: model, signature: "private func executeOnGateway(_ entry: CommandEntry, roster: BotRoster) async")
+        let applyDirective = try AppProbe.declaration(in: model, signature: "private func apply(directive: JSONValue, to entry: CommandEntry, commandLine: String)")
+        let finishCommand = try AppProbe.declaration(in: model, signature: "private func finishCommand(_ entry: CommandEntry, output: String?, warning: String?)")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+
+        public struct MessageReference: Equatable, Sendable {
+            public enum Kind: Equatable, Sendable { case bot, file }
+            public var kind: Kind; public var value: String; public var location: Int
+        }
+        public enum MessageParts {
+            public static func valid(_ refs: [MessageReference], in text: String) -> [MessageReference] { refs }
+            public struct Container: Equatable {
+                public var references: [MessageReference] = []
+                public var hasStructure: Bool { !references.isEmpty }
+            }
+        }
+        public enum QuotedReply {
+            public struct Passage: Hashable, Sendable, Identifiable {
+                public let id: String; public var author: String; public var quote: String; public var comment: String; public var rowID: String
+                public init(author: String, quote: String, rowID: String, comment: String = "", id: String = UUID().uuidString) {
+                    self.id = id; self.author = author; self.quote = quote; self.rowID = rowID; self.comment = comment
+                }
+            }
+            public struct Draft: Equatable, Sendable {
+                public var passages: [Passage]
+                public init(_ passages: [Passage] = []) { self.passages = passages }
+                public var isEmpty: Bool { passages.isEmpty }
+                public mutating func removeAll() { passages = [] }
+                public func merging(_ other: Draft) -> Draft {
+                    var out = passages
+                    for p in other.passages where !out.contains(where: { $0.id == p.id && $0 == p }) { out.append(p) }
+                    return Draft(out)
+                }
+            }
+        }
+        \#(composerDraftSource.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum JSONValue: Equatable {
+            case string(String), object([String: JSONValue]), null
+            var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+            subscript(key: String) -> JSONValue? { if case .object(let d) = self { return d[key] }; return nil }
+        }
+        struct ImageAttachment: Equatable { var id: String }
+        struct FileAttachment: Equatable { var id: String }
+        struct QueuedFollowUp: Equatable {
+            var id = UUID(); var text: String; var parts: MessageParts.Container? = nil
+            var skills: [String] = []; var images: [ImageAttachment] = []; var files: [FileAttachment] = []
+        }
+        struct EditingQueued { var original: QueuedFollowUp; var index: Int }
+        struct UserEntry: Equatable { var id: String; var text: String }
+        struct QuoteEdit {}
+        struct ModelSelection { var model: String }
+        enum ModelNames { static func display(_ m: String) -> String { m } }
+        enum ReasoningEffort: String, CaseIterable { case off, low, high }
+        enum ReasoningNames { static func title(for e: ReasoningEffort) -> String { e.rawValue } }
+        enum SlashCommands {
+            static func canonical(_ raw: String) -> String { raw.lowercased() }
+            static func known(_ name: String) -> String? { ["status", "undo", "model", "reasoning", "title", "goal"].contains(name) ? name : nil }
+            static func parse(_ text: String) -> (name: String, argument: String?)? {
+                guard text.hasPrefix("/") else { return nil }
+                let body = String(text.dropFirst())
+                let parts = body.split(separator: " ", maxSplits: 1, omittingEmptySubsequences: true)
+                guard let first = parts.first else { return nil }
+                return (String(first), parts.count > 1 ? String(parts[1]) : nil)
+            }
+            static func leadingSkills(in text: String, skills: Set<String>) -> (skills: [String], body: String) { ([], text) }
+        }
+        struct SlashCatalog { var isLoaded = true; var skillNames: Set<String> = [] }
+        struct CommandEntry: Equatable {
+            enum Outcome: Equatable {
+                case running(String?), note(String), failed(String), output(String)
+            }
+            var id = UUID().uuidString
+            var name: String
+            var argument: String?
+            var outcome: Outcome
+            static func outcome(fromOutput text: String) -> Outcome { .output(text) }
+        }
+        enum TranscriptItem: Equatable { case command(CommandEntry) }
+        struct GatewayRPCError: Error { var message: String }
+        enum HermesError: Error {
+            case notFound(message: String?)
+            var errorDescription: String? { "err" }
+            static func botMode(_ e: any Error) -> HermesError { .notFound(message: "\(e)") }
+        }
+        struct SetupCenter {
+            static let needsBotModeToUpdate = "update"
+            static let needsBotModeToRestart = "restart"
+            func updateHermes() -> String? { nil }
+            func restartGateway() -> String? { nil }
+        }
+        struct WorkspaceStub {
+            var setup = SetupCenter()
+            func startNewChat(title: String?) {}
+            func session(forKey: String) -> String? { nil }
+            func rename(_ s: String, to: String) async throws {}
+        }
+        final class BotRoster: @unchecked Sendable {
+            var requests: [(String, [String: JSONValue])] = []
+            var onRequest: ((String, [String: JSONValue]) async throws -> JSONValue)?
+            func request(_ method: String, _ params: [String: JSONValue], timeout: Duration = .seconds(10)) async throws -> JSONValue {
+                requests.append((method, params))
+                if let onRequest { return try await onRequest(method, params) }
+                return .object(["output": .string("ok")])
+            }
+        }
+
+        final class Probe: @unchecked Sendable {
+            var isTornDown = false
+            var isBotChat = false
+            var isWorking = false
+            var isFinishing = false
+            var isBotTurnOpen = false
+            var usesGateway = true
+            var gatewayRoster: BotRoster? = BotRoster()
+            var gatewayProfile: String? = "default"
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var stableKey: String? = "k1"
+            var slashCatalog: SlashCatalog? = SlashCatalog()
+            var draft = ""
+            var draftReferences: [MessageReference] = []
+            var draftCommand: String? = nil
+            var replyingTo = QuotedReply.Draft()
+            var attachments: [ImageAttachment] = []
+            var files: [FileAttachment] = []
+            var skills: [String] = []
+            var queue: [QueuedFollowUp] = []
+            var editingQueued: EditingQueued? = nil
+            var editing: UserEntry? = nil
+            var quoteEdit: QuoteEdit? = nil
+            var stashedDraft: ComposerDraft<ImageAttachment, FileAttachment>? = nil
+            var attachmentSteers: [UUID: Int] = [:]
+            var goal: String? = nil
+            var commandJobs: [String: String] = [:]
+            var localCommands: [CommandEntry] = []
+            var receipts: [String] = []
+            var startedTexts: [String] = []
+            var pickedModel: String? = nil
+
+            func discardHandTypedPrompt(submissionID: String) {}
+            func openQuoted(_ text: String, localRowID: String? = nil) -> (draft: QuotedReply.Draft, message: String) { (QuotedReply.Draft(), text) }
+            func addReceipt(_ text: String, symbol: String) { receipts.append(text) }
+            func start(text: String, images: [ImageAttachment], files: [FileAttachment], skills: [String] = [], prompt: String? = nil) { startedTexts.append(text) }
+            func retryLastMessage() {}
+            func stop() {}
+            func branch() {}
+            func steer(_ text: String) {}
+            func askAside(_ text: String) {}
+            func runInBackground(_ text: String) {}
+            func modelSelection(for arg: String) -> ModelSelection? { arg == "sonnet" ? ModelSelection(model: "sonnet") : nil }
+            func pickModel(_ s: ModelSelection) { pickedModel = s.model }
+            func pickEffort(_ e: ReasoningEffort?) {}
+            func ensureRuntime() async throws -> String { "rt-1" }
+            func appendLocal(_ item: TranscriptItem) { if case .command(let c) = item { localCommands.append(c) } }
+            func removeLocal(_ id: String) { localCommands.removeAll { $0.id == id } }
+            func updateCommand(_ id: String, _ change: (inout CommandEntry) -> Void) {
+                guard let idx = localCommands.firstIndex(where: { $0.id == id }) else { return }
+                change(&localCommands[idx])
+            }
+            private static func leadingTokens(_ text: String) -> [String] { [] }
+
+            \#(editQueued)
+            \#(cancelEditingQueued)
+            \#(restoreStashedDraft)
+            \#(composerDraftProp)
+            \#(finishQueuedEditForCommand)
+            \#(runCommandSrc)
+            \#(dispatchCommandSrc)
+            \#(executeOnGateway)
+            \#(applyDirective)
+            \#(finishCommand)
+
+            func invokeApply(directive: JSONValue, to entry: CommandEntry, commandLine: String) {
+                apply(directive: directive, to: entry, commandLine: commandLine)
+            }
+            func invokeExecute(_ entry: CommandEntry, roster: BotRoster) async {
+                await executeOnGateway(entry, roster: roster)
+            }
+        }
+
+        Task {
+            // 1. /undo during active editingQueued must be rejected cleanly without losing edit or stashed draft.
+            do {
+                let p = Probe()
+                let comment1 = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "c1")
+                let comment2 = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "c2")
+                p.draft = "my draft"
+                p.attachments = [ImageAttachment(id: "img1")]
+                p.replyingTo = QuotedReply.Draft([comment1, comment2])
+                let q = QueuedFollowUp(text: "queued item")
+                p.queue = [q]
+                p.editQueued(q)
+
+                p.runCommand("undo", argument: nil)
+                precondition(p.editingQueued != nil, "P2-1: /undo tore down active editingQueued")
+                precondition(p.stashedDraft != nil, "P2-1: /undo dropped stashedDraft")
+                precondition(p.gatewayRoster?.requests.isEmpty == true, "P2-1: /undo sent gateway RPC during queued edit")
+                precondition(!p.receipts.isEmpty, "P2-1: /undo gave no user receipt")
+            }
+
+            // 2. Late /undo prefill arriving while composer holds a restored draft (text, pure command,
+            // pure image/file/skill, or multi-comments) or active edit MUST NOT overwrite composer.
+            for label in ["text", "command", "image", "file", "skill", "quotes", "editingQueued", "editing"] {
+                let p = Probe()
+                let c1 = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "c1")
+                switch label {
+                case "text": p.draft = "typed meanwhile"
+                case "command": p.draftCommand = "goal"
+                case "image": p.attachments = [ImageAttachment(id: "img1")]
+                case "file": p.files = [FileAttachment(id: "f1")]
+                case "skill": p.skills = ["deploy"]
+                case "quotes": p.replyingTo = QuotedReply.Draft([c1])
+                case "editingQueued":
+                    let q = QueuedFollowUp(text: "editing q")
+                    p.queue = [q]
+                    p.editQueued(q)
+                case "editing":
+                    p.editing = UserEntry(id: "u1", text: "editing hist")
+                    p.draft = "editing hist"
+                default: break
+                }
+                let entry = CommandEntry(name: "undo", argument: nil, outcome: .running(nil))
+                p.appendLocal(.command(entry))
+                p.invokeApply(directive: .object(["type": .string("prefill"), "message": .string("undone prompt")]), to: entry, commandLine: "undo")
+                precondition(p.draft != "undone prompt", "P2-1 prefill overwrote \(label) draft!")
+                if label == "command" { precondition(p.draftCommand == "goal" && p.draft.isEmpty, "P2-1 prefill polluted pure command draft") }
+                if label == "editingQueued" { precondition(p.editingQueued != nil && p.draft == "editing q", "P2-1 prefill clobbered editingQueued") }
+                precondition(p.localCommands.first(where: { $0.id == entry.id })?.outcome == .output("undone prompt"),
+                             "P2-1 prefill did not preserve undone text in command card for \(label)")
+            }
+
+            // 3. Late `alias` directive after queued edit restored stashedDraft (pure command + quotes)
+            // MUST NOT wipe draftCommand/draft, even when aliasing to /status, /model (argless), or /undo!
+            do {
+                let p = Probe()
+                let c1 = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "c1")
+                let c2 = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "c2")
+                p.draftCommand = "goal"
+                p.draft = "ship"
+                p.replyingTo = QuotedReply.Draft([c1, c2])
+                p.attachments = [ImageAttachment(id: "img1")]
+                let q = QueuedFollowUp(text: "queued item")
+                p.queue = [q]
+                p.editQueued(q)
+
+                // User runs custom gateway alias /u while editing queued -> returns q and restores stashedDraft.
+                p.gatewayRoster?.onRequest = { method, params in
+                    if params["command"]?.stringValue == "u" {
+                        return .object(["type": .string("alias"), "target": .string("/status")])
+                    }
+                    return .object(["output": .string("status ok")])
+                }
+                p.runCommand("u", argument: nil)
+                precondition(p.queue == [q] && p.editingQueued == nil, "P2-1 alias: queued item not returned")
+                precondition(p.draftCommand == "goal" && p.draft == "ship" && p.replyingTo.passages == [c1, c2],
+                             "P2-1 alias: stashed draft not restored")
+                // Execute the in-flight gateway command synchronously via invokeExecute for determinism.
+                let entry = p.localCommands.last!
+                await p.invokeExecute(entry, roster: p.gatewayRoster!)
+                precondition(p.draftCommand == "goal" && p.draft == "ship" && p.replyingTo.passages == [c1, c2] && p.attachments == [ImageAttachment(id: "img1")],
+                             "P2-1 alias -> /status wiped restored draftCommand/draft! cmd=\(String(describing: p.draftCommand)) draft='\(p.draft)'")
+
+                // Alias to argless /model must also NOT overwrite occupied composer!
+                let mEntry = CommandEntry(name: "m", argument: nil, outcome: .running(nil))
+                p.appendLocal(.command(mEntry))
+                p.invokeApply(directive: .object(["type": .string("alias"), "target": .string("/model")]), to: mEntry, commandLine: "m")
+                precondition(p.draftCommand == "goal" && p.draft == "ship",
+                             "P2-1 alias -> /model overwrote restored draft! draft='\(p.draft)'")
+
+                // Alias -> /undo -> late prefill over restored draft: preserves restored draft and
+                // records the undone prompt in the command card instead of overwriting composer!
+                let u2Entry = CommandEntry(name: "u2", argument: nil, outcome: .running(nil))
+                p.appendLocal(.command(u2Entry))
+                p.gatewayRoster?.onRequest = { _, params in
+                    if params["command"]?.stringValue == "undo" {
+                        return .object(["type": .string("prefill"), "message": .string("undone via alias")])
+                    }
+                    return .object(["output": .string("ok")])
+                }
+                p.invokeApply(directive: .object(["type": .string("alias"), "target": .string("/undo")]), to: u2Entry, commandLine: "u2")
+                let undoEntry = p.localCommands.last!
+                precondition(undoEntry.name == "undo", "P2-1 alias -> /undo did not dispatch undo")
+                await p.invokeExecute(undoEntry, roster: p.gatewayRoster!)
+                precondition(p.draftCommand == "goal" && p.draft == "ship" && p.replyingTo.passages == [c1, c2],
+                             "P2-1 alias -> /undo -> prefill overwrote restored draft!")
+                precondition(p.localCommands.first(where: { $0.id == undoEntry.id })?.outcome == .output("undone via alias"),
+                             "P2-1 alias -> /undo -> prefill lost returned prompt")
+            }
+
+            // 6. Late gateway response arriving after tearDown is ignored cleanly.
+            do {
+                let p = Probe()
+                let entry = CommandEntry(name: "undo", argument: nil, outcome: .running(nil))
+                p.appendLocal(.command(entry))
+                p.gatewayRoster?.onRequest = { _, _ in
+                    p.isTornDown = true
+                    return .object(["type": .string("prefill"), "message": .string("late after teardown")])
+                }
+                await p.invokeExecute(entry, roster: p.gatewayRoster!)
+                precondition(p.draft.isEmpty, "P2-1 teardown: late prefill wrote into torn-down conversation")
+            }
+
+            // 4. Normal /undo on empty composer STILL prefills draft and removes command card.
+            do {
+                let p = Probe()
+                let entry = CommandEntry(name: "undo", argument: nil, outcome: .running(nil))
+                p.appendLocal(.command(entry))
+                p.invokeApply(directive: .object(["type": .string("prefill"), "message": .string("previous prompt")]), to: entry, commandLine: "undo")
+                precondition(p.draft == "previous prompt" && p.localCommands.isEmpty,
+                             "P2-1 normal /undo failed to prefill empty composer")
+            }
+
+            // 5. Normal /model sonnet during queued edit still returns queued item and restores draft.
+            do {
+                let p = Probe()
+                p.draft = "keep me"
+                let q = QueuedFollowUp(text: "queued")
+                p.queue = [q]
+                p.editQueued(q)
+                p.runCommand("model", argument: "sonnet")
+                precondition(p.pickedModel == "sonnet" && p.queue == [q] && p.draft == "keep me" && p.editingQueued == nil,
+                             "P2-1 normal /model sonnet during queued edit regressed")
+            }
+
+            print("r2 p2-1 command directives probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r2 p2-1 command directives probe passed"))
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")
