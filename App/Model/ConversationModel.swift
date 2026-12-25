@@ -6055,8 +6055,9 @@ final class ConversationModel: Identifiable {
     private func settleOutbox() {
         guard !keptFromBefore.isEmpty else { return }
         let kept = keptFromBefore
-        var stillPending: [KeptOutboxItem] = []
-        var missing: [KeptOutboxItem] = []
+        var stillPending = kept
+        stillPending.removeAll(keepingCapacity: true)
+        var missing = stillPending
         for item in kept {
             if SubmitCheck.arrived(item.message.text, sentAt: item.sentAt, knownNewestID: item.knownNewestID, in: rawMessages) {
                 continue
