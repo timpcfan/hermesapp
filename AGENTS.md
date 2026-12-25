@@ -16,7 +16,6 @@ without a real Hermes or a paid model.
 | `project.yml` | XcodeGen spec. The `.xcodeproj` is generated: edit this, then run `xcodegen generate`. |
 | `App/` | The app. `Model/` (state and engines), `Views/` (one folder per area), `Design/` (theme, faces, shaders), `Support/`, `Resources/`. |
 | `Packages/HermesKit/` | `HermesKit` (API and socket clients, models, transcript folding, the live-turn reducer), `HermesPush` (push crypto and notices, shared with the extensions), `HermesMarkdown` (Markdown → render tree, highlighting). All tests live here. |
-| `Packages/HermesMacSupport/` | Sparkle updates, linked into Mac builds only. |
 | `Push/` | The app's push layer (`App/`), the Notification Service and Content extensions, the widget and Live Activity. |
 | `Relay/` | The push relay (Convex + Vercel). It routes sealed notices to APNs and never sees content. |
 | `Tools/mock-hermes/` | Mock gateway (`server.py`) and mock backend (`backend.py`) with scripted scenarios. |

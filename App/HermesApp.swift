@@ -1,8 +1,5 @@
 import HermesKit
 import SwiftUI
-#if os(macOS)
-import HermesMacSupport
-#endif
 
 #if os(macOS)
 private struct PilotBuild: Decodable {
@@ -31,9 +28,6 @@ struct HermesApp: App {
     @State private var model = AppModel()
     /// The app-wide phase: active while any window is.
     @Environment(\.scenePhase) private var scenePhase
-    #if os(macOS)
-    @State private var updater = Updater()
-    #endif
     #if HERMES_PUSH
     #if os(iOS)
     @UIApplicationDelegateAdaptor(PushAppDelegate.self) private var pushDelegate
@@ -158,17 +152,13 @@ struct HermesApp: App {
                         NSPasteboard.general.setString(build.details, forType: .string)
                     }
                 }
-                if updater.isAvailable {
-                    Button("Check for Updates…") { updater.checkForUpdates() }
-                        .disabled(!updater.canCheckForUpdates)
-                }
             }
             #endif
         }
 
         #if os(macOS)
         Settings {
-            MacSettingsView(updater: updater)
+            MacSettingsView()
                 .environment(model)
                 .pausesMotionWhenAway()
         }

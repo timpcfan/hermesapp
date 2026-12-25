@@ -11,7 +11,7 @@
 		005F280627119756BBB2B50E /* ProfileAvatarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E6F16D5C05409BB3A8FB3EB /* ProfileAvatarView.swift */; };
 		01B3A58812EE2E5BF9CC3845 /* drawn-blocks.js in Resources */ = {isa = PBXBuildFile; fileRef = A977979E7FFDF672D09D164C /* drawn-blocks.js */; };
 		02479417E466AEA3D884A0ED /* CodeTextView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8037ADEB48C6AD7870A4F59 /* CodeTextView.swift */; };
-		0255BA676231B67BE5885A2B /* HermesMacSupport in Frameworks */ = {isa = PBXBuildFile; productRef = 0CCEEDE69065A76C92D5F1E8 /* HermesMacSupport */; };
+		0255BA676231B67BE5885A2B /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 0EF800A31CAF7FB36EEDB794 /* WebRTC */; };
 		056E0C03632F60A159C949FA /* BoardChatNote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A80281BFE3580AB2A5C2537 /* BoardChatNote.swift */; };
 		057D71F0E966D659FD9820E2 /* MonitoringModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30405583067397F51B5A4272 /* MonitoringModel.swift */; };
 		0598875A55C228D94C09934D /* PluginProfilesView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34C884FE6D52DB3AA7608E2F /* PluginProfilesView.swift */; };
@@ -346,7 +346,6 @@
 		D7B104DB46D5B2D360EED23E /* SetupViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = F64F1CA13067D78A8E375D18 /* SetupViews.swift */; };
 		D7D72F02DE8256F23E1D558B /* SlashCatalog.swift in Sources */ = {isa = PBXBuildFile; fileRef = DE747DB99EB241BB0E0625DC /* SlashCatalog.swift */; };
 		D8C6962FD039AB25D4E10AA6 /* ClipPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = EC289A9F418A109A87A2C587 /* ClipPlayer.swift */; };
-		DA5E96BF599013B2D1B8F4E8 /* WebRTC in Frameworks */ = {isa = PBXBuildFile; productRef = 0EF800A31CAF7FB36EEDB794 /* WebRTC */; };
 		DABCE5474485C16E856D8C78 /* ServerWebController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87F5E27D8D8D2D91C3FF364A /* ServerWebController.swift */; };
 		DB6E02E7451788797E0723A6 /* BotRoster.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D7C3D8889E2F335D5966AF1 /* BotRoster.swift */; };
 		DC0B1F8A94EEAD121D450574 /* HermesMark.swift in Sources */ = {isa = PBXBuildFile; fileRef = 330FBC1003F4899C51BE0895 /* HermesMark.swift */; };
@@ -790,7 +789,6 @@
 		E5E9FE47B3778AAB2835765C /* CallViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallViews.swift; sourceTree = "<group>"; };
 		E6B3BFADA7A44AF8A1EDADB1 /* LearnedPages.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LearnedPages.swift; sourceTree = "<group>"; };
 		EA58CBFF18B5FB32D195421B /* LoadTrace.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoadTrace.swift; sourceTree = "<group>"; };
-		EA5F91A046860A0117EA19BB /* HermesMacSupport */ = {isa = PBXFileReference; lastKnownFileType = folder; name = HermesMacSupport; path = Packages/HermesMacSupport; sourceTree = SOURCE_ROOT; };
 		EA7F99B98237B03406F576C8 /* BrowserSettingsModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserSettingsModel.swift; sourceTree = "<group>"; };
 		EACA4AA1B8418DE48E92A67F /* PairingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PairingSheet.swift; sourceTree = "<group>"; };
 		EACF39E5928B0D874FC0CD68 /* PriorityGallery.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PriorityGallery.swift; sourceTree = "<group>"; };
@@ -852,8 +850,7 @@
 				0F7259542373A616BF878048 /* HermesKit in Frameworks */,
 				106F5BC24FB5A649060FFC8B /* HermesPush in Frameworks */,
 				311AB6F4A50E56160025D86F /* HermesMarkdown in Frameworks */,
-				0255BA676231B67BE5885A2B /* HermesMacSupport in Frameworks */,
-				DA5E96BF599013B2D1B8F4E8 /* WebRTC in Frameworks */,
+				0255BA676231B67BE5885A2B /* WebRTC in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1005,7 +1002,6 @@
 			isa = PBXGroup;
 			children = (
 				5AE14883E5C4F76A1654A74F /* HermesKit */,
-				EA5F91A046860A0117EA19BB /* HermesMacSupport */,
 			);
 			path = Packages;
 			sourceTree = "<group>";
@@ -1791,7 +1787,6 @@
 				16DFB2492EE20A5F0CC61E10 /* HermesKit */,
 				2F4ED1CC7C0438AA2C6FEDFE /* HermesPush */,
 				527C6D441C3EA0A14E2C4CC6 /* HermesMarkdown */,
-				0CCEEDE69065A76C92D5F1E8 /* HermesMacSupport */,
 				0EF800A31CAF7FB36EEDB794 /* WebRTC */,
 			);
 			productName = Hermes;
@@ -1907,7 +1902,6 @@
 			packageReferences = (
 				EAEF521EC10D2A0E62AFA8DB /* XCRemoteSwiftPackageReference "WebRTC" */,
 				FA4FA4FCC93624BD978C680B /* XCLocalSwiftPackageReference "Packages/HermesKit" */,
-				FB94269640B842BE7E427E88 /* XCLocalSwiftPackageReference "Packages/HermesMacSupport" */,
 			);
 			preferredProjectObjectVersion = 77;
 			projectDirPath = "";
@@ -2608,10 +2602,8 @@
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				HERMES_APPCAST_URL = "";
 				HERMES_ICLOUD_KEY_VALUE_SYNC = YES;
 				"HERMES_ICLOUD_KEY_VALUE_SYNC[sdk=macosx*]" = NO;
-				HERMES_SPARKLE_PUBLIC_KEY = "";
 				HERMES_URL_SCHEME = "hermesapp-dev";
 				INFOPLIST_FILE = App/Resources/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Hermes Dev";
@@ -2728,9 +2720,7 @@
 				ENABLE_RESOURCE_ACCESS_AUDIO_INPUT = YES;
 				ENABLE_RESOURCE_ACCESS_CAMERA = NO;
 				GENERATE_INFOPLIST_FILE = YES;
-				HERMES_APPCAST_URL = "https://github.com/vburojevic/hermes-releases/releases/latest/download/appcast.xml";
 				HERMES_ICLOUD_KEY_VALUE_SYNC = YES;
-				HERMES_SPARKLE_PUBLIC_KEY = "IUPLRKpg3gIVLpvG7a59SUTYCB6j707Jwmk9oYNlP4c=";
 				HERMES_URL_SCHEME = hermesapp;
 				INFOPLIST_FILE = App/Resources/Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = "Hermes Pilot";
@@ -2966,10 +2956,6 @@
 			isa = XCLocalSwiftPackageReference;
 			relativePath = Packages/HermesKit;
 		};
-		FB94269640B842BE7E427E88 /* XCLocalSwiftPackageReference "Packages/HermesMacSupport" */ = {
-			isa = XCLocalSwiftPackageReference;
-			relativePath = Packages/HermesMacSupport;
-		};
 /* End XCLocalSwiftPackageReference section */
 
 /* Begin XCRemoteSwiftPackageReference section */
@@ -2984,10 +2970,6 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
-		0CCEEDE69065A76C92D5F1E8 /* HermesMacSupport */ = {
-			isa = XCSwiftPackageProductDependency;
-			productName = HermesMacSupport;
-		};
 		0EF800A31CAF7FB36EEDB794 /* WebRTC */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = EAEF521EC10D2A0E62AFA8DB /* XCRemoteSwiftPackageReference "WebRTC" */;

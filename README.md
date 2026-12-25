@@ -162,7 +162,7 @@ up, with a fix or the exact steps.
 | Device | Get it |
 |---|---|
 | **iPhone and iPad** | [Join the public beta on TestFlight](https://testflight.apple.com/join/CVhbq8Ur). iOS and iPadOS 26 or later. |
-| **Mac** | [Download the Mac beta](https://github.com/vburojevic/hermes-releases/releases/latest/download/Hermes.dmg): signed, notarized, and it updates itself. macOS 26 or later. |
+| **Mac** | [Download the Mac beta](https://github.com/vburojevic/hermes-releases/releases/latest/download/Hermes.dmg): signed and notarized. macOS 26 or later. |
 | **App Store** | After the beta. |
 
 Then connect it to your Hermes:
@@ -344,8 +344,7 @@ what's in scope.
 ## License
 
 [MIT](LICENSE). Hermes stands on [Hermes Agent](https://github.com/NousResearch/hermes-agent) by Nous
-Research, and uses [swift-markdown](https://github.com/swiftlang/swift-markdown) and
-[Sparkle](https://sparkle-project.org), and draws diagrams and formulas with
+Research, and uses [swift-markdown](https://github.com/swiftlang/swift-markdown), and draws diagrams and formulas with
 [Mermaid](https://mermaid.js.org) and [MathJax](https://www.mathjax.org) ([notices](THIRD_PARTY_NOTICES.md)). Bot faces follow the shapes and colors of Hermes Agent's Bot
 Mode, so a Bot looks the same in every app.
 

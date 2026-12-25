@@ -1,5 +1,5 @@
 # Buildkite pipeline for Hermes releases: iOS to TestFlight and the Public Beta, the Mac as a
-# notarized DMG with its Sparkle appcast, and the source tag, GitHub release and CHANGELOG.
+# notarized DMG, and the source tag, GitHub release and CHANGELOG.
 # What a release does is Scripts/release.sh's (docs/releasing.md); this file only runs it.
 #
 # Pipeline: `hermes-release` (its upload step, set in the pipeline's settings, names queue macos
@@ -19,7 +19,6 @@
 #   ASC_KEY_ID, ASC_ISSUER_ID, ASC_PRIVATE_KEY_B64                 the studio's App Store Connect key
 #   APPLE_DISTRIBUTION_CERT_BASE64 / _PASSWORD                     Apple Distribution identity
 #   DEVELOPER_ID_APPLICATION_CERT_BASE64 / _PASSWORD               Developer ID Application (G2) identity
-#   HERMES_SPARKLE_ED_PRIVATE_KEY                                  Sparkle's EdDSA key
 #   HERMES_GITHUB_TOKEN                                            releases, the tag and the CHANGELOG push (not for dry runs)
 steps:
   - input: ":rocket: Hermes release"
@@ -34,7 +33,7 @@ steps:
         options:
           - label: "Dry run: sign, notarize and package; publish nothing"
             value: "dry-run"
-          - label: "Release: TestFlight and the Public Beta, the Mac DMG and Sparkle, the tag and CHANGELOG"
+          - label: "Release: TestFlight and the Public Beta, the Mac DMG, the tag and CHANGELOG"
             value: "release"
 
   - label: ":apple: Hermes · release (iOS + Mac)"
@@ -62,7 +61,6 @@ steps:
       - "build/release/*/*.log"
       - "build/release/*/validate-iOS.json"
       - "build/release/*/notary-*.json"
-      - "build/release/*/appcast.xml"
       - "build/release/*/whats-new.txt"
       - "build/release/*/release-notes.md"
       - "build/release/*/public-testflight.json"

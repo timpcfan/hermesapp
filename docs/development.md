@@ -44,7 +44,6 @@ need the APNs entitlement and the relay, so expect them to stay quiet on a perso
 | Mac caches folder | `Caches/co.caffeinatedcode.hermes.dev` | `Caches/co.caffeinatedcode.hermes` |
 | Keychain, settings | its own | its own |
 | Demo bootstrap and `-HERMES_*` launch flags | yes | compiled out |
-| Mac updates | off | Sparkle |
 
 Dev builds can point at the mocks freely; they never touch the real app's gateways, keys, outbox,
 Up Next or caches, and both run at the same time on one Mac. (`Application Support/Hermes` belongs

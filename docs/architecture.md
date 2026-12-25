@@ -15,7 +15,6 @@ Packages/HermesKit/       Swift package, no UI
   HermesPush              Push crypto, notices, notification categories, Live Activity state
                           (shared with the extensions, so it stays small)
   HermesMarkdown          swift-markdown → render tree, code highlighting
-Packages/HermesMacSupport Sparkle updates (Mac only)
 Push/                     The app's push layer, Notification Service and Content extensions, widget
 Relay/                    The push relay (Convex + Vercel)
 Tools/mock-hermes/        Stdlib-only mocks: the gateway (server.py) and the backend (backend.py)
@@ -102,11 +101,9 @@ and other Bots' messages can all carry injected instructions, so:
   pictures (`RemotePicture`, drawn by `RemoteImage`: a reply's, a sent message's, a widget's, a
   Bot's photo, an app's logo), the health checks (`HermesClient.probeSession`) and the Mac's look
   for a local Hermes (`MacWelcome`). A picture allowed from one host, by itself or after a tap,
-  stays on that host. Two sessions follow redirects to another host, both for fixed public
-  files that carry nothing from the app: the plugin catalog feed (`PluginHubModel`), whose
-  published address answers 301 to where its docs are hosted, and the Mac's updates (Sparkle, in
-  `HermesMacSupport`), whose appcast and downloads GitHub serves from its release-asset host and
-  which Sparkle trusts by their EdDSA signature, not by where they're hosted.
+  stays on that host. One session follows redirects to another host, for a fixed public file
+  that carries nothing from the app: the plugin catalog feed (`PluginHubModel`), whose
+  published address answers 301 to where its docs are hosted.
 
 ## Windows and links (Mac)
 

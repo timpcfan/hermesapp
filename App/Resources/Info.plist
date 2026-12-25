@@ -33,14 +33,6 @@
 	</dict>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
-	<!-- Sparkle (the Mac DMG's updater; iOS ignores these). Background checks notify; the
-	     person chooses to install. Values come from build settings in project.yml. -->
-	<key>SUFeedURL</key>
-	<string>$(HERMES_APPCAST_URL)</string>
-	<key>SUPublicEDKey</key>
-	<string>$(HERMES_SPARKLE_PUBLIC_KEY)</string>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
 	<!-- Push notifications (docs/notifications.md): wake for withdrawals and chats to keep current
 	     (and refresh them now and then without a push), Bot messages as communication
 	     notifications, Live Activities, and the group and Keychain group the extensions share

@@ -47,9 +47,6 @@ settings:
 packages:
   HermesKit:
     path: Packages/HermesKit
-  # Mac-only support (Sparkle), linked only into macOS builds.
-  HermesMacSupport:
-    path: Packages/HermesMacSupport
   # Talk's Realtime engine (docs/voice.md §4.1): Google's WebRTC, the build stasel/WebRTC publishes.
   WebRTC:
     url: https://github.com/stasel/WebRTC
@@ -80,8 +77,6 @@ targets:
         destinationFilters: [iOS]
       - target: HermesShare
         destinationFilters: [iOS]
-      - package: HermesMacSupport
-        product: HermesMacSupport
       - package: WebRTC
         product: WebRTC
     settings:
@@ -122,19 +117,13 @@ targets:
         "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone[sdk=iphone*]": "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
         "INFOPLIST_KEY_UIStatusBarStyle[sdk=iphone*]": UIStatusBarStyleDefault
         ENABLE_PREVIEWS: YES
-        # The Mac app ships as a notarized Developer ID DMG with Sparkle (not the Mac App Store):
-        # Hardened Runtime is required for notarization; no App Sandbox, so Sparkle installs updates
-        # in place without XPC installer exceptions. iOS and iPadOS go to TestFlight / the App Store.
+        # The Mac app ships as a notarized Developer ID DMG (not the Mac App Store): Hardened Runtime
+        # is required for notarization. iOS and iPadOS go to TestFlight / the App Store.
         ENABLE_HARDENED_RUNTIME: YES
         ENABLE_APP_SANDBOX: NO
         ENABLE_RESOURCE_ACCESS_CAMERA: NO
         # Dictation and Voice mode on the Mac (Hardened Runtime gates the microphone).
         ENABLE_RESOURCE_ACCESS_AUDIO_INPUT: YES
-        # Sparkle (macOS only; iOS ignores these keys). SUPublicEDKey pairs with the appcast-signing
-        # private key kept in Infisical — never rotate it: shipped apps only trust this public key.
-        # Values land in App/Resources/Info.plist (SUFeedURL, SUPublicEDKey).
-        HERMES_APPCAST_URL: ""
-        HERMES_SPARKLE_PUBLIC_KEY: ""
         "LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]": "$(inherited) @executable_path/../Frameworks"
         "LD_RUNPATH_SEARCH_PATHS[sdk=iphone*]": "$(inherited) @executable_path/Frameworks"
       configs:
@@ -162,10 +151,6 @@ targets:
           "CODE_SIGN_STYLE[sdk=macosx*]": Manual
           "CODE_SIGN_IDENTITY[sdk=macosx*]": Developer ID Application
           "PROVISIONING_PROFILE_SPECIFIER[sdk=macosx*]": Hermes Developer ID
-          # Mac updates: the appcast rides along with each GitHub release; the EdDSA public key
-          # pairs with Infisical prod /hermes/ci/SPARKLE_ED_PRIVATE_KEY (never rotate).
-          HERMES_APPCAST_URL: https://github.com/vburojevic/hermes-releases/releases/latest/download/appcast.xml
-          HERMES_SPARKLE_PUBLIC_KEY: IUPLRKpg3gIVLpvG7a59SUTYCB6j707Jwmk9oYNlP4c=
 
   HermesNotificationService:
     type: app-extension

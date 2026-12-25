@@ -1,12 +1,10 @@
 #if os(macOS)
 import HermesKit
-import HermesMacSupport
 import SwiftUI
 
 /// Settings on the Mac: six uniform 680 pt tabs — General, Servers, Agents, Chat, Voice & Audio,
 /// and Notifications.
 struct MacSettingsView: View {
-    let updater: Updater
     @Environment(AppModel.self) private var app
 
     /// The tabs' titles, in order.
@@ -38,7 +36,7 @@ struct MacSettingsView: View {
         TabView(selection: $pane) {
             Tab("General", systemImage: "gearshape", value: "general") {
                 NavigationStack {
-                    MacGeneralPane(updater: updater)
+                    SettingsGeneralView()
                 }
                 .frame(width: Self.paneWidth, height: Self.paneHeight)
             }
@@ -110,23 +108,6 @@ final class SettingsTabsFit {
         guard !clipped.isEmpty else { return }
         let needed = window.frame.width + clipped.map { Self.tabWidth($0.label) + 1 }.reduce(0, +)
         if needed > width { width = needed }
-    }
-}
-
-/// General tab on the Mac: shares `SettingsGeneralView` and capability-gates Sparkle updates so
-/// non-Sparkle builds omit the toggle completely.
-private struct MacGeneralPane: View {
-    @Bindable var updater: Updater
-
-    var body: some View {
-        SettingsGeneralView {
-            if updater.isAvailable {
-                Toggle(isOn: $updater.checksAutomatically) {
-                    Text("Check for updates automatically")
-                    Text("Download app updates automatically in the background.")
-                }
-            }
-        }
     }
 }
 

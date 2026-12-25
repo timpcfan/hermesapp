@@ -3,8 +3,8 @@
 # macos queue (.buildkite/release.yml), or on the trusted studio Mac (Caffeinated Code, team 29ZNGBT83H):
 #   • iOS / iPadOS → App Store Connect "Hermes Agent App" (6822000332) → internal TestFlight
 #     (the "Internal Testers" group has automatic access to every build).
-#   • macOS → Developer ID signed, notarized and stapled DMG + Sparkle appcast, published as a
-#     GitHub release on vburojevic/hermes-releases (the feed the app reads).
+#   • macOS → Developer ID signed, notarized and stapled DMG, published as a GitHub release on
+#     vburojevic/hermes-releases.
 #   • iOS / iPadOS → also the public TestFlight: the "Public Beta" group, submitted for beta review.
 #   • Source → the commit it was built from is tagged v<version>-<build> on vburojevic/hermes, with a
 #     GitHub release there (pre-release while Hermes is in beta) and its section in CHANGELOG.md.
@@ -12,7 +12,7 @@
 # Signing follows the studio's post-CAF-73 rules: the escrowed Apple Distribution and Developer ID
 # G2 identities are read from Infisical prod /shared/apple/signing-caf73-20261005-e4rd77v8r4 into a
 # temporary keychain that is deleted on exit; no certificates are minted. Upload and notarization
-# use the studio ASC key 8BNZ87QD3D. Sparkle's EdDSA key is Infisical prod /hermes/ci.
+# use the studio ASC key 8BNZ87QD3D.
 # In a Buildkite job (BUILDKITE=true) the same secrets come from the cluster's mirrors instead,
 # read one at a time with `buildkite-agent secret get` and given to the redactor before anything
 # prints (see "Secrets" below and docs/releasing.md); without it the Mac's Infisical login is used.
@@ -153,8 +153,8 @@ if [ $DRY_RUN = 0 ]; then
   GIT_NAME="$(git log -1 --fixed-strings --format=%an --author="$GIT_EMAIL" HEAD 2>/dev/null || true)"
   [ -n "$GIT_NAME" ] || { echo "no commit by $GIT_EMAIL in this checkout's history to take the committer name from"; exit 1; }
 fi
-# Archives build in a DerivedData of their own, so the Sparkle sign_update below is the one this
-# release resolved, never another app's on a shared Mac.
+# Archives build in a DerivedData of their own, so the build uses the packages this release
+# resolved, never another app's on a shared Mac.
 RELEASE_DERIVED_DATA="$PWD/build/DerivedData-release"
 # In Buildkite, anything shaped like a credential stays out of what xcodebuild prints: Xcode turns
 # the environment into build settings, and its logs are kept as artifacts, which the redactor never
@@ -437,7 +437,7 @@ EOF
   fi
 fi
 
-# --- macOS → notarized DMG + Sparkle ---------------------------------------------------------------
+# --- macOS → notarized DMG -------------------------------------------------------------------------
 if [ $MAC = 1 ]; then
   log "Developer ID profile"
   mkdir -p "$PROFILES_DIR"
@@ -462,17 +462,6 @@ EOF
     || { grep -m 20 -E "error" "$OUT/export-macOS.log" || true; exit 1; }
   APP="$OUT/mac/Hermes.app"
   assert_release_app "$APP/Contents/Info.plist" "$APP/Contents/MacOS/Hermes"
-  [ "$(/usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$APP/Contents/Info.plist")" != "" ] || { echo "no SUFeedURL"; exit 1; }
-
-  # Sparkle's nested code loses Hardened Runtime through -exportArchive; re-sign inside-out, never --deep.
-  SPARKLE="$APP/Contents/Frameworks/Sparkle.framework"
-  SV="$SPARKLE/Versions/B"
-  for component in "$SV/XPCServices/Installer.xpc" "$SV/XPCServices/Downloader.xpc" "$SV/Autoupdate" "$SV/Updater.app" "$SPARKLE"; do
-    extra=()
-    [ "$(basename "$component")" = "Downloader.xpc" ] && extra=(--preserve-metadata=entitlements)
-    # bash 3.2 (macOS) treats an empty array as unbound under set -u, hence the +-expansion.
-    codesign --force --options runtime --timestamp ${extra[@]+"${extra[@]}"} --sign "$DEVID_SHA" "$component"
-  done
   codesign --force --options runtime --timestamp --preserve-metadata=entitlements,requirements,flags --sign "$DEVID_SHA" "$APP"
   codesign --verify --deep --strict "$APP"
   # Hidden plugins sync through iCloud key-value storage (docs/plugins.md §9.3): the re-signed app
@@ -487,7 +476,7 @@ EOF
   # The loader must find the embedded framework (the trap that once shipped dead DMGs).
   RPATHS="$(otool -l "$APP/Contents/MacOS/Hermes" | awk '/LC_RPATH/ {getline; getline; print $2}')"
   case "$RPATHS" in *"@executable_path/../Frameworks"*) ;; *) echo "missing @executable_path/../Frameworks rpath"; exit 1 ;; esac
-  for component in "$APP" "$SPARKLE" "$SV/XPCServices/Installer.xpc" "$SV/Autoupdate"; do
+  for component in "$APP"; do
     flags="$(codesign -dvv "$component" 2>&1 || true)"
     case "$flags" in *"runtime"*) ;; *) echo "no Hardened Runtime on $component"; exit 1 ;; esac
     case "$flags" in *"TeamIdentifier=$TEAM_ID"*) ;; *) echo "not signed by team $TEAM_ID: $component"; exit 1 ;; esac
@@ -521,44 +510,15 @@ EOF
   spctl -a -t open --context context:primary-signature -v "$DMG"
   spctl -a -t exec -v "$APP"
 
-  log "Sparkle appcast"
-  SPARKLE_BIN="$(dirname "$(find "$RELEASE_DERIVED_DATA/SourcePackages/artifacts" -type f -name sign_update -path '*/Sparkle/bin/*' -print -quit 2>/dev/null)")"
-  [ -x "$SPARKLE_BIN/sign_update" ] || { echo "Sparkle sign_update not found in $RELEASE_DERIVED_DATA"; exit 1; }
-  ED_KEY="$WORK/sparkle-ed.key"
-  secret_file /hermes/ci SPARKLE_ED_PRIVATE_KEY=HERMES_SPARKLE_ED_PRIVATE_KEY "$ED_KEY"
-  SIGNATURE="$("$SPARKLE_BIN/sign_update" --ed-key-file "$ED_KEY" "$DMG")"   # sparkle:edSignature="…" length="…"
-  rm -P -f "$ED_KEY"
   TAG="v$VERSION-$BUILD_NUMBER"
   DMG_URL="https://github.com/$RELEASES_REPO/releases/download/$TAG/$DMG_NAME"
-  cat > "$OUT/appcast.xml" <<EOF
-<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle" xmlns:dc="http://purl.org/dc/elements/1.1/">
-  <channel>
-    <title>Hermes</title>
-    <link>https://github.com/$RELEASES_REPO</link>
-    <description>Updates for Hermes on the Mac.</description>
-    <language>en</language>
-    <item>
-      <title>Hermes $VERSION ($BUILD_NUMBER)</title>
-      <pubDate>$(LC_ALL=C date -u "+%a, %d %b %Y %H:%M:%S +0000")</pubDate>
-      <sparkle:version>$BUILD_NUMBER</sparkle:version>
-      <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
-      <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
-      <enclosure url="$DMG_URL" type="application/octet-stream" $SIGNATURE />
-    </item>
-  </channel>
-</rss>
-EOF
   if [ $DRY_RUN = 0 ]; then
     log "publish $TAG on $RELEASES_REPO"
     # Hermes.dmg is the stable download link (…/releases/latest/download/Hermes.dmg) for the website.
     cp "$DMG" "$OUT/Hermes.dmg"
-    github gh release create "$TAG" "$DMG" "$OUT/Hermes.dmg" "$OUT/appcast.xml" --repo "$RELEASES_REPO" --latest \
-      --title "Hermes $VERSION beta ($BUILD_NUMBER)" --notes "Hermes $VERSION beta for Mac. Signed by Caffeinated Code (team 29ZNGBT83H), notarized by Apple. Existing installs update through Sparkle. What's new: https://github.com/$SOURCE_REPO/releases/tag/$TAG"
+    github gh release create "$TAG" "$DMG" "$OUT/Hermes.dmg" --repo "$RELEASES_REPO" --latest \
+      --title "Hermes $VERSION beta ($BUILD_NUMBER)" --notes "Hermes $VERSION beta for Mac. Signed by Caffeinated Code (team 29ZNGBT83H), notarized by Apple. What's new: https://github.com/$SOURCE_REPO/releases/tag/$TAG"
     # Verify what customers get, not the exit codes.
-    FEED="https://github.com/$RELEASES_REPO/releases/latest/download/appcast.xml"
-    FEED_XML="$(curl -fsSL "$FEED" || true)"   # an unreachable feed fails the match below
-    grep -q "<sparkle:version>$BUILD_NUMBER</sparkle:version>" <<<"$FEED_XML" || { echo "feed doesn't serve $BUILD_NUMBER yet"; exit 1; }
     curl -fsSIL "$DMG_URL" -o /dev/null || { echo "DMG not downloadable"; exit 1; }
     echo "macOS: published $DMG_URL"
   else
@@ -606,7 +566,7 @@ if [ $IOS = 1 ] && [ $DRY_RUN = 0 ]; then
 fi
 
 # --- Source: tag, GitHub release and CHANGELOG (docs/releasing.md §Public release) ---------------
-# Stays off hermes-releases' "latest": Sparkle and the website read that repo's latest release, and
+# Stays off hermes-releases' "latest": the website reads that repo's latest release, and
 # a pre-release there would never be served.
 if [ $DRY_RUN = 0 ]; then
   TAG="v$VERSION-$BUILD_NUMBER"
