@@ -553,9 +553,9 @@ public struct SessionTranscript: Sendable {
     }
 
     /// Where this page's first row sits in `rows` (older snapshot). Exact id wins; cross-id
-    /// compaction matching requires strictly higher new ids and at least two contiguous aligned
-    /// rows so an independent duplicate message sitting directly across a page boundary (even
-    /// after compaction) is never mis-merged with the row before it.
+    /// compaction matching requires strictly higher new ids, full contiguous alignment, and at
+    /// least one exact-id anchor inside the overlap (never deduping independent rows on arbitrary
+    /// N consecutive content matches).
     private func start(in rows: [SessionMessage]) -> Int? {
         Self.joinIndex(of: messages, in: rows)
     }
@@ -568,11 +568,15 @@ public struct SessionTranscript: Sendable {
             if let newID = first.id, let oldID = held[i].id, newID <= oldID { continue }
             let span = min(held.count - i, page.count)
             var aligned = 0
+            var hasExactIDAnchor = false
             while aligned < span, held[i + aligned].isSameMessage(as: page[aligned]) {
+                if let pID = page[aligned].id, held[i + aligned].id == pID {
+                    hasExactIDAnchor = true
+                }
                 aligned += 1
             }
             guard aligned == span else { continue }
-            if first.id != nil, aligned < 2 { continue }
+            if first.id != nil, !hasExactIDAnchor { continue }
             if best == nil || aligned > best!.aligned || (aligned == best!.aligned && i > best!.index) {
                 best = (aligned, i)
             }
@@ -582,8 +586,9 @@ public struct SessionTranscript: Sendable {
 
     /// Where `later.first` sits in `earlier` when `earlier` was fetched at or after `later`.
     /// Exact id wins; cross-id compaction matching requires `earlier[i].id > later[0].id` (a
-    /// newer compaction copy of an old held row) and at least two contiguous aligned rows so
-    /// independent duplicate messages sitting across a page boundary are never mis-merged.
+    /// newer compaction copy of an old held row), full contiguous alignment, and at least one
+    /// exact-id anchor inside the overlap so arbitrary consecutive duplicate rows across a page
+    /// boundary are never mis-merged.
     private static func earlierAnchor(of later: [SessionMessage], in earlier: [SessionMessage]) -> Int? {
         guard let first = later.first else { return nil }
         if let id = first.id, let index = earlier.firstIndex(where: { $0.id == id }) { return index }
@@ -592,11 +597,15 @@ public struct SessionTranscript: Sendable {
             if let earlierID = earlier[i].id, let laterID = first.id, earlierID <= laterID { continue }
             let span = min(earlier.count - i, later.count)
             var aligned = 0
+            var hasExactIDAnchor = false
             while aligned < span, earlier[i + aligned].isSameMessage(as: later[aligned]) {
+                if let eID = earlier[i + aligned].id, later[aligned].id == eID {
+                    hasExactIDAnchor = true
+                }
                 aligned += 1
             }
             guard aligned == span else { continue }
-            if first.id != nil, aligned < 2 { continue }
+            if first.id != nil, !hasExactIDAnchor { continue }
             if best == nil || aligned > best!.aligned || (aligned == best!.aligned && i > best!.index) {
                 best = (aligned, i)
             }
@@ -793,6 +802,35 @@ public struct SessionTranscript: Sendable {
         }
         var rows = page.rows(above: held)
         var rounds = 1
+        // When `held` spans a non-monotonic compaction range (e.g. starts at a summary whose id is
+        // lower than kept tail rows before it, OR starts with re-IDed head rows above older rows),
+        // a disjoint `offset = held.count` page whose tail id sits inside `[oldest(held), newest(held)]`
+        // may be either directly above `held` (kept tail before summary) or pushed down below `held`
+        // (unseen rows on a 551/552-row chat). One overlap read at `held.count - 1` resolves this
+        // with exact identity instead of guessing from max ID.
+        if rows == nil,
+           page.hasEarlier,
+           !held.isEmpty,
+           rounds < maxRounds,
+           Self.earlierAnchor(of: held, in: page.messages) == nil,
+           let tailID = page.messages.last?.id,
+           let oldest = held.compactMap(\.id).min(),
+           let newest = Self.newestID(held),
+           tailID >= oldest, tailID <= newest {
+            let heldIDs = Set(held.compactMap(\.id))
+            let hasHeldID = page.messages.contains { row in row.id.map { heldIDs.contains($0) } == true }
+            if !hasHeldID {
+                let confirmed = try await fetch(max(0, held.count - 1))
+                if Task.isCancelled {
+                    return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+                }
+                rounds += 1
+                if Self.earlierAnchor(of: held, in: confirmed.messages) != nil,
+                   let confirmedRows = confirmed.rows(above: held) {
+                    return EarlierPage(sessionID: confirmed.sessionID, messages: confirmedRows, hasEarlier: confirmed.hasEarlier, status: .loaded)
+                }
+            }
+        }
         while page.hasEarlier, rows?.isEmpty != false {
             if Task.isCancelled || rounds >= maxRounds {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
@@ -816,24 +854,20 @@ public struct SessionTranscript: Sendable {
         guard let rows else {
             return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .anchorMissing)
         }
-        // Single-row cross-ID boundary disambiguation: when a start-of-chat page ends with a
-        // higher-ID row matching `held.first` by content/time and no anchor was found yet (e.g. a
-        // 152-row chat compacted with 0 new rows where `offset = 150` sliced off `held[1]`), one
-        // overlap read at `held.count - 1` proves whether that tail row is a compaction copy of
-        // `held.first` (aligned >= 2 -> deduplicated) or an independent duplicate right before it.
+        // Cross-ID start-of-chat boundary disambiguation: when a start-of-chat page has no exact-ID
+        // anchor in `held` yet any suffix of `page.messages` matches the prefix of `held` by
+        // content with strictly higher IDs (1, 2, or more consecutive rows), fetch an overlap
+        // window reaching past the compacted head to prove exact identity on the server instead of
+        // deduplicating on content alone.
         if !page.hasEarlier,
-           held.count >= 2,
+           !held.isEmpty,
            Self.earlierAnchor(of: held, in: page.messages) == nil,
-           let tail = page.messages.last,
-           let first = held.first,
-           let tailID = tail.id,
-           let firstID = first.id,
-           tailID > firstID,
-           tail.isSameMessage(as: first) {
+           let suspiciousOverlap = Self.crossIDBoundarySuffixLength(of: page.messages, matchingPrefixOf: held) {
             if Task.isCancelled || rounds >= maxRounds {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
-            let confirmed = try await fetch(held.count - 1)
+            let overlap = min(held.count, max(4, suspiciousOverlap + 1))
+            let confirmed = try await fetch(max(0, held.count - overlap))
             if Task.isCancelled {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
@@ -846,16 +880,40 @@ public struct SessionTranscript: Sendable {
         return EarlierPage(sessionID: page.sessionID, messages: rows, hasEarlier: page.hasEarlier, status: .loaded)
     }
 
+    /// Longest suffix length `k` where the last `k` rows of `earlier` match the first `k` rows of
+    /// `later` by content/time with strictly higher IDs (ambiguous compaction copy vs independent
+    /// duplicate rows across a page boundary).
+    private static func crossIDBoundarySuffixLength(
+        of earlier: [SessionMessage],
+        matchingPrefixOf later: [SessionMessage]
+    ) -> Int? {
+        let maxK = min(earlier.count, later.count)
+        guard maxK > 0 else { return nil }
+        for k in stride(from: maxK, through: 1, by: -1) {
+            var matched = true
+            for j in 0..<k {
+                let e = earlier[earlier.count - k + j]
+                let l = later[j]
+                guard let eID = e.id, let lID = l.id, eID > lID, e.isSameMessage(as: l) else {
+                    matched = false
+                    break
+                }
+            }
+            if matched { return k }
+        }
+        return nil
+    }
+
     /// This page's rows above the first one held; `nil` when all of the page is below it: it
-    /// doesn't have that row, but has others that are held, or newer than all of them.
+    /// doesn't have that row, but has others that are held, or isn't strictly older than `held`.
     private func rows(above held: [SessionMessage]) -> [SessionMessage]? {
         guard !held.isEmpty else { return messages }
         if let index = Self.earlierAnchor(of: held, in: messages) { return Array(messages[..<index]) }
         let heldIDs = Set(held.compactMap(\.id))
-        let newest = Self.newestID(held) ?? .max
+        let oldest = held.compactMap(\.id).min() ?? .max
         let hasHeldID = messages.contains { row in row.id.map { heldIDs.contains($0) } == true }
-        let tailIsNewer = hasEarlier && (messages.last?.id ?? 0) > newest
-        return (hasHeldID || tailIsNewer) ? nil : messages
+        let tailNotStrictlyOlder = hasEarlier && (messages.last?.id ?? 0) >= oldest
+        return (hasHeldID || tailNotStrictlyOlder) ? nil : messages
     }
 
     /// The highest id in `rows`, which everything stored later goes above. After a compaction it

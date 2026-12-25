@@ -1082,4 +1082,132 @@ struct CompactedPagingTests {
             #expect(page!.messages.last?.id == 3000)
         }
     }
+
+    /// R4 Finding 1: Never deduplicate independent messages on arbitrary N consecutive content
+    /// matches across a page boundary — neither on catch-up (299/300 vs 301/302 with no compaction),
+    /// nor on upward paging of a 152-row compacted chat (`[153,154,155]` where 154/155 match 4/5),
+    /// nor on the 353-row compacted chat with matching pairs across the page boundary (`isolate-r3` /
+    /// `boundary.log`). Genuine compaction copies remain deduplicated via exact-ID overlap proof.
+    @Test func consecutiveDuplicatePairsAcrossPageBoundariesAreNeverDropped() async {
+        let sameTime = Date(timeIntervalSince1970: 1_790_000_888)
+        func row(_ id: Int, _ text: String, at time: Date? = nil) -> SessionMessage {
+            SessionMessage(
+                id: id,
+                role: "user",
+                content: .text(text),
+                timestamp: time ?? Date(timeIntervalSince1970: 1_790_000_000 + Double(id))
+            )
+        }
+
+        // 1A: Uncompacted catchUp — held 151...300, server adds 301...324 where 299/300 and
+        // 301/302 share identical role/time/content. Must keep all 4 rows (299, 300, 301, 302).
+        do {
+            let fullChat = (1...298).map { row($0, "m\($0)") }
+                + [row(299, "dupA", at: sameTime), row(300, "dupB", at: sameTime),
+                   row(301, "dupA", at: sameTime), row(302, "dupB", at: sameTime)]
+                + (303...324).map { row($0, "m\($0)") }
+            let held = Array(fullChat[150..<300]) // 151...300
+            #expect(held.first?.id == 151 && held.last?.id == 300)
+
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                fetch: { limit, offset in
+                    let slice = Array(fullChat.dropLast(offset).suffix(limit))
+                    return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+                }
+            )
+            #expect(page != nil)
+            let merged = page!.caughtUp(with: held, hasEarlier: true)
+            let ids = merged.messages.compactMap(\.id)
+            #expect(ids.contains(299))
+            #expect(ids.contains(300))
+            #expect(ids.contains(301))
+            #expect(ids.contains(302))
+            #expect(Set(ids).count == ids.count)
+            #expect(ids.suffix(26) == Array(299...324))
+        }
+
+        // 1B: 152-row compacted chat (153 total) — held starts at 4/5 matching 154/155 in earlier
+        // page `[153, 154, 155]`. Server overlap confirms exact ID 4 sits after 155, preserving
+        // all three head rows `[153, 154, 155]` and legacy branch count == 3.
+        do {
+            let fullChat: [SessionMessage] =
+                [row(153, "m1"), row(154, "same", at: sameTime), row(155, "same", at: sameTime),
+                 row(4, "same", at: sameTime), row(5, "same", at: sameTime)]
+                + (6...132).map { row($0, "m\($0)") }
+                + (157...176).map { row($0, "m\($0 - 24)") }
+                + [row(156, "summary")]
+            #expect(fullChat.count == 153)
+            let held = Array(fullChat.dropFirst(3)) // 150 rows starting at 4, 5
+
+            let page = await SessionTranscript.above(held) { offset in
+                let slice = Array(fullChat.dropLast(offset).suffix(200))
+                return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+            }
+            #expect(page.status == .loaded)
+            #expect(!page.hasEarlier)
+            #expect(page.messages.compactMap(\.id) == [153, 154, 155])
+            let combined = page.prepending(before: held)
+            #expect(combined.compactMap(\.id) == fullChat.compactMap(\.id))
+            #expect(Set(combined.compactMap(\.id)).count == combined.count)
+            #expect(SessionBranch.decide(at: .before("m4"), in: combined, authority: false, loadedAll: !page.hasEarlier) == .legacy(count: 3))
+        }
+
+        // 1C: Verified failing 353-row compacted chat from isolate-r3 / boundary.log — held starts
+        // at 4/5 ("same") and compacted head `[353, 354, 355]` ends with 354/355 ("same").
+        // Separate regression preserving the existing 353-row single-duplicate test above.
+        do {
+            let held = [row(4, "same", at: sameTime), row(5, "same", at: sameTime)] + (6...153).map { row($0, "m\($0)") }
+            let fullChat: [SessionMessage] =
+                [row(353, "m1"), row(354, "same", at: sameTime), row(355, "same", at: sameTime),
+                 row(4, "same", at: sameTime), row(5, "same", at: sameTime)]
+                + (6...332).map { row($0, "m\($0)") }
+                + (357...376).map { row($0, "m\($0 - 24)") }
+                + [row(356, "summary")]
+            #expect(fullChat.count == 353)
+            let page = await SessionTranscript.above(held) { offset in
+                let slice = Array(fullChat.dropLast(offset).suffix(200))
+                return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+            }
+            #expect(page.status == .loaded)
+            #expect(!page.hasEarlier)
+            #expect(page.messages.compactMap(\.id) == [353, 354, 355])
+            let combined = page.prepending(before: held)
+            #expect(combined.prefix(5).compactMap(\.id) == [353, 354, 355, 4, 5])
+            #expect(SessionBranch.decide(at: .before("m4"), in: combined, authority: false, loadedAll: !page.hasEarlier) == .legacy(count: 3))
+        }
+    }
+
+    /// R4 Finding 2: Static 551-row and 552-row compacted chats scrolled up twice in a row must
+    /// keep exact display order, unique IDs, and legacy branch count == 3 without misclassifying
+    /// newer uncompacted rows (`200...399` < re-IDed head `553`) as earlier history.
+    @Test(arguments: [551, 552])
+    func staticCompactedChatConsecutiveScrollUpsNeverReorder(targetCount: Int) async {
+        var chat = CompactedChat(rows: 153)
+        var held = HeldRows()
+        held.open(chat) // holds 4...153, hasEarlier == true
+        #expect(held.ids == Array(4...153))
+        #expect(held.hasEarlier)
+
+        // Add enough rows so after compact (+1 summary) total shown count is 551 or 552.
+        chat.add(targetCount - 1 - 153)
+        chat.compact()
+        #expect(chat.shown.count == targetCount)
+
+        // First scroll up brings part of the re-IDed head (e.g. [552, 553] or [554]) with hasEarlier == true.
+        await held.loadEarlier(chat)
+        #expect(held.hasEarlier)
+
+        // Second scroll up brings the remaining head row(s) cleanly in front without inserting 200...399!
+        while held.hasEarlier {
+            let before = held.rows.count
+            await held.loadEarlier(chat)
+            if held.rows.count == before { break }
+        }
+        #expect(!held.hasEarlier)
+        #expect(held.texts == (1...153).map { "\($0)" })
+        #expect(Set(held.ids).count == held.ids.count)
+        #expect(Array(held.ids.prefix(4)) == Array(chat.ids.prefix(4)))
+        #expect(SessionBranch.decide(at: .before("m4"), in: held.rows, authority: false, loadedAll: !held.hasEarlier) == .legacy(count: 3))
+    }
 }
