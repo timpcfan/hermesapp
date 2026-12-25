@@ -4724,7 +4724,7 @@ struct AppBehaviorProbeTests {
         #expect(output.contains("r6 single-identity + compressed-outbox probe passed"))
         #expect(finishTurnSrc.contains("let turnSession = resolveFinishedTurnSession(finished)"))
         #expect(finishTurnSrc.contains("shouldReloadCanonical = turnSession.reloadCanonical"))
-        #expect(finishTurnSrc.contains("if shouldReloadCanonical {\n                nextTurn = NextTurnHold()\n                pendingRemoteTurn = nil"))
+        #expect(finishTurnSrc.contains("if completedOwnership {\n                    if shouldReloadCanonical {\n                        nextTurn = NextTurnHold()\n                        pendingRemoteTurn = nil"))
     }
 
     /// R7: Reproduces and verifies all four review blockers using real `ConversationModel` methods:
@@ -5306,6 +5306,440 @@ struct AppBehaviorProbeTests {
         """#
         let output = try AppProbe.run(program)
         #expect(output.contains("r7 switch-boundaries probe passed"))
+    }
+
+    /// R8 P1: A stale `finishTurn` whose turn was already released by `settleStuckTurn` (followed
+    /// by switching to canonical B) must verify turn ownership (`finishingTurn == finishing &&
+    /// live?.turn.id == finished.turn.id`) BEFORE any write (including `runtimeSessionID = nil` and
+    /// `defer`'s `nextTurn` / `pendingRemoteTurn` / `reload` cleanup) — protecting B both while B
+    /// is actively working and while B is idle, across late fetch return, late fetch error, and
+    /// late `Self.prepare` completion, while preserving the normal owned `finishTurn` path.
+    @Test func realStaleFinishTurnNeverResetsWorkingOrIdleNewSession() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
+        let nextTurnHold = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/NextTurnHold.swift")
+        let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
+        let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let saveCache = try AppProbe.declaration(in: model, signature: "private func saveCache()")
+        let resolveFinishedTurnSession = try AppProbe.declaration(in: model, signature: "private func resolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool)")
+        let isFinishedTurnSuperseded = try AppProbe.declaration(in: model, signature: "private func isFinishedTurnSuperseded(_ finished: LiveTurn, fetchID: String) -> Bool")
+        let finishTurn = try AppProbe.declaration(in: model, signature: "private func finishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        import OSLog
+
+        public enum JSONValue: Equatable, Sendable { case string(String), number(Double), bool(Bool), null }
+        public struct ToolCall: Equatable, Sendable { public var id: String; public var name: String; public var arguments: String }
+        public enum MessageContent: Equatable, Sendable {
+            case text(String)
+            public var text: String { switch self { case .text(let s): return s } }
+        }
+        public struct SessionMessage: Equatable, Sendable {
+            public var id: Int?
+            public var role: String
+            public var content: MessageContent
+            public var toolCalls: [ToolCall] = []
+            public var toolCallID: String? = nil
+            public var timestamp: Date? = nil
+            public var displayKind: String? = nil
+            public var isWaitingInQueue: Bool = false
+
+            public func isSameMessage(as other: SessionMessage) -> Bool {
+                if let a = id, let b = other.id, a == b { return true }
+                guard let a = timestamp, let b = other.timestamp,
+                      abs(a.timeIntervalSince(b)) < 0.001,
+                      role == other.role,
+                      content == other.content,
+                      toolCallID == other.toolCallID,
+                      toolCalls.map(\.id) == other.toolCalls.map(\.id) else { return false }
+                return true
+            }
+        }
+        \#(sessionTranscriptDecl)
+        \#(nextTurnHold.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum LoadState: Equatable { case idle, loading, loaded }
+        enum LoadTrace { static func mark(_ a: String?, _ b: String) {} }
+        enum TranscriptCache {
+            nonisolated(unsafe) static var saved: [(sessionID: String, messageIDs: [Int])] = []
+            static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
+                saved.append((sessionID, messages.compactMap(\.id)))
+            }
+        }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id } }
+        struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil }
+        struct BotChatMark: Equatable {}
+        struct WidgetsStub { var gatewayID = UUID() }
+        struct WorkspaceStub {
+            var widgets = WidgetsStub()
+            var currentConversation: AnyObject? = nil
+            func skillsChanged() {}
+            func turnFinished(in _: AnyObject) {}
+        }
+        enum TurnState: Equatable { case streaming, finished, stopped, failed(String) }
+        struct SteerNote {}
+        struct AssistantTurn {
+            var id: String
+            var state: TurnState = .finished
+            var createdSkills: [String] = []
+            var providerProblem: String? = nil
+            var endedEmpty = false
+            var steers: [SteerNote] = []
+            var finishedAt: Date? = .now
+        }
+        struct PersistedTurn {
+            var userRowID: Int? = nil
+            func isStored(in messages: [SessionMessage]) -> Bool { !messages.isEmpty }
+        }
+        struct LiveTurn {
+            var turn: AssistantTurn
+            var sessionID: String?
+            var didChangeSession = false
+            var persisted: PersistedTurn? = PersistedTurn()
+            var endedUnheard = false
+            var cutOff: Set<String> = []
+            var heldTurn: AssistantTurn { turn }
+            init(id: String, sessionID: String?, didChangeSession: Bool = false) {
+                self.turn = AssistantTurn(id: id)
+                self.sessionID = sessionID
+                self.didChangeSession = didChangeSession
+            }
+        }
+        struct UserEntry { var id: String = "u1"; var text: String }
+        enum TranscriptItem {
+            case user(UserEntry)
+            case assistant(AssistantTurn)
+            case text(String)
+            var id: String {
+                switch self {
+                case .user(let u): return u.id
+                case .assistant(let t): return t.id
+                case .text(let s): return s
+                }
+            }
+        }
+        struct TurnFailure { var message: String; var canRetry: Bool; var provider: String? }
+        struct HeldTurn { var shown: [TranscriptItem]; var after: Int?; var before: Set<String>?; var persisted: PersistedTurn?; var endUnheard: Bool; var cutOff: Set<String> }
+        enum TurnRecovery {
+            enum Look: Equatable { case unreachable, partway }
+            static func timeout(elapsed: TimeInterval) -> TimeInterval { 10 }
+            static func look(after _: any Error) -> Look { .unreachable }
+        }
+        enum TranscriptBuilder {
+            static func holdsTurn(_ messages: [SessionMessage], after: Int?, stopped: Bool) -> Bool { !messages.isEmpty }
+        }
+        enum TurnPlacement {
+            static func place(_ held: [TranscriptItem], userRowID: Int?, after: Int?, in items: [TranscriptItem], messages: [SessionMessage]) -> [TranscriptItem] { items + held }
+        }
+        enum QuoteMemory { static func bind(message: String, passages: [String], rowID: Int?, chat: String?) {} }
+        enum ChatSounds { enum Sound { case received }; static func play(_: Sound) {} }
+        struct RunQuestionsStub { func endAll() -> [String] { [] } }
+        struct RunApprovalsStub { func endAll() {} }
+        enum RunQuestionAction { case drop(id: String) }
+        struct QueuedFollowUp {}
+        struct NextTurnItem: Sendable { var label: String }
+
+        final class RosterStub: @unchecked Sendable {
+            var botID = UUID()
+            var bots: [String: BotProfile] = [:]
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func turnFinished(in _: String) {}
+        }
+
+        @MainActor
+        final class Probe {
+            private struct FoldedPage {
+                var messages: [SessionMessage]
+                var hasEarlier: Bool
+                var changed: Bool
+            }
+            var isTornDown = false
+            var isBotChat = true
+            var botName: String? = "alpha"
+            var roster: RosterStub? = nil
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var stableKey: String? = "k"
+            var cacheKey: String? = "cache-k"
+            var inboxKey: String? = "inbox-k"
+            var sessionID: String? = "sess-A"
+            var rowsSessionID: String? = "sess-A"
+            var runtimeSessionID: String? = "rt-A"
+            var rawMessages: [SessionMessage] = []
+            var items: [TranscriptItem] = []
+            var turnReceipts: [TranscriptItem] = []
+            var heldReceipts: [TranscriptItem] = []
+            var hasEarlierMessages = false
+            var isFinishing = false
+            var isStopping = false
+            var isRemoteTurn = false
+            var live: LiveTurn? = nil
+            var pendingUser: UserEntry? = nil
+            var shownPendingUser: UserEntry? { pendingUser }
+            var redirectedParts: [TranscriptItem] = []
+            var turnQuote: (text: String, passages: [String])? = nil
+            var turnBaseline: (turnID: String, newest: Int?, rows: Set<String>)? = nil
+            var newestBeforeTurn: Int? = nil
+            var turnError: TurnFailure? = nil
+            var failureIsRetryable = true
+            var heldOver: HeldTurn? = nil
+            var settlesLostTurn = false
+            var storedReplyWait: Task<Void, Never>? = nil
+            var settleFallback: Task<Void, Never>? = nil
+            var connectionNote: String? = nil
+            var finishingTurn: UUID? = nil
+            var runQuestions = RunQuestionsStub()
+            var runApprovals = RunApprovalsStub()
+            var nextTurn = NextTurnHold<NextTurnItem>()
+            var pendingRemoteTurn: (startedAt: Date?, continuingStored: Bool)? = nil
+            var completedTurns = 0
+            var queue: [QueuedFollowUp] = []
+            var queuePaused = false
+            var sendsAfterStop = false
+            var loadState: LoadState = .loaded
+            var lastFetchedAt: Date? = nil
+            var needsReconcile = false
+            var rowsGeneration = 0
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+
+            var reloadAttachingCalls: [Bool] = []
+            var releaseNextTurnCalls = 0
+            var beginPendingRemoteTurnCalls = 0
+            nonisolated(unsafe) static var onPrepare: (([SessionMessage]) async -> [TranscriptItem])? = nil
+
+            static func prepare(_ messages: [SessionMessage], hasEarlier: Bool, hidesSilence: Bool, warming end: Int = 0) async -> [TranscriptItem] {
+                if let onPrepare { return await onPrepare(messages) }
+                return messages.map { .text($0.content.text) }
+            }
+            func preloadImages(for built: [TranscriptItem]) async {}
+            func rebuild(from messages: [SessionMessage], built: [TranscriptItem]? = nil) {
+                rawMessages = messages
+                items = built ?? messages.map { .text($0.content.text) }
+                rowsGeneration += 1
+            }
+            func applyRunQuestion(_ action: RunQuestionAction) {}
+            func releaseNextTurn() { releaseNextTurnCalls += 1 }
+            func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
+            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?) {}
+            func carryOverExtras(from turn: AssistantTurn) {}
+            func markLastTurnStopped() {}
+            func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}
+            func keepStoppedMark(_ state: TurnState, rows: [SessionMessage]) {}
+            func announceSettledTurn() {}
+            func recoverHeldTurn(after: TurnRecovery.Look, since: Date) {}
+            func awaitStoredReply() {}
+            func displayID(for item: TranscriptItem) -> String { item.id }
+            func drainQueueIfIdle(afterLoad: Bool = false) {}
+            func animateRows(_ body: () -> Void) { body() }
+            func fetchLatest(_ id: String, within limit: TimeInterval?) async throws -> SessionTranscript {
+                SessionTranscript(sessionID: id, messages: [], hasEarlier: false)
+            }
+            func reload(attaching: Bool = true) { reloadAttachingCalls.append(attaching) }
+
+            \#(fold)
+            \#(commitPage)
+            \#(saveCache)
+            \#(resolveFinishedTurnSession)
+            \#(isFinishedTurnSuperseded)
+            \#(finishTurn)
+
+            func invokeFinishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async {
+                await finishTurn(fetch: fetch)
+            }
+        }
+
+        func row(_ id: Int, _ text: String) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        actor SyncGate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+            func enterAndSuspend() async {
+                didEnter = true
+                entered?.resume()
+                entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+            func resumeSuspended() {
+                didRelease = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        Task { @MainActor in
+            // 1. R8 P1 (B is WORKING): A's finishTurn hangs in fetch("sess-A") -> settleStuckTurn
+            // releases finishingTurn/isFinishing/live, switches to canonical B, and B starts replying
+            // (`live = t-B`, `runtimeSessionID = "rt-B"`, `nextTurn` & `pendingRemoteTurn` active on B).
+            // When A's slow fetch finally returns, B's runtime, live turn, nextTurn, pendingRemoteTurn
+            // must ALL remain untouched and NO reload may be triggered!
+            do {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "A1")]
+                p.items = [.text("A1")]
+                p.live = LiveTurn(id: "t-A", sessionID: "sess-A")
+
+                let fetchGate = SyncGate()
+                let staleFinish = Task { @MainActor in
+                    await p.invokeFinishTurn { id in
+                        await fetchGate.enterAndSuspend()
+                        return SessionTranscript(sessionID: id, messages: [row(1, "A1"), row(2, "A2-late")], hasEarlier: false)
+                    }
+                }
+                await fetchGate.waitUntilEntered()
+
+                // Simulate settleStuckTurn releasing A + switching to canonical B + B actively working!
+                p.live = nil
+                p.finishingTurn = nil
+                p.isFinishing = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                p.sessionID = "sess-B"
+                p.rowsSessionID = "sess-B"
+                p.runtimeSessionID = "rt-B"
+                p.rawMessages = [row(10, "B1")]
+                p.items = [.text("B1")]
+                p.live = LiveTurn(id: "t-B", sessionID: "sess-B")
+                _ = p.nextTurn.holds(NextTurnItem(label: "B-queued-event"), startsTurn: true, turnEnded: true)
+                p.pendingRemoteTurn = (startedAt: Date(), continuingStored: false)
+
+                await fetchGate.resumeSuspended()
+                await staleFinish.value
+
+                precondition(p.runtimeSessionID == "rt-B",
+                             "R8 P1 (B working): stale A finishTurn wiped B's runtimeSessionID (\(String(describing: p.runtimeSessionID)))!")
+                precondition(p.live?.turn.id == "t-B",
+                             "R8 P1 (B working): stale A finishTurn clobbered B's live turn!")
+                precondition(p.nextTurn.isHolding,
+                             "R8 P1 (B working): stale A finishTurn defer wiped B's nextTurn!")
+                precondition(p.pendingRemoteTurn != nil,
+                             "R8 P1 (B working): stale A finishTurn defer wiped B's pendingRemoteTurn!")
+                precondition(p.reloadAttachingCalls.isEmpty,
+                             "R8 P1 (B working): stale A finishTurn triggered spurious reload (\(p.reloadAttachingCalls))!")
+                precondition(p.releaseNextTurnCalls == 0 && p.beginPendingRemoteTurnCalls == 0,
+                             "R8 P1 (B working): stale A finishTurn ran releaseNextTurn/beginPendingRemoteTurn!")
+                precondition(p.sessionID == "sess-B" && p.rawMessages.map(\.content.text) == ["B1"] && TranscriptCache.saved.isEmpty,
+                             "R8 P1 (B working): stale A finishTurn mutated B's session/rows/cache!")
+            }
+
+            // 2. R8 P1 (B is IDLE — late fetch return, late fetch error, and late prepare return):
+            for mode in ["fetch-return", "fetch-error", "prepare-return"] {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "A1")]
+                p.items = [.text("A1")]
+                p.live = LiveTurn(id: "t-A-\(mode)", sessionID: "sess-A")
+
+                let gate = SyncGate()
+                if mode == "prepare-return" {
+                    Probe.onPrepare = { msgs in
+                        await gate.enterAndSuspend()
+                        return msgs.map { .text($0.content.text) }
+                    }
+                } else {
+                    Probe.onPrepare = nil
+                }
+
+                let staleFinish = Task { @MainActor in
+                    await p.invokeFinishTurn { id in
+                        if mode == "fetch-return" {
+                            await gate.enterAndSuspend()
+                            return SessionTranscript(sessionID: id, messages: [row(1, "A1"), row(2, "A2-late")], hasEarlier: false)
+                        } else if mode == "fetch-error" {
+                            await gate.enterAndSuspend()
+                            throw URLError(.timedOut)
+                        } else {
+                            return SessionTranscript(sessionID: id, messages: [row(1, "A1"), row(2, "A2-late")], hasEarlier: false)
+                        }
+                    }
+                }
+                await gate.waitUntilEntered()
+
+                // settleStuckTurn releases A and reloads canonical B, which is now IDLE (`live == nil`).
+                p.live = nil
+                p.finishingTurn = nil
+                p.isFinishing = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                p.sessionID = "sess-B"
+                p.rowsSessionID = "sess-B"
+                p.runtimeSessionID = "rt-B"
+                p.rawMessages = [row(10, "B1")]
+                p.items = [.text("B1")]
+                _ = p.nextTurn.holds(NextTurnItem(label: "B-idle-held"), startsTurn: true, turnEnded: true)
+                p.pendingRemoteTurn = (startedAt: Date(), continuingStored: false)
+
+                await gate.resumeSuspended()
+                await staleFinish.value
+                Probe.onPrepare = nil
+
+                precondition(p.runtimeSessionID == "rt-B",
+                             "R8 P1 (B idle, \(mode)): stale A finishTurn wiped idle B's runtimeSessionID (\(String(describing: p.runtimeSessionID)))!")
+                precondition(p.nextTurn.isHolding && p.pendingRemoteTurn != nil,
+                             "R8 P1 (B idle, \(mode)): stale A finishTurn defer wiped idle B's nextTurn/pendingRemoteTurn!")
+                precondition(p.reloadAttachingCalls.isEmpty && p.releaseNextTurnCalls == 0 && p.beginPendingRemoteTurnCalls == 0,
+                             "R8 P1 (B idle, \(mode)): stale A finishTurn triggered defer side effects!")
+                precondition(p.sessionID == "sess-B" && p.rawMessages.map(\.content.text) == ["B1"] && TranscriptCache.saved.isEmpty,
+                             "R8 P1 (B idle, \(mode)): stale A finishTurn corrupted idle B!")
+            }
+
+            // 3. Normal owned finishTurn path remains completely intact:
+            do {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                p.roster = roster
+                p.sessionID = "sess-B"
+                p.rowsSessionID = "sess-B"
+                p.runtimeSessionID = "rt-B"
+                p.rawMessages = [row(10, "B1")]
+                p.items = [.text("B1")]
+                p.live = LiveTurn(id: "t-B-ok", sessionID: "sess-B")
+                await p.invokeFinishTurn { id in
+                    SessionTranscript(sessionID: id, messages: [row(10, "B1"), row(11, "B2")], hasEarlier: false)
+                }
+                precondition(p.finishingTurn == nil && !p.isFinishing && p.live == nil,
+                             "R8 happy path: finishTurn did not clean up finishing state")
+                precondition(p.runtimeSessionID == "rt-B" && p.sessionID == "sess-B",
+                             "R8 happy path: mutated runtime/session unexpectedly")
+                precondition(p.rawMessages.map(\.content.text) == ["B1", "B2"],
+                             "R8 happy path: did not rebuild B2")
+                precondition(p.releaseNextTurnCalls == 1 && p.beginPendingRemoteTurnCalls == 1 && p.reloadAttachingCalls.isEmpty,
+                             "R8 happy path: did not run releaseNextTurn/beginPendingRemoteTurn")
+                precondition(TranscriptCache.saved.contains { $0.sessionID == "sess-B" && $0.messageIDs == [10, 11] },
+                             "R8 happy path: did not cache B")
+            }
+
+            print("r8 stale-finishTurn ownership probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r8 stale-finishTurn ownership probe passed"))
     }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {

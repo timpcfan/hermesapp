@@ -5740,21 +5740,27 @@ final class ConversationModel: Identifiable {
         finishingTurn = finishing
         isFinishing = true
         var shouldReloadCanonical = false
+        var completedOwnership = false
+        func stillOwnsTurn() -> Bool {
+            finishingTurn == finishing && live?.turn.id == finished.turn.id
+        }
         defer {
             if finishingTurn == finishing {
                 finishingTurn = nil
                 isFinishing = false
-            }
-            if shouldReloadCanonical {
-                nextTurn = NextTurnHold()
-                pendingRemoteTurn = nil
-                if !isTornDown {
-                    reload(attaching: true)
+                if completedOwnership {
+                    if shouldReloadCanonical {
+                        nextTurn = NextTurnHold()
+                        pendingRemoteTurn = nil
+                        if !isTornDown {
+                            reload(attaching: true)
+                        }
+                    } else {
+                        // The turn Hermes started as this one ended (a carried-over steer, its queue) shows now.
+                        releaseNextTurn()
+                        beginPendingRemoteTurn()
+                    }
                 }
-            } else {
-                // The turn Hermes started as this one ended (a carried-over steer, its queue) shows now.
-                releaseNextTurn()
-                beginPendingRemoteTurn()
             }
         }
         let turnSession = resolveFinishedTurnSession(finished)
@@ -5793,7 +5799,7 @@ final class ConversationModel: Identifiable {
         if let fetchID = turnSession.fetchID {
             for wait in [0, 500, 1500] {
                 if wait > 0 { try? await Task.sleep(for: .milliseconds(wait)) }
-                guard live?.turn.id == finished.turn.id else { return }
+                guard stillOwnsTurn() else { return }
                 if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                     shouldReloadCanonical = true
                     runtimeSessionID = nil
@@ -5808,6 +5814,7 @@ final class ConversationModel: Identifiable {
                         return try await fetch(fetchID)
                     }).value
                 } catch {
+                    guard stillOwnsTurn() else { return }
                     if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                         shouldReloadCanonical = true
                         runtimeSessionID = nil
@@ -5816,6 +5823,7 @@ final class ConversationModel: Identifiable {
                     if found != .partway { found = TurnRecovery.look(after: error) }
                     continue
                 }
+                guard stillOwnsTurn() else { return }
                 if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                     shouldReloadCanonical = true
                     runtimeSessionID = nil
@@ -5828,10 +5836,11 @@ final class ConversationModel: Identifiable {
                         ?? TranscriptBuilder.holdsTurn(fetched.messages, after: newestBefore, stopped: stoppedByUser) else { continue }
                 transcript = fetched
                 let initialPage = fold(fetched)
-                if live?.turn.id == finished.turn.id, initialPage.changed {
+                if stillOwnsTurn(), initialPage.changed {
                     let generation = rowsGeneration
                     let items = await Self.prepare(initialPage.messages, hasEarlier: initialPage.hasEarlier, hidesSilence: botName != nil)
                     await preloadImages(for: items)
+                    guard stillOwnsTurn() else { return }
                     if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                         shouldReloadCanonical = true
                         runtimeSessionID = nil
@@ -5847,6 +5856,7 @@ final class ConversationModel: Identifiable {
                         if remerged.changed {
                             let rebuilt = await Self.prepare(remerged.messages, hasEarlier: remerged.hasEarlier, hidesSilence: botName != nil)
                             await preloadImages(for: rebuilt)
+                            guard stillOwnsTurn() else { return }
                             if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                                 shouldReloadCanonical = true
                                 runtimeSessionID = nil
@@ -5862,6 +5872,7 @@ final class ConversationModel: Identifiable {
                 }
                 break
             }
+            guard stillOwnsTurn() else { return }
             if isFinishedTurnSuperseded(finished, fetchID: fetchID) {
                 shouldReloadCanonical = true
                 runtimeSessionID = nil
@@ -5869,7 +5880,8 @@ final class ConversationModel: Identifiable {
                 prepared = nil
             }
         }
-        guard let ending = live, ending.turn.id == finished.turn.id else { return }
+        guard stillOwnsTurn(), let ending = live else { return }
+        completedOwnership = true
         // The stored rows take over from the live ones in place (same identities), in one
         // animated step: the reply's actions fade in where it ends instead of shoving it up.
         animateRows {
