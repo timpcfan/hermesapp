@@ -85,7 +85,7 @@ private struct HeldRows {
     mutating func loadEarlier(_ chat: CompactedChat, limit: Int = 200) async {
         let page = await SessionTranscript.above(rows) { chat.page(limit, offset: $0) }
         guard page.status == .loaded else { return }
-        rows = SessionTranscript.merge(earlier: page.messages, before: rows)
+        rows = page.prepending(before: rows)
         hasEarlier = page.hasEarlier
     }
 
@@ -635,5 +635,207 @@ struct CompactedPagingTests {
         }
         #expect(simulatedHasEarlier) // refuses legacy branch count on incomplete history
         #expect(simulatedRows.count == held.rows.count)
+    }
+
+    /// P1-A: Exact ID position in `held` takes precedence over cross-ID `isSameMessage`. When
+    /// independent rows 149 and 150 share role, timestamp, and content, a late page ending at 149
+    /// is behind `held` (`1...150`) and must be rejected as stale instead of rolling back row 150.
+    /// Genuine compaction copies with a higher id (`155 > 150`) are still accepted.
+    @Test func isBehindRejectsLatePageAtIdenticalEarlierRowByExactID() {
+        let sameTime = Date(timeIntervalSince1970: 1_790_000_777)
+        func row(_ id: Int, _ text: String, at time: Date? = nil) -> SessionMessage {
+            SessionMessage(
+                id: id,
+                role: "user",
+                content: .text(text),
+                timestamp: time ?? Date(timeIntervalSince1970: 1_790_000_000 + Double(id))
+            )
+        }
+        let held = (1...148).map { row($0, "m\($0)") }
+            + [row(149, "same", at: sameTime), row(150, "same", at: sameTime)]
+        let latePage = SessionTranscript(
+            sessionID: "s",
+            messages: Array(held.prefix(149)),
+            hasEarlier: false
+        )
+        #expect(latePage.isBehind(held: held))
+        #expect(latePage.isBehind(held.last))
+        #expect(latePage.isStale(rowsChangedSinceFetch: true, held: held, heldSessionID: "s"))
+
+        // Even when row 149 is absent from `held` (only row 150 held), 149 < 150 is still behind.
+        let heldOnly150 = [row(150, "same", at: sameTime)]
+        #expect(latePage.isBehind(held: heldOnly150))
+        #expect(latePage.isBehind(heldOnly150.last))
+
+        // Genuine compaction copy of 150 with higher id 155 is NOT behind.
+        let compactedCopy = SessionTranscript(
+            sessionID: "s",
+            messages: [row(155, "same", at: sameTime)],
+            hasEarlier: true
+        )
+        #expect(!compactedCopy.isBehind(held: held))
+        #expect(!compactedCopy.isBehind(held.last))
+    }
+
+    /// P1-3: A static 353-row compacted chat (`4...153` held, +199 rows then compacted so
+    /// `offset=150` returns `4...203` and `offset=350` returns the 3 re-IDed head rows
+    /// `[353, 354, 355]` with `hasEarlier == false`) must load cleanly in two fetches without
+    /// misclassifying the compacted head as forward drift.
+    @Test func static353RowCompactedChatLoadsHeadWithoutFalseDrift() async {
+        var chat = CompactedChat(rows: 153)
+        var held = HeldRows()
+        held.open(chat) // holds 4...153, hasEarlier == true
+        #expect(held.ids == Array(4...153))
+        #expect(held.hasEarlier)
+
+        chat.add(199)
+        chat.compact() // 353 rows: [353, 354, 355, 4...332, 357...376, 356]
+        #expect(chat.shown.count == 353)
+
+        var offsets: [Int] = []
+        let page = await SessionTranscript.above(held.rows) { offset in
+            offsets.append(offset)
+            return chat.page(200, offset: offset)
+        }
+        #expect(offsets == [150, 350])
+        #expect(page.status == .loaded)
+        #expect(!page.hasEarlier)
+        #expect(page.messages.compactMap(\.id) == [353, 354, 355])
+        #expect(page.messages.map(\.content.text) == ["1", "2", "3"])
+
+        // Direct 153-row compacted head right above held (`offset=150` returns [154,155,156], hasEarlier=false).
+        let directHead = SessionTranscript(
+            sessionID: "s",
+            messages: [
+                SessionMessage(id: 154, role: "user", content: .text("1"), timestamp: Date(timeIntervalSince1970: 1_790_000_001)),
+                SessionMessage(id: 155, role: "user", content: .text("2"), timestamp: Date(timeIntervalSince1970: 1_790_000_002)),
+                SessionMessage(id: 156, role: "user", content: .text("3"), timestamp: Date(timeIntervalSince1970: 1_790_000_003)),
+            ],
+            hasEarlier: false
+        )
+        let directPage = await SessionTranscript.above(held.rows) { _ in directHead }
+        #expect(directPage.status == .loaded)
+        #expect(!directPage.hasEarlier)
+        #expect(directPage.messages.compactMap(\.id) == [154, 155, 156])
+    }
+
+    /// P1-3 cancellation: Cancelling while the first or second upward `fetch` is in flight must
+    /// immediately return `.incomplete` with `hasEarlier == true`, empty messages, and zero extra
+    /// fetches. Uses explicit continuation handshakes so cancellation happens strictly mid-fetch
+    /// without relying on wall-clock sleeps.
+    @Test func aboveCancellationMidFetchStopsImmediatelyWithoutMarkingStart() async {
+        actor Gate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            var calls = 0
+
+            func recordCall() -> Int {
+                calls += 1
+                return calls
+            }
+
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+
+            func markEnteredAndSuspend() async {
+                didEnter = true
+                entered?.resume()
+                entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+
+            func resumeSuspendedFetch() {
+                didRelease = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        var chat = CompactedChat(rows: 352)
+        let held = chat.page(SessionTranscript.firstPage).messages
+        chat.compact()
+        let frozenChat = chat
+
+        // Cancel while the very first fetch is suspended.
+        let gate1 = Gate()
+        let task1 = Task {
+            await SessionTranscript.above(held) { offset in
+                _ = await gate1.recordCall()
+                await gate1.markEnteredAndSuspend()
+                return frozenChat.page(200, offset: offset)
+            }
+        }
+        await gate1.waitUntilEntered()
+        task1.cancel()
+        await gate1.resumeSuspendedFetch()
+        let result1 = await task1.value
+        #expect(result1.status == .incomplete)
+        #expect(result1.hasEarlier)
+        #expect(result1.messages.isEmpty)
+        #expect(await gate1.calls == 1)
+
+        // Cancel while the second fetch is suspended (first fetch returned empty prefix, hasEarlier=true).
+        var chat2 = CompactedChat(rows: 153)
+        let held2 = chat2.page(SessionTranscript.firstPage).messages
+        chat2.add(199)
+        chat2.compact()
+        let frozenChat2 = chat2
+        let gate2 = Gate()
+        let task2 = Task {
+            await SessionTranscript.above(held2) { offset in
+                if await gate2.recordCall() == 2 {
+                    await gate2.markEnteredAndSuspend()
+                }
+                return frozenChat2.page(200, offset: offset)
+            }
+        }
+        await gate2.waitUntilEntered()
+        task2.cancel()
+        await gate2.resumeSuspendedFetch()
+        let result2 = await task2.value
+        #expect(result2.status == .incomplete)
+        #expect(result2.hasEarlier)
+        #expect(result2.messages.isEmpty)
+        #expect(await gate2.calls == 2)
+    }
+
+    /// P1-1: When independent rows 3 (compacted to 155) and 4 share identical role, timestamp, and
+    /// text, `above` trims `[153, 154, 155, 4]` at exact id 4 and `EarlierPage.prepending(before:)`
+    /// preserves all three rows `[153, 154, 155]` above 4 with unique IDs, exact order, and legacy
+    /// branch count 3.
+    @Test func abovePrependingPreservesCompactedHeadDuplicateRightBeforeAnchorAndBranchCount() async {
+        let sameTime = Date(timeIntervalSince1970: 1_790_000_999)
+        func row(_ id: Int, _ text: String, at time: Date? = nil) -> SessionMessage {
+            SessionMessage(
+                id: id,
+                role: "user",
+                content: .text(text),
+                timestamp: time ?? Date(timeIntervalSince1970: 1_790_000_000 + Double(id))
+            )
+        }
+        let held = [row(4, "same", at: sameTime)] + (5...152).map { row($0, "m\($0)") }
+        let earlierFromServer = SessionTranscript(
+            sessionID: "s",
+            messages: [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime), row(4, "same", at: sameTime)],
+            hasEarlier: false
+        )
+        let page = await SessionTranscript.above(held) { _ in earlierFromServer }
+        #expect(page.status == .loaded)
+        #expect(!page.hasEarlier)
+        #expect(page.messages.compactMap(\.id) == [153, 154, 155])
+
+        let combined = page.prepending(before: held)
+        let expectedIDs = [153, 154, 155] + Array(4...152)
+        #expect(combined.compactMap(\.id) == expectedIDs)
+        #expect(Set(combined.compactMap(\.id)).count == combined.count)
+        #expect(combined.count == 152)
+
+        let branch = SessionBranch.decide(at: .before("m4"), in: combined, authority: false, loadedAll: !page.hasEarlier)
+        #expect(branch == .legacy(count: 3))
     }
 }

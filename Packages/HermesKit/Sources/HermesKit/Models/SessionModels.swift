@@ -629,6 +629,13 @@ public struct SessionTranscript: Sendable {
         return SessionTranscript(sessionID: sessionID, messages: appending(toEarlier: held), hasEarlier: heldHasEarlier)
     }
 
+    /// `catchUp` could not read a continuous newest page within its drift budget (concurrent writes
+    /// kept shifting offset pages forward). Callers must keep existing rows without treating this as
+    /// a fresh load or a hard failure.
+    public struct CatchUpIncomplete: Error, Equatable, Sendable {
+        public init() {}
+    }
+
     /// The outcome of paging upward above the earliest row currently held (`above`).
     public enum EarlierStatus: Equatable, Sendable {
         /// Rows above the held prefix were loaded (or the chat truly reached its start).
@@ -652,6 +659,20 @@ public struct SessionTranscript: Sendable {
             self.messages = messages
             self.hasEarlier = hasEarlier
             self.status = status
+        }
+
+        /// Prepends these already-anchored earlier rows before `rows`, deduplicating only by exact
+        /// id. Unlike ``SessionTranscript/merge(earlier:before:)``, this never re-runs cross-id
+        /// compaction anchoring: `above(_:fetch:)` has already trimmed `messages` at `rows.first`,
+        /// so a row right before `rows.first` with a higher compacted id and identical text/time
+        /// is a distinct message that must stay.
+        public func prepending(before rows: [SessionMessage]) -> [SessionMessage] {
+            guard !rows.isEmpty else { return messages }
+            let heldIDs = Set(rows.compactMap(\.id))
+            return messages.filter { row in
+                guard let id = row.id else { return true }
+                return !heldIDs.contains(id)
+            } + rows
         }
     }
 
@@ -693,7 +714,7 @@ public struct SessionTranscript: Sendable {
             }
             return .prepended(prefix + page.messages, hasEarlier: more.hasEarlier)
         }
-        if let moreBoundID, let pageMaxID, moreBoundID > pageMaxID {
+        if more.hasEarlier, let moreBoundID, let pageMaxID, moreBoundID > pageMaxID {
             return .drifted
         }
         let pageIDs = Set(page.messages.compactMap(\.id))
@@ -720,11 +741,13 @@ public struct SessionTranscript: Sendable {
             let initialHeld = holding()
             let size = (restarts == 0 && !initialHeld.isEmpty) ? catchUpPage : (initialHeld.isEmpty ? firstPage : 200)
             var page = try await fetch(size, 0)
+            if Task.isCancelled { return nil }
             var rounds = 0
             var drifted = false
             while !page.reaches(holding()), rounds < maxRounds {
                 if Task.isCancelled { return nil }
                 let more = try await fetch(200, page.messages.count)
+                if Task.isCancelled { return nil }
                 switch stitchEarlier(more, before: page, isFromNewest: true) {
                 case .prepended(let merged, let hasEarlier):
                     page = SessionTranscript(sessionID: page.sessionID, messages: merged, hasEarlier: hasEarlier)
@@ -761,6 +784,9 @@ public struct SessionTranscript: Sendable {
             return EarlierPage(sessionID: "", messages: [], hasEarlier: true, status: .incomplete)
         }
         var page = try await fetch(held.count)
+        if Task.isCancelled {
+            return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+        }
         var rows = page.rows(above: held)
         var rounds = 1
         while page.hasEarlier, rows?.isEmpty != false {
@@ -768,6 +794,9 @@ public struct SessionTranscript: Sendable {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
             let more = try await fetch(held.count + page.messages.count)
+            if Task.isCancelled {
+                return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+            }
             rounds += 1
             switch stitchEarlier(more, before: page, isFromNewest: false) {
             case .prepended(let merged, let hasEarlier):
@@ -794,7 +823,7 @@ public struct SessionTranscript: Sendable {
         let heldIDs = Set(held.compactMap(\.id))
         let newest = Self.newestID(held) ?? .max
         let hasHeldID = messages.contains { row in row.id.map { heldIDs.contains($0) } == true }
-        let tailIsNewer = (messages.last?.id ?? 0) > newest
+        let tailIsNewer = hasEarlier && (messages.last?.id ?? 0) > newest
         return (hasHeldID || tailIsNewer) ? nil : messages
     }
 
@@ -810,20 +839,38 @@ public struct SessionTranscript: Sendable {
     public func isBehind(_ heldNewest: SessionMessage?) -> Bool {
         guard let heldNewest else { return false }
         guard let incoming = messages.last else { return true }
-        if incoming == heldNewest || incoming.isSameMessage(as: heldNewest) { return false }
-        guard let incomingID = incoming.id, let heldID = heldNewest.id else { return true }
-        return incomingID < heldID
+        if incoming == heldNewest { return false }
+        if let incomingID = incoming.id, let heldID = heldNewest.id {
+            if incomingID == heldID { return false }
+            // Compaction copies always receive a higher id than the row they replaced; a lower id
+            // with matching role/time/text is an earlier independent message, never the same row.
+            return incomingID < heldID
+        }
+        return !incoming.isSameMessage(as: heldNewest)
     }
 
     /// Whether this page ends before the rows now held, so applying it after a rebuild would roll
-    /// back rows that arrived since it was fetched (a turn ended, a newer page came). Uses display
-    /// position first (after a compaction the summary sits last with a lower id than the kept rows
-    /// above it), then the highest id held.
+    /// back rows that arrived since it was fetched (a turn ended, a newer page came). Exact id
+    /// display position in `held` takes precedence over cross-id compaction matching so a late
+    /// page ending at an earlier independent row with identical text/time cannot roll back newer
+    /// rows.
     public func isBehind(held: [SessionMessage]) -> Bool {
         guard let heldNewest = held.last else { return false }
         guard let incoming = messages.last else { return true }
-        if incoming == heldNewest || incoming.isSameMessage(as: heldNewest) { return false }
-        if let index = Self.index(of: incoming, in: held), index < held.count - 1 { return true }
+        if incoming == heldNewest { return false }
+        if let id = incoming.id, let index = held.firstIndex(where: { $0.id == id }) {
+            return index < held.count - 1
+        }
+        if incoming.isSameMessage(as: heldNewest) {
+            if let incomingID = incoming.id, let heldID = heldNewest.id {
+                if incomingID > heldID { return false }
+            } else {
+                return false
+            }
+        }
+        if incoming.id == nil, let index = held.firstIndex(where: { $0.isSameMessage(as: incoming) }), index < held.count - 1 {
+            return true
+        }
         guard let incomingNewest = Self.newestID(messages), let heldMax = Self.newestID(held) else {
             return true
         }

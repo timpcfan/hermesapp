@@ -1115,10 +1115,10 @@ struct TranscriptView: View {
             // Everything held is on screen: ask the gateway for the page before it.
             guard conversation.hasEarlierMessages, !conversation.isLoadingEarlier else { return }
             Task {
-                await conversation.loadEarlier()
+                let progressed = await conversation.loadEarlier()
                 // Nothing came before after all: the loading row goes, and VoiceOver on it with it.
                 landVoiceOver()
-                showEarlier()
+                if progressed { showEarlier() }
             }
             return
         }
@@ -1126,10 +1126,10 @@ struct TranscriptView: View {
         // still fill the scroll: asked for at the top, a fast scroll waited there for it.
         if TranscriptWindow.fetchesEarlier(first: first, hasEarlier: conversation.hasEarlierMessages, isLoading: conversation.isLoadingEarlier) {
             Task {
-                await conversation.loadEarlier()
+                let progressed = await conversation.loadEarlier()
                 // A view that reached the top while the page was on its way waits there without
                 // scrolling, so nothing else would show it.
-                showEarlierIfNearTop()
+                if progressed { showEarlierIfNearTop() }
             }
         }
         let target = pageStart(in: all, above: first)
