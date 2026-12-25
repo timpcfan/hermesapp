@@ -1714,6 +1714,7 @@ struct AppBehaviorProbeTests {
             var live: String? = nil
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
+            var latestFetchedSessionID: String? = nil
             var needsReconcile = false
             var checksQueueAfterLoad = false
             var banner: String? = nil
@@ -1991,6 +1992,7 @@ struct AppBehaviorProbeTests {
             var loadState: LoadState = .idle
             var banner: HermesError? = nil
             var lastFetchedAt: Date? = nil
+            var latestFetchedSessionID: String? = nil
             var needsReconcile = false
             var sendOnLoad: String? = nil
             var draft = ""
@@ -2954,6 +2956,7 @@ struct AppBehaviorProbeTests {
             var isTornDown = false
             var isWorking = false
             var isFinishing = false
+            var live: String? = nil
             var isBotChat = true
             var botName: String? = "alpha"
             var roster: RosterProbe? = nil
@@ -2992,6 +2995,7 @@ struct AppBehaviorProbeTests {
             var drainCalls = 0
             var sendCalls = 0
             var keptResult: KeptCopy? = nil
+            var latestFetchedSessionID: String? = nil
             var onFetchLatest: ((String) async throws -> SessionTranscript)?
 
             func keptTranscript() async -> KeptCopy? { keptResult }
@@ -3699,6 +3703,506 @@ struct AppBehaviorProbeTests {
         """#
         let output = try AppProbe.run(program)
         #expect(output.contains("r3-2 search focus probe passed"))
+    }
+
+    /// R5 P1-2 & P1-3: Exercises the real `ConversationModel` cached-scroll-up + outbox settlement
+    /// path and Bot Chat canonical-switch + `ensureRuntime` + `reloadBotChat` path:
+    /// 1. Scrolling up on a cached transcript (`251...400` -> `52...400`) before the slow initial
+    ///    `reload()` has applied a fresh latest page must NEVER settle/re-queue `keptFromBefore`
+    ///    item 401 into Up Next; once the fresh latest page arrives with row 401, it settles as
+    ///    arrived; and if the fresh latest page confirms row 401 never arrived, it settles as held.
+    /// 2. When a connected Bot Chat's canonical switches `A -> B` and `reloadBotChat` suspends in
+    ///    async `prepare`, the old runtime A must ALREADY be invalidated before `prepare`, a user
+    ///    send started during `prepare` via real `ensureRuntime()` must attach and target `sess-B`
+    ///    (never reusing `rt-A` or resuming `sess-A`), and when `applyLoaded` returns `false` due
+    ///    to the active turn, `reloadBotChat` must NOT prematurely mark `seenChat = B` or run
+    ///    `settleOutbox()`.
+    @Test func realCachedScrollUpAndCanonicalSendGuards() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
+        let coldStart = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
+        let submitCheck = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/SubmitCheck.swift")
+        let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
+        let loadEarlier = try AppProbe.declaration(in: model, signature: "func loadEarlier() async -> Bool")
+        let startsWhere = try AppProbe.declaration(in: model, signature: "private func startsWhere(_ rows: [SessionMessage]) -> Bool")
+        let fetchLatest = try AppProbe.declaration(in: model, signature: "private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript")
+        let reload = try AppProbe.declaration(in: model, signature: "func reload(attaching: Bool)")
+        let reloadBotChat = try AppProbe.declaration(in: model, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
+        let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
+        let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
+        let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
+        let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
+        let settleOutbox = try AppProbe.declaration(in: model, signature: "private func settleOutbox(")
+        let botRosterChanged = try AppProbe.declaration(in: model, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
+        let ensureRuntime = try AppProbe.declaration(in: model, signature: "private func ensureRuntime() async throws -> String")
+        let attachForSendSrc = try AppProbe.declaration(in: model, signature: "private func attachForSend() async throws -> String")
+        let attachGatewayChatSrc = try AppProbe.declaration(in: model, signature: "fileprivate func attachGatewayChat(patient: Bool = false) async -> Bool?")
+        let runGatewayTurnSrc = try AppProbe.declaration(in: model, signature: "fileprivate func runGatewayTurn(text: String, images: [ImageAttachment], files: [FileAttachment], messageID: UUID) async")
+        #expect(attachForSendSrc.contains("sessionID != canonical"))
+        #expect(attachGatewayChatSrc.contains("guard !isTornDown, sessionID == stored else { return nil }"))
+        #expect(attachGatewayChatSrc.contains("canonical != stored"))
+        #expect(runGatewayTurnSrc.contains("if canonicalSwitches < 3"))
+        #expect(runGatewayTurnSrc.contains("await takeBack(staged, runtime: runtime, roster: roster)"))
+        #expect(runGatewayTurnSrc.contains("restoreDraft("))
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        import OSLog
+
+        public enum JSONValue: Equatable, Sendable {
+            case string(String), number(Double), bool(Bool), null
+            var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+        }
+        public struct ToolCall: Equatable, Sendable { public var id: String; public var name: String; public var arguments: String }
+        public enum MessageContent: Equatable, Sendable {
+            case text(String)
+            public var text: String { switch self { case .text(let s): return s } }
+        }
+        public struct SessionMessage: Equatable, Sendable {
+            public var id: Int?
+            public var role: String
+            public var content: MessageContent
+            public var toolCalls: [ToolCall] = []
+            public var toolCallID: String? = nil
+            public var timestamp: Date? = nil
+            public var displayKind: String? = nil
+            public var isWaitingInQueue: Bool = false
+
+            public func isSameMessage(as other: SessionMessage) -> Bool {
+                if let a = id, let b = other.id, a == b { return true }
+                guard let a = timestamp, let b = other.timestamp,
+                      abs(a.timeIntervalSince(b)) < 0.001,
+                      role == other.role,
+                      content == other.content,
+                      toolCallID == other.toolCallID,
+                      toolCalls.map(\.id) == other.toolCalls.map(\.id) else { return false }
+                return true
+            }
+        }
+        \#(sessionTranscriptDecl)
+        \#(coldStart.replacingOccurrences(of: "import Foundation", with: ""))
+        \#(submitCheck.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum LoadState: Equatable { case idle, loading, loaded, failed(HermesError) }
+        enum HermesError: Error, Equatable {
+            case notFound(message: String?)
+            case invalidResponse(String)
+            static func botMode(_ e: any Error) -> HermesError { .invalidResponse("\(e)") }
+        }
+        enum GatewaySocket { enum Failure: Error { case notConnected } }
+        struct GatewayRPCError: Error { var code: Int }
+        enum BackendClient {
+            enum Failure: Error { case http(Int, String?) }
+            static func isSlowAnswer(_ e: any Error) -> Bool { false }
+            static func isUnroutedPath(_ s: String) -> Bool { false }
+        }
+        enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
+        enum ConnectionLog { static let logger = Logger(subsystem: "probe", category: "test") }
+        enum TranscriptCache { struct Entry { var sessionID: String?; var messages: [SessionMessage]; var hasEarlier: Bool } }
+        struct QueuedFollowUp: Equatable {
+            enum Note { case mayHaveArrived }
+            var text: String
+            var isHeld = false
+            var note: Note? = nil
+        }
+        struct KeptOutboxItem { var message: QueuedFollowUp; var sentAt: Date; var knownNewestID: Int? }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil; var messageCount: Int? = nil; var preview: String? = nil }
+        struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil; var activitySession: BotSession? = nil }
+        struct BotChatMark: Equatable {
+            var count: Int?; var preview: String?
+            init(_ s: BotSession) { count = s.messageCount; preview = s.preview }
+        }
+        struct ReplayCursor {}
+        struct SessionCall { var method: String; var params: [String: JSONValue] }
+        enum SessionWire { static func createBotChat(profile: String, sessionAuthority: Bool) -> [String: JSONValue] { [:] } }
+        struct WorkspaceStub { var client: Int? = 1 }
+
+        final class RosterStub: @unchecked Sendable {
+            var isConnected = true
+            var bots: [String: BotProfile] = [:]
+            var resolveCalls = 0
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func retryNow() {}
+            func resolveBotChat(_ name: String) async throws -> String? {
+                resolveCalls += 1
+                return bots[name]?.canonicalSession?.resolvedID
+            }
+            func request(_ builder: (Bool) -> SessionCall) async throws -> [String: JSONValue] {
+                ["session_id": .string("rt-created"), "stored_session_id": .string("sess-created")]
+            }
+            func request(_ method: String, _ params: [String: JSONValue]) async throws -> [String: JSONValue] { [:] }
+        }
+
+        @MainActor
+        final class Probe {
+            private struct FoldedPage {
+                var messages: [SessionMessage]
+                var hasEarlier: Bool
+                var changed: Bool
+            }
+
+            var isTornDown = false
+            var isBotChat = false
+            var botName: String? = nil
+            var botChatTitle = "Bot"
+            var roster: RosterStub? = nil
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var canUseBackend = false
+            var canLoadTranscript = true
+            var usesGateway = false
+            var stableKey: String? = "k"
+            var sessionID: String? = "s1"
+            var runtimeSessionID: String? = nil
+            var replayCursor = ReplayCursor()
+            var rawMessages: [SessionMessage] = []
+            var items: [String] = []
+            var turnReceipts: [String] = []
+            var hasEarlierMessages = false
+            var isLoadingEarlier = false
+            var isWorking = false
+            var isFinishing = false
+            var live: String? = nil
+            var pendingUser: String? = nil
+            var turnInFlight: Bool { pendingUser != nil || live != nil }
+            var loadState: LoadState = .idle
+            var banner: HermesError? = nil
+            var lastFetchedAt: Date? = nil
+            var latestFetchedSessionID: String? = nil
+            var needsReconcile = false
+            var sendOnLoad: String? = nil
+            var draft = ""
+            var waitingChat: String? = nil
+            var checksQueueAfterLoad = false
+            var quietRetries = 0
+            var quietRetry: Task<Void, Never>? = nil
+            var loadTask: Task<Void, Never>? = nil
+            var loadEarlierTask: Task<Bool, Never>? = nil
+            var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
+            var fetchAgain = false
+            var reconnectGeneration = 0
+            var rowsGeneration = 0
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+            var keptFromBefore: [KeptOutboxItem] = []
+            var queue: [QueuedFollowUp] = []
+            var isFetching: Bool { fetchToken != nil }
+
+            var cachedEntry: TranscriptCache.Entry? = nil
+            var attachedForSendSessions: [String?] = []
+            var attachedGatewaySessions: [String?] = []
+            var saveOutboxCalls = 0
+            var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
+            nonisolated(unsafe) static var onPrepare: (([SessionMessage]) async -> [String])? = nil
+
+            func keptTranscript() async -> TranscriptCache.Entry? { cachedEntry }
+            func historyUnderTurn(_ messages: [SessionMessage]) -> [SessionMessage] { messages }
+            func latest(_ page: SessionTranscript, overKept kept: TranscriptCache.Entry?, id: String) async throws -> SessionTranscript { page }
+            func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript {
+                try await onFetchPage!(id, limit, offset)
+            }
+            static func prepare(_ messages: [SessionMessage], hasEarlier: Bool, hidesSilence: Bool, warming end: Int = 0) async -> [String] {
+                if let onPrepare { return await onPrepare(messages) }
+                return messages.map(\.content.text)
+            }
+            func preloadImages(for built: [String]) async {}
+            func rebuild(from messages: [SessionMessage], built: [String]? = nil) {
+                rawMessages = messages
+                items = built ?? messages.map(\.content.text)
+                rowsGeneration += 1
+            }
+            func saveCache() {}
+            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func send() {}
+            func settleLostTurn() {}
+            func settleUncertainTurn() {}
+            func attachGatewayChat() async -> Bool? {
+                attachedGatewaySessions.append(sessionID)
+                runtimeSessionID = sessionID.map { "rt-\($0)" }
+                return true
+            }
+            func attachForSend() async throws -> String {
+                attachedForSendSessions.append(sessionID)
+                let rt = "rt-\(sessionID ?? "nil")"
+                runtimeSessionID = rt
+                return rt
+            }
+            func ensureChatRuntime() async throws -> String { "rt-chat" }
+            func askUnheardRun() async {}
+            func drainQueueIfIdle(afterLoad: Bool) {}
+            func animateRows(_ body: () -> Void) { body() }
+            func saveOutbox() { saveOutboxCalls += 1 }
+            func reload() { reload(attaching: true) }
+
+            \#(loadEarlier)
+            \#(startsWhere)
+            \#(fetchLatest)
+            \#(reload)
+            \#(reloadBotChat)
+            \#(isQuietlyRetryable)
+            \#(retriesQuietly)
+            \#(fold)
+            \#(commitPage)
+            \#(merge)
+            \#(applyLoaded)
+            \#(showKept)
+            \#(settleOutbox)
+            \#(botRosterChanged)
+            \#(ensureRuntime)
+
+            func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
+        }
+
+        func row(_ id: Int, _ text: String) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        actor SyncGate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+            func enterAndSuspend() async {
+                didEnter = true
+                entered?.resume()
+                entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+            func resumeSuspended() {
+                didRelease = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        Task { @MainActor in
+            // 1. R5 P1-2: Normal chat relaunches with cached 251...400; outbox item was already stored
+            // as row 401 on the server. Initial reload's fetchLatest is slow; user scrolls up first
+            // (`52...251` -> `52...400`). Must NOT prematurely settle/re-queue 401 into Up Next!
+            do {
+                let p = Probe()
+                p.sessionID = "s1"
+                p.loadState = .idle
+                let cachedRows = (251...400).map { row($0, "m\($0)") }
+                p.cachedEntry = TranscriptCache.Entry(sessionID: "s1", messages: cachedRows, hasEarlier: true)
+                let row401Time = Date(timeIntervalSince1970: 1_790_000_401)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: row401Time, knownNewestID: 400)]
+
+                let latestGate = SyncGate()
+                p.onFetchPage = { id, limit, offset in
+                    if offset == 0 {
+                        await latestGate.enterAndSuspend()
+                        let slice = (378...401).map { row($0, "m\($0)") }
+                        return SessionTranscript(sessionID: id, messages: slice, hasEarlier: true)
+                    }
+                    // loadEarlier() at offset == 150 returns 52...251
+                    let slice = (52...251).map { row($0, "m\($0)") }
+                    return SessionTranscript(sessionID: id, messages: slice, hasEarlier: true)
+                }
+
+                p.reload(attaching: true)
+                await latestGate.waitUntilEntered()
+                // Wait for showKept to display cached 251...400 while fetchLatest is still suspended.
+                while p.rawMessages.isEmpty { await Task.yield() }
+                precondition(p.rawMessages.first?.id == 251 && p.rawMessages.last?.id == 400, "P1-2 setup: cache did not show")
+
+                // User scrolls up BEFORE the fresh latest page arrives!
+                let progressed = await p.loadEarlier()
+                precondition(progressed && p.rawMessages.first?.id == 52 && p.rawMessages.last?.id == 400,
+                             "P1-2 setup: cached scroll-up did not prepend 52...251")
+                precondition(p.keptFromBefore.count == 1 && p.queue.isEmpty,
+                             "R5 P1-2: cached scroll-up prematurely settled/re-queued row 401 before fresh latest page arrived! kept=\(p.keptFromBefore.count) queue=\(p.queue.count)")
+
+                // Now the slow latest page returns with row 401 -> must settle as ARRIVED (no duplicate in Up Next)!
+                await latestGate.resumeSuspended()
+                await p.loadTask?.value
+                precondition(p.rawMessages.last?.id == 401, "R5 P1-2: latest page did not merge row 401")
+                precondition(p.keptFromBefore.isEmpty && p.queue.isEmpty,
+                             "R5 P1-2: fresh latest page with row 401 did not settle outbox cleanly! kept=\(p.keptFromBefore.count) queue=\(p.queue.count)")
+            }
+
+            // 1b. R5 P1-2 negative check: once a fresh latest page genuinely confirms row 401 never
+            // arrived (server still ends at 400) and history covers 400, outbox DOES move to Up Next.
+            do {
+                let p = Probe()
+                p.sessionID = "s1"
+                p.loadState = .idle
+                let cachedRows = (251...400).map { row($0, "m\($0)") }
+                p.cachedEntry = TranscriptCache.Entry(sessionID: "s1", messages: cachedRows, hasEarlier: true)
+                let row401Time = Date(timeIntervalSince1970: 1_790_000_401)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: row401Time, knownNewestID: 400)]
+                p.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: (377...400).map { row($0, "m\($0)") }, hasEarlier: true)
+                }
+                p.reload(attaching: true)
+                await p.loadTask?.value
+                precondition(p.keptFromBefore.isEmpty && p.queue.count == 1 && p.queue[0].isHeld,
+                             "R5 P1-2 negative: fresh latest page without row 401 should hold item in Up Next")
+            }
+
+            // 2. R5 P1-3: Connected to A (`sessionID="sess-A"`, `runtimeSessionID="rt-A"`).
+            // Canonical switches A -> B; B's transcript returns and suspends in `prepare`.
+            // Before `prepare` completes:
+            //   (a) old runtime A must already be invalidated (`runtimeSessionID == nil`),
+            //   (b) a send started during `prepare` via real `ensureRuntime()` must attach `sess-B`
+            //       and return `"rt-sess-B"` (NEVER `"rt-A"` or `"sess-A"`),
+            //   (c) when `prepare` finishes and `applyLoaded` returns `false` because a turn is now
+            //       in flight, `reloadBotChat` must NOT mark `seenChat = BotChatMark(B)` or settle outbox!
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                let botA = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A", lastActive: Date(), messageCount: 1, preview: "from-A"))
+                let botB = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B", lastActive: Date().addingTimeInterval(5), messageCount: 2, preview: "from-B"))
+                roster.bots["alpha"] = botA
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "from-A")]
+                p.items = ["from-A"]
+                p.loadState = .loaded
+                p.seenChat = BotChatMark(botA.canonicalSession!)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "pending"), sentAt: Date(), knownNewestID: 1)]
+
+                let prepareGate = SyncGate()
+                Probe.onPrepare = { msgs in
+                    await prepareGate.enterAndSuspend()
+                    return msgs.map(\.content.text)
+                }
+                p.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: [row(10, "from-B")], hasEarlier: false)
+                }
+
+                // Canonical moves A -> B and reloadBotChat fetches B, suspending in prepare.
+                roster.bots["alpha"] = botB
+                p.reload(attaching: true)
+                await prepareGate.waitUntilEntered()
+
+                // (a) Old runtime A must ALREADY be invalidated before async prepare!
+                precondition(p.runtimeSessionID == nil,
+                             "R5 P1-3: old runtime A survived into async prepare (\(String(describing: p.runtimeSessionID)))")
+
+                // (b) User sends while B is suspended in prepare -> ensureRuntime MUST target sess-B!
+                p.isWorking = true
+                p.live = "user-turn"
+                let runtime: String
+                do {
+                    runtime = try await p.invokeEnsureRuntime()
+                } catch {
+                    fatalError("R5 P1-3: ensureRuntime threw \(error)")
+                }
+                precondition(runtime == "rt-sess-B",
+                             "R5 P1-3: send during prepare reused stale runtime (\(runtime)) instead of sess-B!")
+                precondition(p.attachedForSendSessions == ["sess-B"],
+                             "R5 P1-3: attachForSend targeted wrong session (\(p.attachedForSendSessions))")
+
+                // (c) Resume prepare -> applyLoaded returns false due to active turn -> must NOT mark seenChat=B or settle outbox!
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+                precondition(p.seenChat != BotChatMark(botB.canonicalSession!),
+                             "R5 P1-3: reloadBotChat prematurely recorded seenChat=B even though applyLoaded returned false!")
+                precondition(p.keptFromBefore.count == 1 && p.queue.isEmpty,
+                             "R5 P1-3: reloadBotChat prematurely settled outbox even though applyLoaded returned false!")
+            }
+
+            // 2b. R5 P1-3: Even if `botRosterChanged` fires before reload starts, old runtime A is
+            // invalidated immediately; and even if roster's `canonicalSession` is nil during `prepare`,
+            // clearing stale `sessionID` before `prepare` forces `ensureRuntime()` to resolve B via
+            // `resolveBotChat` instead of re-attaching stale `sess-A`!
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                let sessionA = BotSession(id: "sess-A", lastActive: Date(), messageCount: 1, preview: "A")
+                let sessionB = BotSession(id: "sess-B", lastActive: Date().addingTimeInterval(5), messageCount: 2, preview: "B")
+                let botA = BotProfile(name: "alpha", canonicalSession: sessionA, activitySession: sessionA)
+                let botB = BotProfile(name: "alpha", canonicalSession: sessionB, activitySession: sessionB)
+                roster.bots["alpha"] = botA
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.loadState = .loaded
+                p.seenChat = BotChatMark(sessionA)
+                p.seenActivity = sessionA.lastActive
+                // First verify botRosterChanged immediately drops stale rt-A even before fetch completes.
+                roster.bots["alpha"] = botB
+                let fetchGate = SyncGate()
+                p.onFetchPage = { id, _, _ in
+                    await fetchGate.enterAndSuspend()
+                    return SessionTranscript(sessionID: id, messages: [row(10, "B")], hasEarlier: false)
+                }
+                p.botRosterChanged(botB, previous: botA)
+                precondition(p.runtimeSessionID == nil, "R5 P1-3: botRosterChanged did not immediately clear stale rt-A")
+                await fetchGate.waitUntilEntered()
+                p.isTornDown = true
+                await fetchGate.resumeSuspended()
+                await p.loadTask?.value
+            }
+
+            // 2c. R5 P1-3: Clearing stale sessionID + runtimeSessionID before async prepare ensures
+            // a send started during prepare cannot re-attach stale sess-A even before prepare finishes!
+            do {
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                let prepareGate = SyncGate()
+                Probe.onPrepare = { msgs in
+                    await prepareGate.enterAndSuspend()
+                    return msgs.map(\.content.text)
+                }
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(1, "from-A")]
+                p.items = ["from-A"]
+                p.loadState = .loaded
+                p.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: [row(10, "from-B")], hasEarlier: false)
+                }
+                p.reload(attaching: true)
+                await prepareGate.waitUntilEntered()
+                precondition(p.sessionID == nil && p.runtimeSessionID == nil,
+                             "R5 P1-3 (2c): stale sessionID/runtimeSessionID were not cleared before async prepare!")
+                p.isWorking = true
+                p.live = "turn"
+                let runtime: String
+                do {
+                    runtime = try await p.invokeEnsureRuntime()
+                } catch {
+                    fatalError("R5 P1-3 (2c): ensureRuntime threw \(error)")
+                }
+                precondition(runtime == "rt-sess-B" && p.attachedForSendSessions == ["sess-B"],
+                             "R5 P1-3 (2c): failed to attach sess-B when sessionID cleared before prepare (\(runtime), \(p.attachedForSendSessions))")
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+            }
+
+            print("r5 cached-scroll-up + canonical-send probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r5 cached-scroll-up + canonical-send probe passed"))
     }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {

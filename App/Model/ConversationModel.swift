@@ -230,6 +230,9 @@ final class ConversationModel: Identifiable {
     private(set) var isLoadingEarlier = false
     /// When the transcript last arrived from the gateway: a reconnect right after needn't fetch it again.
     @ObservationIgnored private var lastFetchedAt: Date?
+    /// Session whose latest transcript page was actually fetched and applied in this run, so
+    /// `settleOutbox()` never settles pre-relaunch items against disk cache or cached scroll-ups.
+    @ObservationIgnored private var latestFetchedSessionID: String?
     /// The transcript load under way, if any.
     @ObservationIgnored private var fetchToken: UUID?
     /// Whether the active `loadTask` is a foreground load (`attaching: true`) rather than a
@@ -1766,8 +1769,9 @@ final class ConversationModel: Identifiable {
                         await showHistoryUnderTurn(transcript)
                         return
                     }
-                    await applyLoaded(transcript, startedAt: fetchGeneration)
-                    guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
+                    let applied = await applyLoaded(transcript, startedAt: fetchGeneration)
+                    guard fetchToken == token, !Task.isCancelled, !isTornDown, applied else { return }
+                    latestFetchedSessionID = sessionID
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                     loadState = .loaded
                     settleOutbox()
@@ -1826,6 +1830,7 @@ final class ConversationModel: Identifiable {
                     if waitingChat != nil, isMissingSession {
                         // A new chat whose message went out before a relaunch and that Hermes never
                         // stored: it didn't get the message, which waits in Up Next for a Send.
+                        latestFetchedSessionID = sessionID
                         loadState = .loaded
                         settleOutbox()
                         return
@@ -6053,7 +6058,7 @@ final class ConversationModel: Identifiable {
     /// Next, held (`QueuedFollowUp.isHeld`) for the person to send or delete. Never sent again by
     /// itself: Hermes may have it stored in another form (mentions, files, skills), or later.
     private func settleOutbox() {
-        guard !keptFromBefore.isEmpty else { return }
+        guard !keptFromBefore.isEmpty, let sessionID, latestFetchedSessionID == sessionID else { return }
         let kept = keptFromBefore
         var stillPending = kept
         stillPending.removeAll(keepingCapacity: true)
@@ -6585,9 +6590,19 @@ extension ConversationModel {
                             }
                             return
                         }
-                        guard !isWorking, !isFinishing else {
+                        guard !isWorking, !isFinishing, live == nil else {
                             await showHistoryUnderTurn(transcript)
                             return
+                        }
+                        let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
+                        if sessionID != targetSessionID {
+                            // Old session is no longer canonical: invalidate its runtime and clear
+                            // the stale session ID before async `prepare` so a send started
+                            // meanwhile cannot reuse or re-attach the old session.
+                            runtimeSessionID = nil
+                            if sessionID != nil {
+                                sessionID = nil
+                            }
                         }
                         let applied = await applyLoaded(transcript, startedAt: fetchGeneration, canCommit: isStillCanonical)
                         guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
@@ -6605,13 +6620,17 @@ extension ConversationModel {
                             }
                             return
                         }
-                        if applied {
-                            let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
-                            if sessionID != targetSessionID {
-                                sessionID = targetSessionID
-                                runtimeSessionID = nil
+                        guard applied else {
+                            if isWorking || isFinishing || live != nil {
+                                await showHistoryUnderTurn(transcript)
                             }
+                            return
                         }
+                        if sessionID != targetSessionID {
+                            sessionID = targetSessionID
+                            runtimeSessionID = nil
+                        }
+                        latestFetchedSessionID = sessionID
                         LoadTrace.mark(stableKey, "applied \(items.count) items")
                     } else if let movedTo = roster.bot(named: botName)?.canonicalSession?.resolvedID {
                         LoadTrace.mark(stableKey, "canonical appeared (\(movedTo)) mid-load; reloading")
@@ -6753,6 +6772,12 @@ extension ConversationModel {
     private func attachForSend() async throws -> String {
         for attempt in 0..<4 {
             if attempt > 0 { try await Task.sleep(for: .seconds(Double(attempt))) }
+            if let botName, let roster,
+               let canonical = roster.bot(named: botName)?.canonicalSession?.resolvedID,
+               sessionID != canonical {
+                sessionID = canonical
+                runtimeSessionID = nil
+            }
             let began = Date.now
             if await attachGatewayChat(patient: true) != nil, let runtimeSessionID { return runtimeSessionID }
             // A slow refusal is a busy gateway, not a settling turn: trying again would only wait longer.
@@ -6784,6 +6809,12 @@ extension ConversationModel {
                 return SessionCall(method: "session.resume", params: params)
             }
             guard let runtime = snapshot["session_id"]?.stringValue else { return nil }
+            guard !isTornDown, sessionID == stored else { return nil }
+            if let botName,
+               let canonical = roster.bot(named: botName)?.canonicalSession?.resolvedID,
+               canonical != stored {
+                return nil
+            }
             // What `session.detach` names when this chat lets go of its session (Hermes 1.0).
             attachedSubscriptionID = snapshot["subscription_id"]?.stringValue
             if runtime != runtimeSessionID {
@@ -6896,6 +6927,12 @@ extension ConversationModel {
     }
 
     private func ensureRuntime() async throws -> String {
+        if let botName, let roster,
+           let canonical = roster.bot(named: botName)?.canonicalSession?.resolvedID,
+           sessionID != canonical {
+            sessionID = canonical
+            runtimeSessionID = nil
+        }
         if let runtimeSessionID { return runtimeSessionID }
         guard let botName else { return try await ensureChatRuntime() }
         guard let roster else { throw GatewaySocket.Failure.notConnected }
@@ -6942,6 +6979,7 @@ extension ConversationModel {
         defer { transcription?.cancel() }
         var submitted: SentPrompt?
         var tries = 0
+        var canonicalSwitches = 0
         let videoCount = files.filter(\.isVideo).count
         var retriedLegacyVideo = false
         // Photos and videos staged for this message and not taken back yet (`StagedImages`).
@@ -7066,6 +7104,29 @@ extension ConversationModel {
                 await prepareInAppBrowser(.socket(sessionID: runtime))
                 await announceClient(runtime: runtime, prompt: prompt)
                 try Task.checkCancellation()
+                if let botName,
+                   let canonical = roster.bot(named: botName)?.canonicalSession?.resolvedID,
+                   sessionID != canonical {
+                    if !staged.isEmpty {
+                        await takeBack(staged, runtime: runtime, roster: roster)
+                        staged = StagedImages()
+                    }
+                    sessionID = canonical
+                    runtimeSessionID = nil
+                    if canonicalSwitches < 3 {
+                        canonicalSwitches += 1
+                        continue sending
+                    }
+                    discardHandTypedPrompt(submissionID: messageID.uuidString)
+                    isBotTurnOpen = false
+                    restoreDraft(
+                        text: text,
+                        images: images,
+                        files: files,
+                        error: HermesError.invalidResponse("This Bot switched chats before sending. Try again.")
+                    )
+                    return
+                }
                 turnGate.send()
                 submitted = SentPrompt(at: .now, knownNewestID: SessionTranscript.newestID(rawMessages))
                 waitingChatLeft()
@@ -9427,6 +9488,11 @@ extension ConversationModel {
     func botRosterChanged(_ bot: BotProfile, previous: BotProfile?) {
         // A turn shown here, even one whose reply is in, ends with its own fetch (`applyLoaded`).
         guard !isTornDown, !isWorking, !isFinishing, live == nil else { return }
+        if let canonicalID = bot.canonicalSession?.resolvedID,
+           let currentSessionID = sessionID,
+           canonicalID != currentSessionID {
+            runtimeSessionID = nil
+        }
         // Still on its placeholder with no load under way and none waiting its turn
         // (`retriesQuietly`): the roster is here, so the chat can load.
         if BotChatColdStart.shouldReloadOnRosterChange(
