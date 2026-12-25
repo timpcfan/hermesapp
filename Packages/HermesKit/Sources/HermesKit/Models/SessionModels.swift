@@ -703,7 +703,13 @@ public struct SessionTranscript: Sendable {
         let pageMaxID = newestID(page.messages)
         let moreBoundID = isFromNewest ? newestID(more.messages) : more.messages.last?.id
         if let end = earlierAnchor(of: page.messages, in: more.messages) {
-            if let moreBoundID, let pageMaxID, moreBoundID > pageMaxID {
+            // Two pages of the same read must agree on exact ID at the join boundary: a cross-ID
+            // anchor here means compaction re-IDed rows between fetching `page` and fetching `more`.
+            if let anchorID = more.messages[end].id, let pageFirstID = page.messages.first?.id, anchorID != pageFirstID {
+                return .drifted
+            }
+            let anchorBoundID = more.hasEarlier ? moreBoundID : more.messages.last?.id
+            if let anchorBoundID, let pageMaxID, anchorBoundID > pageMaxID {
                 return .drifted
             }
             if end == 0 {
@@ -754,8 +760,26 @@ public struct SessionTranscript: Sendable {
             var hadPartialOverlap = false
             while !page.reaches(holding()), rounds < maxRounds {
                 if Task.isCancelled { return nil }
-                let more = try await fetch(200, page.messages.count)
+                let fetchOffset = page.messages.count
+                var more = try await fetch(200, fetchOffset)
                 if Task.isCancelled { return nil }
+                if earlierAnchor(of: page.messages, in: more.messages) == nil,
+                   let suspiciousOverlap = Self.crossIDBoundarySuffixLength(of: more.messages, matchingPrefixOf: page.messages) {
+                    if Task.isCancelled || rounds + 1 >= maxRounds {
+                        drifted = true
+                        break
+                    }
+                    let overlap = min(page.messages.count, max(4, suspiciousOverlap + 1))
+                    let confirmed = try await fetch(200, max(0, fetchOffset - overlap))
+                    if Task.isCancelled { return nil }
+                    rounds += 1
+                    guard let anchor = earlierAnchor(of: page.messages, in: confirmed.messages),
+                          confirmed.messages[anchor].id == page.messages.first?.id else {
+                        drifted = true
+                        break
+                    }
+                    more = confirmed
+                }
                 switch stitchEarlier(more, before: page, isFromNewest: true) {
                 case .prepended(let merged, let hasEarlier, let overlapped):
                     if overlapped { hadPartialOverlap = true }
@@ -835,11 +859,29 @@ public struct SessionTranscript: Sendable {
             if Task.isCancelled || rounds >= maxRounds {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
-            let more = try await fetch(held.count + page.messages.count)
+            let fetchOffset = held.count + page.messages.count
+            var more = try await fetch(fetchOffset)
             if Task.isCancelled {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
             rounds += 1
+            if Self.earlierAnchor(of: page.messages, in: more.messages) == nil,
+               let suspiciousOverlap = Self.crossIDBoundarySuffixLength(of: more.messages, matchingPrefixOf: page.messages) {
+                if Task.isCancelled || rounds >= maxRounds {
+                    return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+                }
+                let overlap = min(page.messages.count, max(4, suspiciousOverlap + 1))
+                let confirmed = try await fetch(max(0, fetchOffset - overlap))
+                if Task.isCancelled {
+                    return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+                }
+                rounds += 1
+                guard let anchor = Self.earlierAnchor(of: page.messages, in: confirmed.messages),
+                      confirmed.messages[anchor].id == page.messages.first?.id else {
+                    return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
+                }
+                more = confirmed
+            }
             switch stitchEarlier(more, before: page, isFromNewest: false) {
             case .prepended(let merged, let hasEarlier, _):
                 page.messages = merged

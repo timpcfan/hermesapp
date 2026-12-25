@@ -1210,4 +1210,79 @@ struct CompactedPagingTests {
         #expect(Array(held.ids.prefix(4)) == Array(chat.ids.prefix(4)))
         #expect(SessionBranch.decide(at: .before("m4"), in: held.rows, authority: false, loadedAll: !held.hasEarlier) == .legacy(count: 3))
     }
+
+    /// R5 P1-1: Compaction occurring between multi-page upward fetches must never stitch re-IDed
+    /// head rows (`[352,353,354]` = original `1,2,3`) in front of pre-compaction `[2,3,...]` as
+    /// `1,2,3,2,3,4...` or falsely mark history complete (`hasEarlier == false`). Rejecting the
+    /// inconsistent mixed snapshot lets a retry cleanly resolve `[352]` (`1,2,3,4...151`) with
+    /// unique IDs; mid-catchUp compaction likewise restarts cleanly instead of duplicating rows.
+    @Test func midPagingCompactionNeverDuplicatesRowsOrFalselyMarksStart() async {
+        // 1A: Exact R5 P1-1 upward paging scenario:
+        // Held = 2...151 (150 rows). Server grows to 351 rows (1...351).
+        // Round 1 (`offset = 150`) returns 2...201 (`hasEarlier = true`).
+        // Before Round 2: server compacts (re-IDs 1,2,3 -> 352,353,354) and adds 1 row (353 total),
+        // so `offset = 350` returns `[352,353,354]` (`hasEarlier = false`, messages 1,2,3).
+        do {
+            var chat = CompactedChat(rows: 151)
+            var held = HeldRows()
+            held.open(chat)
+            #expect(held.ids == Array(2...151))
+            #expect(held.hasEarlier)
+
+            chat.add(200) // 1...351 (351 rows)
+            #expect(chat.shown.count == 351)
+
+            var fetchCount = 0
+            let mixed = await SessionTranscript.above(held.rows) { offset in
+                fetchCount += 1
+                let page = chat.page(200, offset: offset)
+                if fetchCount == 1 {
+                    // Compaction + 1 new row occurs between Round 1 and Round 2!
+                    chat.compact()
+                    chat.add(1) // 353 rows: [352, 353, 354, 4...331, 356...375, 355, 376]
+                }
+                return page
+            }
+            #expect(chat.shown.count == 353)
+            // Must reject the inconsistent mixed snapshot instead of producing 1,2,3,2,3,4...
+            #expect(mixed.status == .incomplete)
+            #expect(mixed.hasEarlier)
+            #expect(mixed.messages.isEmpty)
+
+            // Retry against the now-static compacted server cleanly prepends only message 1!
+            let retry = await SessionTranscript.above(held.rows) { offset in
+                chat.page(200, offset: offset)
+            }
+            #expect(retry.status == .loaded)
+            #expect(!retry.hasEarlier)
+            #expect(retry.messages.map(\.content.text) == ["1"])
+            let combined = retry.prepending(before: held.rows)
+            #expect(combined.map(\.content.text) == (1...151).map { "\($0)" })
+            #expect(Set(combined.compactMap(\.id)).count == combined.count)
+        }
+
+        // 1B: Mid-catchUp compaction between Round 1 and Round 2:
+        // Held = [1]. Server has 225 rows (1...225). Round 0 (`limit=24, offset=0`) returns 202...225,
+        // Round 1 (`limit=200, offset=24`) returns 2...201, then server compacts + adds 1 row so
+        // Round 2 (`offset=224`) returns `[226,227,228]` (messages 1,2,3). Must detect drift and
+        // restart from offset 0 cleanly without duplicating messages 2 and 3.
+        do {
+            var chat = CompactedChat(rows: 225)
+            let held = chat.page(1, offset: 224).messages // row 1 only
+            var fetchCount = 0
+            let caught = await SessionTranscript.catchUp(holding: { held }) { limit, offset in
+                fetchCount += 1
+                let page = chat.page(limit, offset: offset)
+                if fetchCount == 2 {
+                    chat.compact()
+                    chat.add(1) // 227 rows: [226, 227, 228, 4...205, 230...249, 229, 250]
+                }
+                return page
+            }
+            #expect(caught != nil)
+            let texts = caught!.messages.map(\.content.text)
+            #expect(texts.prefix(5) == ["1", "2", "3", "4", "5"])
+            #expect(Set(caught!.messages.compactMap(\.id)).count == caught!.messages.count)
+        }
+    }
 }
