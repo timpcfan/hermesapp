@@ -237,6 +237,9 @@ final class ConversationModel: Identifiable {
     @ObservationIgnored private var fetchIsAttaching = true
     /// Bounded inline retry delays for background `readForSync()` loads on slow/503 or drift errors.
     @ObservationIgnored var backgroundSyncRetryDelays: [Duration] = [.seconds(2), .seconds(4)]
+    /// Shared remaining attempt budget carried across follow-up `reload(attaching: false)` calls
+    /// within one `readForSync()` chain so follow-up tasks never reset the retry count.
+    @ObservationIgnored private var remainingBackgroundSyncAttempts: Int?
     private var isFetching: Bool { fetchToken != nil }
     /// The roster said the Bot Chat moved while a fetch was out: fetch once more after it, rather
     /// than throw away a fetch a busy Mac may be nearly done with (`botRosterChanged`).
@@ -1715,13 +1718,20 @@ final class ConversationModel: Identifiable {
         let token = UUID()
         fetchToken = token
         fetchIsAttaching = attaching
+        let maxAttempts: Int
+        if attaching {
+            remainingBackgroundSyncAttempts = nil
+            maxAttempts = 1
+        } else {
+            maxAttempts = max(1, remainingBackgroundSyncAttempts ?? (1 + backgroundSyncRetryDelays.count))
+            remainingBackgroundSyncAttempts = nil
+        }
         loadTask = Task {
             defer { if fetchToken == token { fetchToken = nil } }
             // What this device saw last shows at once; the gateway's copy is asked for meanwhile,
             // not once the kept one is on screen.
             let kept = opening ? await keptTranscript() : nil
             async let shown: Bool = opening ? showKept(kept) : false
-            let maxAttempts = attaching ? 1 : (1 + backgroundSyncRetryDelays.count)
             for attempt in 0..<maxAttempts {
                 do {
                     var fetchGeneration = rowsGeneration
@@ -1770,7 +1780,10 @@ final class ConversationModel: Identifiable {
                     guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
                     if !attaching {
                         if isQuietlyRetryable(error), attempt + 1 < maxAttempts {
-                            try? await Task.sleep(for: backgroundSyncRetryDelays[attempt])
+                            let delayIndex = min(attempt, backgroundSyncRetryDelays.count - 1)
+                            if delayIndex >= 0 {
+                                try? await Task.sleep(for: backgroundSyncRetryDelays[delayIndex])
+                            }
                             guard fetchToken == token, !Task.isCancelled, !isTornDown, !isWorking, !isFinishing else { return }
                             continue
                         }
@@ -6220,21 +6233,31 @@ final class ConversationModel: Identifiable {
         }
 
         guard !isTornDown, !isWorking, !isFinishing, sessionID != nil || isBotChat else { return }
-        if !isFetching { reload(attaching: false) }
+        if !isFetching {
+            remainingBackgroundSyncAttempts = nil
+            reload(attaching: false)
+        }
+        let maxHops = max(4, 1 + backgroundSyncRetryDelays.count)
         var waited = 0
         await withTaskCancellationHandler {
-            while let task = loadTask, waited < 4, !Task.isCancelled {
+            while let task = loadTask, waited < maxHops, !Task.isCancelled {
                 let token = fetchToken
                 let waiter = LoadWaiter()
                 await waiter.wait(for: task)
                 waited += 1
                 if Task.isCancelled || isTornDown || fetchToken == nil || fetchToken == token { break }
             }
+            if !fetchIsAttaching, fetchToken != nil {
+                loadTask?.cancel()
+                fetchToken = nil
+                remainingBackgroundSyncAttempts = nil
+            }
         } onCancel: {
             Task { @MainActor [weak self] in
                 guard let self, !self.fetchIsAttaching else { return }
                 self.loadTask?.cancel()
                 self.fetchToken = nil
+                self.remainingBackgroundSyncAttempts = nil
             }
         }
     }
@@ -6258,6 +6281,7 @@ final class ConversationModel: Identifiable {
         turnTask?.cancel()
         loadTask?.cancel()
         fetchToken = nil
+        remainingBackgroundSyncAttempts = nil
         storedReplyWait?.cancel()
         midTurnRecovery?.cancel()
         unheardRunCheck?.cancel()
@@ -6342,13 +6366,20 @@ extension ConversationModel {
         let token = UUID()
         fetchToken = token
         fetchIsAttaching = attaching
+        let maxAttempts: Int
+        if attaching {
+            remainingBackgroundSyncAttempts = nil
+            maxAttempts = 1
+        } else {
+            maxAttempts = max(1, remainingBackgroundSyncAttempts ?? (1 + backgroundSyncRetryDelays.count))
+            remainingBackgroundSyncAttempts = nil
+        }
         loadTask = Task {
             defer { if fetchToken == token { fetchToken = nil } }
             // The kept copy goes up while the gateway's is asked for (`reload`).
             let kept = opening ? await keptTranscript() : nil
             var fetchGeneration = rowsGeneration
             async let shown: Bool = opening ? showKept(kept) : false
-            let maxAttempts = attaching ? 1 : (1 + backgroundSyncRetryDelays.count)
             for attempt in 0..<maxAttempts {
                 do {
                     let stored: String?
@@ -6420,7 +6451,15 @@ extension ConversationModel {
                         drainQueueIfIdle(afterLoad: true)
                     }
                     if fetchAgain, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) {
-                        reload(attaching: attaching)
+                        if attaching {
+                            reload(attaching: true)
+                        } else {
+                            let remaining = maxAttempts - (attempt + 1)
+                            if remaining > 0 {
+                                remainingBackgroundSyncAttempts = remaining
+                                reload(attaching: false)
+                            }
+                        }
                     }
                     return
                 } catch is CancellationError {
@@ -6431,18 +6470,24 @@ extension ConversationModel {
                     let isActive = BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
                     guard isActive else { return }
                     if !attaching {
-                        if isQuietlyRetryable(error), attempt + 1 < maxAttempts {
-                            try? await Task.sleep(for: backgroundSyncRetryDelays[attempt])
+                        let remaining = maxAttempts - (attempt + 1)
+                        if isQuietlyRetryable(error), remaining > 0 {
+                            let delayIndex = min(attempt, backgroundSyncRetryDelays.count - 1)
+                            if delayIndex >= 0 {
+                                try? await Task.sleep(for: backgroundSyncRetryDelays[delayIndex])
+                            }
                             guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown), !isWorking, !isFinishing else { return }
                             continue
                         }
-                        if BotChatColdStart.shouldReloadAfterFailure(
+                        if remaining > 0, BotChatColdStart.shouldReloadAfterFailure(
                             startedConnected: connected,
+                            isConnectedNow: roster.isConnected,
                             reconnectsChanged: reconnectGeneration != reconnects,
                             fetchAgain: fetchAgain,
                             isEmpty: items.isEmpty,
                             isActive: isActive
                         ) {
+                            remainingBackgroundSyncAttempts = remaining
                             reload(attaching: false)
                         }
                         return
@@ -6457,6 +6502,7 @@ extension ConversationModel {
                     // it's asked again before anything reads as failed.
                     if BotChatColdStart.shouldReloadAfterFailure(
                         startedConnected: connected,
+                        isConnectedNow: roster.isConnected,
                         reconnectsChanged: reconnectGeneration != reconnects,
                         fetchAgain: fetchAgain,
                         isEmpty: items.isEmpty,

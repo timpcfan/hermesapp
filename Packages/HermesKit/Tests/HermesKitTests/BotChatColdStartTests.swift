@@ -48,6 +48,17 @@ struct BotChatColdStartTests {
         #expect(!BotChatColdStart.shouldReloadAfterFailure(
             startedConnected: false, reconnectsChanged: true, fetchAgain: true, isEmpty: true, isActive: false
         ))
+        // Still offline (startedConnected == false && isConnectedNow == false, no reconnect):
+        // must NOT reload after failure, preventing infinite offline cold-start reload loops.
+        #expect(!BotChatColdStart.shouldReloadAfterFailure(
+            startedConnected: false, isConnectedNow: false, reconnectsChanged: false,
+            fetchAgain: false, isEmpty: true, isActive: true
+        ))
+        // Started offline and genuinely came online (isConnectedNow == true): reloads once.
+        #expect(BotChatColdStart.shouldReloadAfterFailure(
+            startedConnected: false, isConnectedNow: true, reconnectsChanged: false,
+            fetchAgain: false, isEmpty: true, isActive: true
+        ))
     }
 
     @Test func rosterChangeLoadsPlaceholderOnlyWhenIdleWithoutQuietRetry() {

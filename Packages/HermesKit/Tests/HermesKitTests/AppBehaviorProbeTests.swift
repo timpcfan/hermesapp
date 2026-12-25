@@ -1698,6 +1698,7 @@ struct AppBehaviorProbeTests {
             var fetchToken: UUID? = nil
             var fetchIsAttaching = true
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
             var isFetching: Bool { fetchToken != nil }
             var fetchAgain = false
             var quietRetry: Task<Void, Never>? = nil
@@ -1989,6 +1990,7 @@ struct AppBehaviorProbeTests {
             var fetchToken: UUID? = nil
             var fetchIsAttaching = true
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
@@ -2804,6 +2806,7 @@ struct AppBehaviorProbeTests {
             var waitingChat: String? = nil
             var checksQueueAfterLoad = false
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
             var isFetching: Bool { fetchToken != nil }
 
             var attachCalls = 0
@@ -2970,6 +2973,121 @@ struct AppBehaviorProbeTests {
                 await fg.loadTask?.value
                 precondition(fg.items == ["fg-rows"] && fg.loadState == .loaded,
                              "P2-2 fg isolation: cancelling readForSync cancelled foreground load!")
+            }
+
+            // 6. R3-1a: Offline cold-start non-503 failure must NOT infinitely respawn reload(attaching: false).
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = false
+                roster.socket = nil
+                roster.isOnline = false // offline: isConnected == false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s-off"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = "s-off"
+                var attempts = 0
+                struct OfflineFailure: Error {}
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    if attempts > 10 { preconditionFailure("R3-1a: infinite offline cold-start reload loop (attempts=\(attempts))") }
+                    throw OfflineFailure()
+                }
+                await p.readForSync()
+                // Wait briefly to prove no orphaned background loadTask keeps firing after readForSync returned.
+                try? await Task.sleep(for: .milliseconds(60))
+                precondition(attempts == 1, "R3-1a: offline non-503 failure retried/respawned unexpectedly (attempts=\(attempts))")
+                precondition(p.fetchToken == nil && p.quietRetry == nil, "R3-1a: left active task/retry after offline failure")
+            }
+
+            // 7. R3-1b: Offline cold-start persistent 503 must stop at the single 3-attempt budget
+            // without spawning a new loadTask that resets attempt = 0.
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = false
+                roster.socket = nil
+                roster.isOnline = false // offline: isConnected == false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s-off-503"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = "s-off-503"
+                p.backgroundSyncRetryDelays = [.milliseconds(5), .milliseconds(5)]
+                var attempts = 0
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    if attempts > 10 { preconditionFailure("R3-1b: offline 503 reset retry budget into loop (attempts=\(attempts))") }
+                    throw BackendClient.Failure.http(503, "offline 503")
+                }
+                await p.readForSync()
+                try? await Task.sleep(for: .milliseconds(60))
+                precondition(attempts == 3, "R3-1b: expected exactly 3 bounded attempts, got \(attempts)")
+                precondition(p.fetchToken == nil && p.quietRetry == nil, "R3-1b: orphaned task after 503 budget exhaustion")
+            }
+
+            // 8. R3-1c: Even when reconnects happen repeatedly across failures, total attempts across
+            // the entire readForSync() call chain never exceed the shared 3-attempt budget.
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = false
+                roster.socket = nil
+                roster.isOnline = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s-chain"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = "s-chain"
+                p.backgroundSyncRetryDelays = [.milliseconds(5), .milliseconds(5)]
+                var attempts = 0
+                struct TransientFailure: Error {}
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    roster.isOnline = true
+                    roster.socket = 1
+                    p.reconnectGeneration += 1
+                    p.fetchAgain = true
+                    if attempts == 1 { throw TransientFailure() }
+                    throw BackendClient.Failure.http(503, "busy")
+                }
+                await p.readForSync()
+                try? await Task.sleep(for: .milliseconds(60))
+                precondition(attempts == 3, "R3-1c: call-chain follow-up reset retry budget (attempts=\(attempts))")
+                precondition(p.fetchToken == nil && p.quietRetry == nil, "R3-1c: orphaned task after chain budget")
+            }
+
+            // 9. R3-1d: Cancelling readForSync during a follow-up reload cancels the active child
+            // loadTask immediately and stops any further attempts.
+            do {
+                let roster = RosterProbe()
+                roster.isOnline = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s-chain-cancel"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = "s-chain-cancel"
+                let gate = SyncGate()
+                var attempts = 0
+                struct FirstFail: Error {}
+                p.onFetchLatest = { id in
+                    attempts += 1
+                    if attempts == 1 {
+                        roster.isOnline = true
+                        roster.socket = 1
+                        p.reconnectGeneration += 1
+                        throw FirstFail()
+                    }
+                    await gate.enterAndSuspend()
+                    return SessionTranscript(sessionID: id, messages: ["too-late"])
+                }
+                let syncTask = Task { await p.readForSync() }
+                await gate.waitUntilEntered()
+                syncTask.cancel()
+                await syncTask.value
+                await gate.resumeSuspended()
+                try? await Task.sleep(for: .milliseconds(30))
+                precondition(attempts == 2, "R3-1d: unexpected attempts \(attempts)")
+                precondition(p.items.isEmpty, "R3-1d: cancelled follow-up reload wrote rows")
+                precondition(p.fetchToken == nil, "R3-1d: cancelled follow-up left fetchToken set")
             }
 
             print("r2 p2-2 readForSync probe passed")

@@ -25,17 +25,18 @@ public enum BotChatColdStart {
     }
 
     /// A load failed while the Bots came back or moved; ask once more before showing an error.
-    /// Bounded: once a reload starts connected and no new reconnect occurs, `startedConnected` is
-    /// true and `reconnectsChanged` is false, so a repeat failure settles as failed.
+    /// Bounded: requires an actual transition back online (`!startedConnected && isConnectedNow`)
+    /// or a reconnect event, so a load that starts and stays offline never loops.
     public static func shouldReloadAfterFailure(
         startedConnected: Bool,
+        isConnectedNow: Bool = true,
         reconnectsChanged: Bool,
         fetchAgain: Bool,
         isEmpty: Bool,
         isActive: Bool
     ) -> Bool {
         guard isActive else { return false }
-        let cameBack = !startedConnected || reconnectsChanged
+        let cameBack = (!startedConnected && isConnectedNow) || reconnectsChanged
         return fetchAgain || (cameBack && isEmpty)
     }
 
