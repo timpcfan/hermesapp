@@ -1034,15 +1034,29 @@ struct TranscriptView: View {
         // fills, which would move the match off the middle.
         for _ in 0..<60 where isPrepending || isFillDue {
             try? await Task.sleep(for: .milliseconds(20))
+            guard !Task.isCancelled else { return }
         }
         guard !Task.isCancelled else { return }
         // The result's own message, from earlier pages if it takes them; only then a looser match.
+        // If cached rows rendered before `sessionID` resolved (e.g. cold-start Bot Chat) or an
+        // earlier page is already in flight, wait cleanly without busy-looping or burning the
+        // 5-page search budget.
         var target = focus.match(in: conversation.rows)
         var pages = 0
+        var readinessWaits = 0
         while target == nil, conversation.hasEarlierMessages, pages < 5, !Task.isCancelled {
-            await conversation.loadEarlier()
+            if conversation.sessionID == nil || conversation.isLoadingEarlier {
+                guard readinessWaits < 300 else { break }
+                readinessWaits += 1
+                try? await Task.sleep(for: .milliseconds(20))
+                guard !Task.isCancelled else { return }
+                target = focus.match(in: conversation.rows)
+                continue
+            }
+            let progressed = await conversation.loadEarlier()
             pages += 1
             target = focus.match(in: conversation.rows)
+            if !progressed { break }
         }
         if target == nil { target = focus.target(in: conversation.rows) }
         LoadTrace.mark(conversation.stableKey, "search: \(target.map { "landing on \($0.id)" } ?? "no match") after \(pages) earlier pages, \(conversation.rows.count) rows\(Task.isCancelled ? ", cancelled" : "")")

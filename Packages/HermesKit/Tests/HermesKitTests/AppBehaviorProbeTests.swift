@@ -3098,6 +3098,228 @@ struct AppBehaviorProbeTests {
         let output = try AppProbe.run(program)
         #expect(output.contains("r2 p2-2 readForSync probe passed"))
     }
+
+    /// R3-2: Runs the REAL `TranscriptView.landOnSearchMatch()` together with the REAL
+    /// `ConversationModel.loadEarlier()` to prove:
+    /// 1. When cached rows render before `sessionID` resolves (`loadState == .loaded`, `sessionID == nil`),
+    ///    search waits cleanly (no busy loop, 0 chances burned) until `sessionID` is ready, then
+    ///    loads earlier pages and lands on the match.
+    /// 2. Cancelling while waiting for `sessionID` exits promptly without calling `loadEarlier()`
+    ///    or clearing a newer `searchFocus`.
+    /// 3. Concurrent `isLoadingEarlier == true` does not burn a search page chance.
+    /// 4. Non-progress (`loadEarlier() == false` with `sessionID != nil`) breaks cleanly instead
+    ///    of hammering 5 consecutive failing fetches.
+    @Test func realSearchFocusWaitsForSessionIDWithoutBurningBudgetOrBusyLooping() throws {
+        let transcriptView = try AppProbe.source("App/Views/Chat/TranscriptView.swift")
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
+
+        let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
+        let landOnSearchMatch = try AppProbe.declaration(in: transcriptView, signature: "private func landOnSearchMatch() async")
+        let loadEarlier = try AppProbe.declaration(in: model, signature: "func loadEarlier() async -> Bool")
+        let startsWhere = try AppProbe.declaration(in: model, signature: "private func startsWhere(_ rows: [SessionMessage]) -> Bool")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+
+        public struct ToolCall: Equatable, Sendable { public var id: String; public var name: String; public var arguments: String }
+        public enum MessageContent: Equatable, Sendable {
+            case text(String)
+            public var text: String { switch self { case .text(let s): return s } }
+        }
+        public struct SessionMessage: Equatable, Sendable {
+            public var id: Int?
+            public var role: String
+            public var content: MessageContent
+            public var toolCalls: [ToolCall] = []
+            public var toolCallID: String? = nil
+            public var timestamp: Date? = nil
+            public var displayKind: String? = nil
+            public var isWaitingInQueue: Bool = false
+
+            public func isSameMessage(as other: SessionMessage) -> Bool {
+                if let a = id, let b = other.id, a == b { return true }
+                guard let a = timestamp, let b = other.timestamp,
+                      abs(a.timeIntervalSince(b)) < 0.001,
+                      role == other.role,
+                      content == other.content,
+                      toolCallID == other.toolCallID,
+                      toolCalls.map(\.id) == other.toolCalls.map(\.id) else { return false }
+                return true
+            }
+        }
+        \#(sessionTranscriptDecl)
+
+        enum LoadState: Equatable { case idle, loading, loaded }
+        enum LoadTrace { static func mark(_ a: String?, _ b: String) {} }
+        struct TranscriptItem: Equatable { var id: String; var text: String }
+        struct SearchFocus {
+            var id = UUID()
+            var needle: String
+            func match(in rows: [TranscriptItem]) -> TranscriptItem? { rows.first { $0.text.contains(needle) } }
+            func target(in rows: [TranscriptItem]) -> TranscriptItem? { match(in: rows) }
+        }
+
+        @MainActor
+        final class ConversationStub {
+            var stableKey: String? = "k"
+            var isTornDown = false
+            var isFinishing = false
+            var botName: String? = "alpha"
+            var sessionID: String? = nil
+            var loadState: LoadState = .loaded
+            var hasEarlierMessages = true
+            var isLoadingEarlier = false
+            var rawMessages: [SessionMessage] = []
+            var items: [TranscriptItem] = []
+            var rows: [TranscriptItem] { items }
+            var searchFocus: SearchFocus? = nil
+            var fetchCalls = 0
+            var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
+
+            func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript {
+                fetchCalls += 1
+                return try await onFetchPage!(id, limit, offset)
+            }
+            static func prepare(_ messages: [SessionMessage], hasEarlier: Bool, hidesSilence: Bool, warming end: Int = 0) async -> [TranscriptItem] {
+                messages.map { TranscriptItem(id: "m\($0.id ?? 0)", text: $0.content.text) }
+            }
+            func preloadImages(for built: [TranscriptItem]) async {}
+            func rebuild(from messages: [SessionMessage], built: [TranscriptItem]? = nil) {
+                rawMessages = messages
+                items = built ?? messages.map { TranscriptItem(id: "m\($0.id ?? 0)", text: $0.content.text) }
+            }
+            func saveCache() {}
+
+            \#(loadEarlier)
+            \#(startsWhere)
+        }
+
+        @MainActor
+        final class ViewProbe {
+            var conversation: ConversationStub
+            var settled = true
+            var pageDue = true
+            var isPrepending = false
+            var isFillDue = false
+            var landedOn: TranscriptItem? = nil
+
+            init(_ conversation: ConversationStub) { self.conversation = conversation }
+            func land(on target: TranscriptItem) async { landedOn = target }
+
+            \#(landOnSearchMatch)
+
+            func invokeLandOnSearchMatch() async { await landOnSearchMatch() }
+        }
+
+        func row(_ id: Int, _ text: String) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        Task { @MainActor in
+            // 1. Cache displayed first (`loadState == .loaded`, `sessionID == nil`), target sits
+            // 3 earlier pages back; `sessionID` becomes ready after 60ms.
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (601...750).map { row($0, "msg-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = nil // cache displayed before live sessionID resolved!
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = true
+                conv.searchFocus = SearchFocus(needle: "TARGET-142")
+
+                let allRows = (1...750).map { id in row(id, id == 142 ? "found TARGET-142 here" : "msg-\(id)") }
+                conv.onFetchPage = { id, limit, offset in
+                    let slice = Array(allRows.dropLast(offset).suffix(limit))
+                    return SessionTranscript(sessionID: id, messages: slice, hasEarlier: offset + slice.count < allRows.count)
+                }
+
+                let view = ViewProbe(conv)
+                let searchTask = Task { @MainActor in await view.invokeLandOnSearchMatch() }
+                // Simulate live BotChat resolution arriving after 60ms while cache is already shown.
+                try? await Task.sleep(for: .milliseconds(60))
+                conv.sessionID = "sess-live-1"
+                await searchTask.value
+
+                precondition(view.landedOn?.id == "m142",
+                             "R3-2: search burned budget before sessionID was ready! landed=\(String(describing: view.landedOn)) fetchCalls=\(conv.fetchCalls)")
+                precondition(conv.fetchCalls == 3, "R3-2: expected 3 page fetches to reach row 142, got \(conv.fetchCalls)")
+                precondition(conv.searchFocus == nil, "R3-2: searchFocus was not cleared after landing")
+            }
+
+            // 2. Cancelling while waiting for `sessionID` exits promptly with 0 fetches and
+            // does NOT clear a newer searchFocus.
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (601...750).map { row($0, "msg-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = nil
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = true
+                let focus1 = SearchFocus(needle: "MISSING")
+                conv.searchFocus = focus1
+                let view = ViewProbe(conv)
+                let task = Task { @MainActor in await view.invokeLandOnSearchMatch() }
+                try? await Task.sleep(for: .milliseconds(50))
+                let started = Date()
+                task.cancel()
+                await task.value
+                precondition(Date().timeIntervalSince(started) < 1.0, "R3-2 cancel: did not exit promptly")
+                precondition(conv.fetchCalls == 0, "R3-2 cancel: fetched despite nil sessionID")
+                precondition(conv.searchFocus?.id == focus1.id, "R3-2 cancel: cleared searchFocus on cancellation")
+            }
+
+            // 3. Concurrent `isLoadingEarlier == true` waits cleanly without burning a search chance.
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (201...350).map { row($0, "msg-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = "sess-2"
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = true
+                conv.isLoadingEarlier = true
+                conv.searchFocus = SearchFocus(needle: "CONCURRENT-99")
+                let view = ViewProbe(conv)
+                let task = Task { @MainActor in await view.invokeLandOnSearchMatch() }
+                try? await Task.sleep(for: .milliseconds(50))
+                // Concurrent earlier page finishes and delivers row 99.
+                let delivered = (1...200).map { id in row(id, id == 99 ? "CONCURRENT-99" : "msg-\(id)") } + conv.rawMessages
+                conv.rebuild(from: delivered)
+                conv.hasEarlierMessages = false
+                conv.isLoadingEarlier = false
+                await task.value
+                precondition(view.landedOn?.id == "m99", "R3-2 concurrent: did not land on match delivered by in-flight page")
+                precondition(conv.fetchCalls == 0, "R3-2 concurrent: made redundant fetch")
+            }
+
+            // 4. Genuine non-progress (stuck .incomplete with sessionID != nil) stops after 1 attempt
+            // instead of hammering 5 consecutive failing fetches.
+            do {
+                let conv = ConversationStub()
+                conv.rawMessages = (251...400).map { row($0, "msg-\($0)") }
+                conv.items = conv.rawMessages.map { TranscriptItem(id: "m\($0.id!)", text: $0.content.text) }
+                conv.sessionID = "sess-stuck"
+                conv.loadState = .loaded
+                conv.hasEarlierMessages = true
+                conv.searchFocus = SearchFocus(needle: "NEVER-FOUND")
+                conv.onFetchPage = { id, _, _ in
+                    SessionTranscript(sessionID: id, messages: (251...450).map { row($0, "msg-\($0)") }, hasEarlier: true)
+                }
+                let view = ViewProbe(conv)
+                await view.invokeLandOnSearchMatch()
+                precondition(conv.fetchCalls == 2, "R3-2 non-progress: hammered repeated failing loads (fetchCalls=\(conv.fetchCalls))")
+                precondition(conv.hasEarlierMessages, "R3-2 non-progress: cleared hasEarlierMessages")
+            }
+
+            print("r3-2 search focus probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r3-2 search focus probe passed"))
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")
