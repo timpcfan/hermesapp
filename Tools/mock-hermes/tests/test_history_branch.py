@@ -146,9 +146,12 @@ FIELDS = r'''
     var branchCalls = 0
     func branch() { branchCalls += 1 }
     func ensureRuntime() async throws -> String { runtime }
-    func loadEarlier() async {
+    @discardableResult
+    func loadEarlier() async -> Bool {
+        let before = rawMessages.count
         loadEarlierPages += 1
         if let loadEarlierBody { await loadEarlierBody() }
+        return rawMessages.count > before || !hasEarlierMessages
     }
     func loadAllPages() async -> Bool { await loadAllEarlier() }
 '''
