@@ -238,8 +238,18 @@ final class WidgetStore {
     /// Registers `publicKey` and requires the gateway's fingerprint to name that same key. Anything
     /// else throws, so callers can fail closed.
     @discardableResult
-    private func registerKey(publicKey: String, generation: Int) async throws -> String {
-        guard let client = pluginClient() else { throw RegistrationFailure.unavailable }
+    private func registerKey(publicKey: String, generation: Int, chat: ConversationModel? = nil) async throws -> String {
+        let client: AppWidgetsClient
+        if let chat {
+            guard let roster = workspace?.roster, roster.isConnected,
+                  let session = chat.runtimeSessionID else { throw RegistrationFailure.unavailable }
+            client = AppWidgetsClient(profile: chat.modelProfile, session: session) { method, params in
+                try await roster.request(method, params)
+            }
+        } else {
+            guard let fallback = pluginClient() else { throw RegistrationFailure.unavailable }
+            client = fallback
+        }
         let fingerprint = try await client.registerKey(deviceID: PushShared.current.deviceID, publicKey: publicKey, name: ConversationModel.widgetDevice)
         registeredGeneration = generation
         return fingerprint
@@ -291,7 +301,19 @@ final class WidgetStore {
             do {
                 let authorization = try await signer.authorize(answer, reason: reason)
                 guard !authorization.signature.isEmpty else { throw DeviceWidgetSigner.Failure.missingSignature }
-                try await registerKey(publicKey: authorization.publicKey, generation: authorization.generation)
+                do {
+                    try await registerKey(publicKey: authorization.publicKey, generation: authorization.generation,
+                                          chat: conversation as? ConversationModel)
+                } catch AppWidgetsClient.Failure.refused("pairing_required") {
+                    registeredGeneration = nil
+                    guard let fingerprint = WidgetSignature.fingerprint(of: authorization.publicKey) else {
+                        throw RegistrationFailure.unavailable
+                    }
+                    authProblem[answer.widgetID] = AuthProblem(
+                        message: String(localized: "Compare this device’s signing key fingerprint with the request on your gateway host. Confirm the match there, then retry here. This approval hasn’t been sent.") + "\n\n" + fingerprint,
+                        retry: answer)
+                    return
+                }
                 guard acceptsApproval(answer) else { return }
                 guard conversation.canSendWidgetAnswer else { noteNotSent(answer); return }
                 var signed = answer

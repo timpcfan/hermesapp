@@ -46,6 +46,9 @@ public struct AppWidgetsClient: Sendable {
               let answer = JSONValue.parse(Data(line.utf8))
         else { throw Failure.malformed }
         if answer["ok"]?.boolValue == false {
+            if command == "keys.register", answer["reason"]?.stringValue == "pairing_required" {
+                throw Failure.refused("pairing_required")
+            }
             throw Failure.refused(answer["error"]?.stringValue ?? "refused")
         }
         return answer

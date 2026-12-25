@@ -9,6 +9,15 @@ struct WidgetSigningTests {
     private let publicKey = "BAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0A="
     private let fingerprint = "0ed3a6ab957ff6f5"
 
+    @Test func requestForHostConfirmationIsDistinctFromAnInvalidKey() async {
+        let client = AppWidgetsClient { _, _ in
+            ["type": "plugin", "output": #"{"ok":false,"reason":"pairing_required","error":"Confirm on host"}"#]
+        }
+        await #expect(throws: AppWidgetsClient.Failure.refused("pairing_required")) {
+            try await client.registerKey(deviceID: "d1", publicKey: self.publicKey, name: "iPhone")
+        }
+    }
+
     @Test func fingerprintMatchesThePlugin() {
         #expect(WidgetSignature.fingerprint(of: publicKey) == fingerprint)
         #expect(WidgetSignature.fingerprint(of: " \n" + publicKey + "\t ") == fingerprint)
