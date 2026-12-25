@@ -1748,9 +1748,13 @@ final class ConversationModel: Identifiable {
                     guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                     loadState = .loaded
-                    settleOutbox()
+                    if transcript.reachedHeld {
+                        settleOutbox()
+                        needsReconcile = false
+                    } else {
+                        needsReconcile = true
+                    }
                     quietRetries = 0
-                    needsReconcile = false
                     if attaching, let text = sendOnLoad {
                         sendOnLoad = nil
                         draft = text
@@ -6414,11 +6418,13 @@ extension ConversationModel {
                     }
                     guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
                     LoadTrace.mark(stableKey, "resolved \(stored ?? "nil")")
+                    var reachedHeld = true
                     if let stored {
                         let keptForSession = (kept?.sessionID == nil || kept?.sessionID == stored) ? kept?.messages : nil
                         let page = try await fetchLatest(stored, holding: keptForSession)
                         if await shown { fetchGeneration += 1 }
                         let transcript = try await latest(page, overKept: kept, id: stored)
+                        reachedHeld = transcript.reachedHeld
                         LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
                         guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
                         if sessionID != stored {
@@ -6437,9 +6443,15 @@ extension ConversationModel {
                     seenActivity = bot?.activitySession?.lastActive
                     seenChat = bot?.canonicalSession.map(BotChatMark.init)
                     loadState = .loaded
-                    if stored != nil { settleOutbox() }
+                    if stored != nil, reachedHeld {
+                        settleOutbox()
+                        needsReconcile = false
+                    } else if stored != nil {
+                        needsReconcile = true
+                    } else {
+                        needsReconcile = false
+                    }
                     quietRetries = 0
-                    needsReconcile = false
                     settleLostTurn()
                     settleUncertainTurn()
                     if attaching, sessionID != nil, runtimeSessionID == nil, roster.isConnected {

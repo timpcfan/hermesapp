@@ -1619,7 +1619,7 @@ struct AppBehaviorProbeTests {
         }
         struct BotChatMark: Equatable { init(_ s: BotSession) {} }
         enum LoadState: Equatable { case idle, loading, loaded, failed(String) }
-        struct SessionTranscript { var sessionID: String; var messages: [String] = [] }
+        struct SessionTranscript { var sessionID: String; var messages: [String] = []; var reachedHeld = true }
         extension SessionTranscript { struct CatchUpIncomplete: Error {} }
         struct KeptCopy { var sessionID: String?; var messages: [String] = [] }
         enum HermesError: Error { static func botMode(_ e: any Error) -> String { "\(e)" } }
@@ -2324,6 +2324,64 @@ struct AppBehaviorProbeTests {
                              "P1-B cancel: state mutated on cancelled fetch")
             }
 
+            // 8. B2: Partial-overlap stall (+20, +179, then static) and ultra-long static gap on
+            // BOTH normal chat and BotChat must never falsely re-queue row 401's outbox item!
+            for isBot in [false, true] {
+                // 8a. +20, +179, then static: restarts on partial-overlap round exhaustion,
+                // connects back to row 400 (bringing row 401), and settles outbox as arrived (not re-queued).
+                let p = Probe()
+                if isBot {
+                    let roster = RosterStub()
+                    roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1", lastActive: Date()))
+                    p.isBotChat = true; p.botName = "alpha"; p.roster = roster
+                }
+                p.sessionID = "s1"
+                p.rawMessages = (251...400).map { row($0, "m\($0)") }
+                p.items = p.rawMessages.map(\.content.text)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: Date(), knownNewestID: 400)]
+                var serverCount = 625
+                var calls = 0
+                p.onFetchPage = { id, limit, offset in
+                    calls += 1
+                    let end = max(0, serverCount - offset)
+                    let start = max(1, end - limit + 1)
+                    let msgs = start <= end ? (start...end).map { row($0, "m\($0)") } : []
+                    let res = SessionTranscript(sessionID: id, messages: msgs, hasEarlier: start > 1)
+                    if calls == 1 { serverCount += 20 }
+                    else if calls == 2 { serverCount += 179 }
+                    return res
+                }
+                p.reload(attaching: true)
+                await p.loadTask?.value
+                precondition(p.loadState == .loaded && !p.needsReconcile, "B2 (+20/+179, bot=\(isBot)): did not recover cleanly")
+                precondition(p.rawMessages.contains { $0.id == 401 }, "B2 (+20/+179, bot=\(isBot)): missing row 401")
+                precondition(p.keptFromBefore.isEmpty && p.queue.isEmpty, "B2 (+20/+179, bot=\(isBot)): falsely re-queued arrived row 401!")
+
+                // 8b. Ultra-long static gap (3000 rows, zero overlap): displays newest rows
+                // without infinite retry AND skips settleOutbox so row 401 in unread gap is NOT re-queued!
+                let p2 = Probe()
+                if isBot {
+                    let roster = RosterStub()
+                    roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1", lastActive: Date()))
+                    p2.isBotChat = true; p2.botName = "alpha"; p2.roster = roster
+                }
+                p2.sessionID = "s1"
+                p2.rawMessages = (1...150).map { row($0, "m\($0)") }
+                p2.items = p2.rawMessages.map(\.content.text)
+                p2.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "m401"), sentAt: Date(), knownNewestID: 150)]
+                p2.onFetchPage = { id, limit, offset in
+                    let end = max(0, 3000 - offset)
+                    let start = max(1, end - limit + 1)
+                    let msgs = start <= end ? (start...end).map { row($0, "m\($0)") } : []
+                    return SessionTranscript(sessionID: id, messages: msgs, hasEarlier: start > 1)
+                }
+                p2.reload(attaching: true)
+                await p2.loadTask?.value
+                precondition(p2.loadState == .loaded && p2.rawMessages.last?.id == 3000, "B2 (static 3000, bot=\(isBot)): did not show newest rows")
+                precondition(p2.needsReconcile, "B2 (static 3000, bot=\(isBot)): cleared needsReconcile despite unread gap")
+                precondition(p2.keptFromBefore.count == 1 && p2.queue.isEmpty, "B2 (static 3000, bot=\(isBot)): falsely settled outbox against unread gap!")
+            }
+
             print("r2 paging+fetchLatest probe passed")
             exit(0)
         }
@@ -2708,7 +2766,7 @@ struct AppBehaviorProbeTests {
         \#(coldStartSource.replacingOccurrences(of: "import Foundation", with: ""))
 
         enum LoadState: Equatable { case idle, loading, loaded, failed(HermesError) }
-        struct SessionTranscript { var sessionID: String; var messages: [String] = [] }
+        struct SessionTranscript { var sessionID: String; var messages: [String] = []; var reachedHeld = true }
         extension SessionTranscript { struct CatchUpIncomplete: Error, Equatable {} }
         struct KeptCopy { var sessionID: String?; var messages: [String] = [] }
         enum HermesError: Error, Equatable {

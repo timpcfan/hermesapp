@@ -955,5 +955,131 @@ struct CompactedPagingTests {
             #expect(held.texts == (1...152).map { "\($0)" })
             #expect(Set(held.ids).count == held.ids.count)
         }
+
+        // B1-1 exact scenario: 152-row chat compacted to 153 rows where held (150 rows) starts at
+        // ID 4 and upward page returns `[153, 154, 155]` with 155 identical to 4. Disambiguation
+        // confirms ID 4 sits right after 155, preserving all 3 rows `[153, 154, 155]` and legacy
+        // branch count 3. If disambiguation cannot confirm, `above` returns `.incomplete` instead
+        // of falsely marking history complete.
+        do {
+            let fullChat: [SessionMessage] =
+                [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime), row(4, "same", at: sameTime)]
+                + (5...132).map { row($0, "m\($0)") }
+                + (157...176).map { row($0, "m\($0 - 24)") }
+                + [row(156, "summary")]
+            #expect(fullChat.count == 153)
+            let held = Array(fullChat.dropFirst(3)) // 150 rows starting at ID 4
+            #expect(held.count == 150 && held.first?.id == 4)
+
+            let page = await SessionTranscript.above(held) { offset in
+                let slice = Array(fullChat.dropLast(offset).suffix(200))
+                return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+            }
+            #expect(page.status == .loaded)
+            #expect(!page.hasEarlier)
+            #expect(page.messages.compactMap(\.id) == [153, 154, 155])
+            let combined = page.prepending(before: held)
+            #expect(combined.compactMap(\.id) == fullChat.compactMap(\.id))
+            #expect(Set(combined.compactMap(\.id)).count == combined.count)
+            #expect(SessionBranch.decide(at: .before("m4"), in: combined, authority: false, loadedAll: !page.hasEarlier) == .legacy(count: 3))
+
+            // Unconfirmed disambiguation (overlap fetch returns shifted rows without anchor 4):
+            // must return `.incomplete` and keep `hasEarlier == true`.
+            var calls = 0
+            let unconfirmed = await SessionTranscript.above(held) { _ in
+                calls += 1
+                if calls == 1 {
+                    return SessionTranscript(sessionID: "s", messages: [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime)], hasEarlier: false)
+                }
+                return SessionTranscript(sessionID: "s", messages: [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime)], hasEarlier: false)
+            }
+            #expect(unconfirmed.status == .incomplete)
+            #expect(unconfirmed.hasEarlier)
+            #expect(unconfirmed.messages.isEmpty)
+        }
+    }
+
+    /// B2: Partial-overlap drift (`+20`, then `+179`, then static) that stalls progress to 1 row
+    /// per round must restart cleanly and reach `held` (including row 401), persistent partial
+    /// overlap must return `nil` rather than fake success, and an ultra-long static gap (> 10
+    /// disjoint full pages) returns `reachedHeld == false` so callers display newest rows without
+    /// falsely settling outbox against unread rows.
+    @Test func catchUpHandlesPartialOverlapStallPersistentDriftAndUltraLongStaticGap() async {
+        func row(_ id: Int) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text("m\(id)"), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        // 1. Codex B2 exact counterexample: held 251...400, server 1...625, +20 after fetch 1,
+        // +179 after fetch 2, then static. Must restart on partial-overlap round exhaustion and
+        // reach row 400 (bringing row 401 cleanly).
+        do {
+            let held = (251...400).map(row)
+            var serverCount = 625
+            var calls = 0
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                maxRounds: 10,
+                maxRestarts: 3,
+                fetch: { limit, offset in
+                    calls += 1
+                    let end = max(0, serverCount - offset)
+                    let start = max(1, end - limit + 1)
+                    let msgs = start <= end ? (start...end).map(row) : []
+                    let result = SessionTranscript(sessionID: "s", messages: msgs, hasEarlier: start > 1)
+                    if calls == 1 { serverCount += 20 }
+                    else if calls == 2 { serverCount += 179 }
+                    return result
+                }
+            )
+            #expect(page != nil)
+            #expect(page!.reachedHeld)
+            #expect(page!.reaches(held))
+            #expect(page!.messages.contains { $0.id == 401 })
+            let merged = page!.caughtUp(with: held, hasEarlier: true)
+            #expect(merged.messages.contains { $0.id == 401 })
+            #expect(merged.messages.last?.id == 824)
+        }
+
+        // 2. Persistent partial-overlap stall across all restarts must return `nil` (never fake success).
+        do {
+            let held = (251...400).map(row)
+            var serverCount = 625
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                maxRounds: 3,
+                maxRestarts: 2,
+                fetch: { limit, offset in
+                    let end = max(0, serverCount - offset)
+                    let start = max(1, end - limit + 1)
+                    let msgs = start <= end ? (start...end).map(row) : []
+                    serverCount += 199 // 1 row net progress per round -> partial overlap every round
+                    return SessionTranscript(sessionID: "s", messages: msgs, hasEarlier: start > 1)
+                }
+            )
+            #expect(page == nil)
+        }
+
+        // 3. Ultra-long static chat (3000 rows, zero drift/overlap): finite fallback returns the
+        // newest pages with `reachedHeld == false` so UI displays latest rows without infinite retry
+        // while callers know not to settle outbox or clear needsReconcile.
+        do {
+            let held = (1...150).map(row)
+            let serverCount = 3000
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                maxRounds: 5,
+                maxRestarts: 2,
+                fetch: { limit, offset in
+                    let end = max(0, serverCount - offset)
+                    let start = max(1, end - limit + 1)
+                    let msgs = start <= end ? (start...end).map(row) : []
+                    return SessionTranscript(sessionID: "s", messages: msgs, hasEarlier: start > 1)
+                }
+            )
+            #expect(page != nil)
+            #expect(!page!.reachedHeld)
+            #expect(page!.hasEarlier)
+            #expect(page!.messages.last?.id == 3000)
+        }
     }
 }

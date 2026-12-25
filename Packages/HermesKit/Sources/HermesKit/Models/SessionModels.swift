@@ -514,11 +514,16 @@ public struct SessionTranscript: Sendable {
     public var messages: [SessionMessage]
     /// The newest page only: earlier messages exist and can be fetched (`offset`).
     public var hasEarlier = false
+    /// Whether this newest page connected back to the rows already held (or reached the start of
+    /// history). `false` only when an ultra-long static gap exceeded `catchUp`'s round budget;
+    /// callers may display the newest rows but must not settle outbox against the unread gap.
+    public var reachedHeld = true
 
-    public init(sessionID: String, messages: [SessionMessage], hasEarlier: Bool = false) {
+    public init(sessionID: String, messages: [SessionMessage], hasEarlier: Bool = false, reachedHeld: Bool = true) {
         self.sessionID = sessionID
         self.messages = messages
         self.hasEarlier = hasEarlier
+        self.reachedHeld = reachedHeld
     }
 
     /// How many rows the first page of a chat asks for: enough for a screen or two of the latest
@@ -668,7 +673,7 @@ public struct SessionTranscript: Sendable {
     }
 
     private enum StitchOutcome {
-        case prepended([SessionMessage], hasEarlier: Bool)
+        case prepended([SessionMessage], hasEarlier: Bool, overlapped: Bool)
         case drifted
         case reachedStart
     }
@@ -684,7 +689,7 @@ public struct SessionTranscript: Sendable {
             return more.hasEarlier ? .drifted : .reachedStart
         }
         if page.messages.isEmpty {
-            return .prepended(more.messages, hasEarlier: more.hasEarlier)
+            return .prepended(more.messages, hasEarlier: more.hasEarlier, overlapped: false)
         }
         let pageMaxID = newestID(page.messages)
         let moreBoundID = isFromNewest ? newestID(more.messages) : more.messages.last?.id
@@ -703,7 +708,7 @@ public struct SessionTranscript: Sendable {
             if prefix.isEmpty {
                 return more.hasEarlier ? .drifted : .reachedStart
             }
-            return .prepended(prefix + page.messages, hasEarlier: more.hasEarlier)
+            return .prepended(prefix + page.messages, hasEarlier: more.hasEarlier, overlapped: true)
         }
         if more.hasEarlier, let moreBoundID, let pageMaxID, moreBoundID > pageMaxID {
             return .drifted
@@ -712,13 +717,15 @@ public struct SessionTranscript: Sendable {
         if more.messages.contains(where: { row in row.id.map { pageIDs.contains($0) } == true }) {
             return .drifted
         }
-        return .prepended(more.messages + page.messages, hasEarlier: more.hasEarlier)
+        return .prepended(more.messages + page.messages, hasEarlier: more.hasEarlier, overlapped: false)
     }
 
     /// Reads the newest page and pages back until it reaches the rows returned by `holding`. If
-    /// concurrent writes (or a compaction) push an `offset` page forward past `page`, the mixed
-    /// snapshot is discarded and reading restarts from `offset = 0` up to `maxRestarts` times.
-    /// Returns `nil` when continuity cannot be confirmed within budget so callers keep current rows.
+    /// concurrent writes (or a compaction) push an `offset` page forward past `page`, or partial
+    /// overlaps exhaust `maxRounds` without reaching `holding()`, the mixed snapshot is discarded
+    /// and reading restarts from `offset = 0` up to `maxRestarts` times. Returns `nil` when drift
+    /// prevents continuity within budget; for a genuine ultra-long static gap (disjoint full pages
+    /// hitting `maxRounds`), returns the newest pages with `reachedHeld = false` as a finite fallback.
     public static func catchUp(
         holding: () -> [SessionMessage],
         maxRounds: Int = 10,
@@ -735,12 +742,14 @@ public struct SessionTranscript: Sendable {
             if Task.isCancelled { return nil }
             var rounds = 0
             var drifted = false
+            var hadPartialOverlap = false
             while !page.reaches(holding()), rounds < maxRounds {
                 if Task.isCancelled { return nil }
                 let more = try await fetch(200, page.messages.count)
                 if Task.isCancelled { return nil }
                 switch stitchEarlier(more, before: page, isFromNewest: true) {
-                case .prepended(let merged, let hasEarlier):
+                case .prepended(let merged, let hasEarlier, let overlapped):
+                    if overlapped { hadPartialOverlap = true }
                     page = SessionTranscript(sessionID: page.sessionID, messages: merged, hasEarlier: hasEarlier)
                     rounds += 1
                 case .drifted:
@@ -750,9 +759,13 @@ public struct SessionTranscript: Sendable {
                 }
                 if drifted || !page.hasEarlier { break }
             }
-            if drifted {
+            let reached = !page.hasEarlier || page.reaches(holding())
+            if drifted || (!reached && hadPartialOverlap) {
                 restarts += 1
                 continue
+            }
+            if !reached {
+                page.reachedHeld = false
             }
             return page
         }
@@ -790,7 +803,7 @@ public struct SessionTranscript: Sendable {
             }
             rounds += 1
             switch stitchEarlier(more, before: page, isFromNewest: false) {
-            case .prepended(let merged, let hasEarlier):
+            case .prepended(let merged, let hasEarlier, _):
                 page.messages = merged
                 page.hasEarlier = hasEarlier
                 rows = page.rows(above: held)
@@ -810,7 +823,6 @@ public struct SessionTranscript: Sendable {
         // `held.first` (aligned >= 2 -> deduplicated) or an independent duplicate right before it.
         if !page.hasEarlier,
            held.count >= 2,
-           rounds < maxRounds,
            Self.earlierAnchor(of: held, in: page.messages) == nil,
            let tail = page.messages.last,
            let first = held.first,
@@ -818,16 +830,18 @@ public struct SessionTranscript: Sendable {
            let firstID = first.id,
            tailID > firstID,
            tail.isSameMessage(as: first) {
-            if Task.isCancelled {
+            if Task.isCancelled || rounds >= maxRounds {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
             let confirmed = try await fetch(held.count - 1)
             if Task.isCancelled {
                 return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
-            if let confirmedRows = confirmed.rows(above: held) {
-                return EarlierPage(sessionID: confirmed.sessionID, messages: confirmedRows, hasEarlier: confirmed.hasEarlier, status: .loaded)
+            guard Self.earlierAnchor(of: held, in: confirmed.messages) != nil,
+                  let confirmedRows = confirmed.rows(above: held) else {
+                return EarlierPage(sessionID: page.sessionID, messages: [], hasEarlier: true, status: .incomplete)
             }
+            return EarlierPage(sessionID: confirmed.sessionID, messages: confirmedRows, hasEarlier: confirmed.hasEarlier, status: .loaded)
         }
         return EarlierPage(sessionID: page.sessionID, messages: rows, hasEarlier: page.hasEarlier, status: .loaded)
     }
