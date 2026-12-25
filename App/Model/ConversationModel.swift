@@ -232,6 +232,11 @@ final class ConversationModel: Identifiable {
     @ObservationIgnored private var lastFetchedAt: Date?
     /// The transcript load under way, if any.
     @ObservationIgnored private var fetchToken: UUID?
+    /// Whether the active `loadTask` is a foreground load (`attaching: true`) rather than a
+    /// read-only background sync (`readForSync`).
+    @ObservationIgnored private var fetchIsAttaching = true
+    /// Bounded inline retry delays for background `readForSync()` loads on slow/503 or drift errors.
+    @ObservationIgnored var backgroundSyncRetryDelays: [Duration] = [.seconds(2), .seconds(4)]
     private var isFetching: Bool { fetchToken != nil }
     /// The roster said the Bot Chat moved while a fetch was out: fetch once more after it, rather
     /// than throw away a fetch a busy Mac may be nearly done with (`botRosterChanged`).
@@ -1706,85 +1711,104 @@ final class ConversationModel: Identifiable {
         guard let sessionID, canLoadTranscript else { return }
         loadTask?.cancel()
         let opening = items.isEmpty
-        if opening { loadState = .loading }
+        if opening, attaching { loadState = .loading }
         let token = UUID()
         fetchToken = token
+        fetchIsAttaching = attaching
         loadTask = Task {
             defer { if fetchToken == token { fetchToken = nil } }
             // What this device saw last shows at once; the gateway's copy is asked for meanwhile,
             // not once the kept one is on screen.
             let kept = opening ? await keptTranscript() : nil
             async let shown: Bool = opening ? showKept(kept) : false
-            do {
-                var fetchGeneration = rowsGeneration
-                let page = try await fetchLatest(sessionID, holding: kept?.messages)
-                if await shown { fetchGeneration += 1 }
-                let transcript = try await latest(page, overKept: kept, id: sessionID)
-                LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
-                guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
-                guard !isWorking, !isFinishing else {
-                    await showHistoryUnderTurn(transcript)
-                    return
-                }
-                await applyLoaded(transcript, startedAt: fetchGeneration)
-                guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
-                LoadTrace.mark(stableKey, "applied \(items.count) items")
-                loadState = .loaded
-                settleOutbox()
-                quietRetries = 0
-                needsReconcile = false
-                if let text = sendOnLoad {
-                    sendOnLoad = nil
-                    draft = text
-                    send()
-                }
-                // The transcript now says how an uncertain turn really ended.
-                settleLostTurn()
-                settleUncertainTurn()
-                // Over the gateway protocol, hear about turns started elsewhere and requests
-                // still waiting for an answer.
-                if attaching, usesGateway, runtimeSessionID == nil {
-                    _ = await attachGatewayChat()
-                    LoadTrace.mark(stableKey, "attached")
-                }
-                // Over the API server, the run this device started and never heard end says how it
-                // stands, before Up Next decides whether the chat is free.
-                if attaching { await askUnheardRun() }
-                // Loaded and attached with nothing running (after a relaunch, a reconnect): what
-                // waits in Up Next goes now, never only after a turn that may not come.
-                if attaching, !checksQueueAfterLoad, !Task.isCancelled { drainQueueIfIdle(afterLoad: true) }
-            } catch is CancellationError {
-            } catch is SessionTranscript.CatchUpIncomplete {
-                // Drift budget exhausted: keep existing rows untouched without marking loaded,
-                // settling outbox, or flashing an error banner.
-                _ = await shown
-                guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
-                _ = retriesQuietly(after: SessionTranscript.CatchUpIncomplete(), attaching: attaching)
-            } catch {
-                // Offline or refused: the kept copy still goes up.
-                _ = await shown
-                guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
-                if retriesQuietly(after: error, attaching: attaching) { return }
-                let isMissingSession: Bool = {
-                    if case HermesError.notFound = error { return true }
-                    if case BackendClient.Failure.http(404, let message) = error, !BackendClient.isUnroutedPath(message ?? "") { return true }
-                    return false
-                }()
-                if waitingChat != nil, isMissingSession {
-                    // A new chat whose message went out before a relaunch and that Hermes never
-                    // stored: it didn't get the message, which waits in Up Next for a Send.
+            let maxAttempts = attaching ? 1 : (1 + backgroundSyncRetryDelays.count)
+            for attempt in 0..<maxAttempts {
+                do {
+                    var fetchGeneration = rowsGeneration
+                    let page = try await fetchLatest(sessionID, holding: kept?.messages)
+                    if await shown { fetchGeneration += 1 }
+                    let transcript = try await latest(page, overKept: kept, id: sessionID)
+                    LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
+                    guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
+                    guard !isWorking, !isFinishing else {
+                        await showHistoryUnderTurn(transcript)
+                        return
+                    }
+                    await applyLoaded(transcript, startedAt: fetchGeneration)
+                    guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
+                    LoadTrace.mark(stableKey, "applied \(items.count) items")
                     loadState = .loaded
                     settleOutbox()
+                    quietRetries = 0
+                    needsReconcile = false
+                    if attaching, let text = sendOnLoad {
+                        sendOnLoad = nil
+                        draft = text
+                        send()
+                    }
+                    // The transcript now says how an uncertain turn really ended.
+                    settleLostTurn()
+                    settleUncertainTurn()
+                    // Over the gateway protocol, hear about turns started elsewhere and requests
+                    // still waiting for an answer.
+                    if attaching, usesGateway, runtimeSessionID == nil {
+                        _ = await attachGatewayChat()
+                        LoadTrace.mark(stableKey, "attached")
+                    }
+                    // Over the API server, the run this device started and never heard end says how it
+                    // stands, before Up Next decides whether the chat is free.
+                    if attaching { await askUnheardRun() }
+                    // Loaded and attached with nothing running (after a relaunch, a reconnect): what
+                    // waits in Up Next goes now, never only after a turn that may not come.
+                    if attaching, !checksQueueAfterLoad, !Task.isCancelled { drainQueueIfIdle(afterLoad: true) }
                     return
-                }
-                let usesBackendError = usesGateway || workspace?.client == nil
-                if items.isEmpty {
-                    loadState = .failed(error as? HermesError ?? (usesBackendError ? HermesError.botMode(error) : .invalidResponse(error.localizedDescription)))
-                } else {
-                    banner = error as? HermesError ?? (usesBackendError ? HermesError.botMode(error) : nil)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Offline or refused: the kept copy still goes up.
+                    _ = await shown
+                    guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
+                    if !attaching {
+                        if isQuietlyRetryable(error), attempt + 1 < maxAttempts {
+                            try? await Task.sleep(for: backgroundSyncRetryDelays[attempt])
+                            guard fetchToken == token, !Task.isCancelled, !isTornDown, !isWorking, !isFinishing else { return }
+                            continue
+                        }
+                        return
+                    }
+                    if error is SessionTranscript.CatchUpIncomplete {
+                        // Drift budget exhausted: keep existing rows untouched without marking loaded,
+                        // settling outbox, or flashing an error banner.
+                        _ = retriesQuietly(after: error, attaching: true)
+                        return
+                    }
+                    if retriesQuietly(after: error, attaching: true) { return }
+                    let isMissingSession: Bool = {
+                        if case HermesError.notFound = error { return true }
+                        if case BackendClient.Failure.http(404, let message) = error, !BackendClient.isUnroutedPath(message ?? "") { return true }
+                        return false
+                    }()
+                    if waitingChat != nil, isMissingSession {
+                        // A new chat whose message went out before a relaunch and that Hermes never
+                        // stored: it didn't get the message, which waits in Up Next for a Send.
+                        loadState = .loaded
+                        settleOutbox()
+                        return
+                    }
+                    let usesBackendError = usesGateway || workspace?.client == nil
+                    if items.isEmpty {
+                        loadState = .failed(error as? HermesError ?? (usesBackendError ? HermesError.botMode(error) : .invalidResponse(error.localizedDescription)))
+                    } else {
+                        banner = error as? HermesError ?? (usesBackendError ? HermesError.botMode(error) : nil)
+                    }
+                    return
                 }
             }
         }
+    }
+
+    private func isQuietlyRetryable(_ error: any Error) -> Bool {
+        BackendClient.isSlowAnswer(error) || error is SessionTranscript.CatchUpIncomplete
     }
 
     /// A load that failed because Hermes was slow (a proxy's 502 or 504, a timeout:
@@ -1792,7 +1816,7 @@ final class ConversationModel: Identifiable {
     /// nothing turns red, and it's asked again after 5, 10, 15… up to 60 s. The status line says
     /// the Mac is busy meanwhile.
     private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool {
-        guard !isTornDown, BackendClient.isSlowAnswer(error) || error is SessionTranscript.CatchUpIncomplete else { return false }
+        guard !isTornDown, isQuietlyRetryable(error) else { return false }
         quietRetries += 1
         let wait = min(60, 5 * Double(quietRetries))
         if items.isEmpty { loadState = .loading }
@@ -6157,16 +6181,61 @@ final class ConversationModel: Identifiable {
 
     /// A background push said this chat changed (`sync`): its stored rows are read now and kept on
     /// the device, so it shows as it is when the person comes back. Only read: attaching it would
-    /// bring the socket back in the background. Returns once read.
+    /// bring the socket back in the background. Returns once read (including bounded retries), or
+    /// returns promptly on cancellation — cancelling its own background load while leaving any
+    /// foreground load undisturbed.
     func readForSync() async {
+        @MainActor
+        final class LoadWaiter {
+            private var continuation: CheckedContinuation<Void, Never>?
+            private var done = false
+
+            func wait(for task: Task<Void, Never>) async {
+                guard !Task.isCancelled else { return }
+                let watcher = Task { @MainActor [weak self] in
+                    await task.value
+                    self?.resume()
+                }
+                await withTaskCancellationHandler {
+                    await withCheckedContinuation { cont in
+                        if done || Task.isCancelled {
+                            done = true
+                            cont.resume()
+                        } else {
+                            continuation = cont
+                        }
+                    }
+                } onCancel: {
+                    Task { @MainActor [weak self] in self?.resume() }
+                }
+                watcher.cancel()
+            }
+
+            private func resume() {
+                guard !done else { return }
+                done = true
+                continuation?.resume()
+                continuation = nil
+            }
+        }
+
         guard !isTornDown, !isWorking, !isFinishing, sessionID != nil || isBotChat else { return }
         if !isFetching { reload(attaching: false) }
         var waited = 0
-        while let task = loadTask, waited < 4 {
-            let token = fetchToken
-            await task.value
-            waited += 1
-            if isTornDown || fetchToken == nil || fetchToken == token { break }
+        await withTaskCancellationHandler {
+            while let task = loadTask, waited < 4, !Task.isCancelled {
+                let token = fetchToken
+                let waiter = LoadWaiter()
+                await waiter.wait(for: task)
+                waited += 1
+                if Task.isCancelled || isTornDown || fetchToken == nil || fetchToken == token { break }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, !self.fetchIsAttaching else { return }
+                self.loadTask?.cancel()
+                self.fetchToken = nil
+            }
         }
     }
 
@@ -6258,117 +6327,150 @@ extension ConversationModel {
         fetchToken = nil // A cancelled load brings nothing: the roster's call back mustn't wait for it
         fetchAgain = false
         let opening = items.isEmpty
-        if opening { loadState = .loading }
+        if opening, attaching { loadState = .loading }
         let connected = roster.isConnected
         let reconnects = reconnectGeneration
-        if !connected {
-            if attaching {
-                roster.retryNow() // Reload means now, not after the backoff; the roster calls back once online
-            }
+        if !attaching {
+            // Background sync is HTTP-only and never wakes a paused or offline socket.
+            guard opening || sessionID != nil || roster.bot(named: botName)?.canonicalSession != nil else { return }
+        } else if !connected {
+            roster.retryNow() // Reload means now, not after the backoff; the roster calls back once online
             // The stored chat is read all the same: it's plain HTTP, which a busy Mac answers long
             // before it gives a socket. Attaching waits for the roster's call back.
             guard opening || sessionID != nil || roster.bot(named: botName)?.canonicalSession != nil else { return }
         }
         let token = UUID()
         fetchToken = token
+        fetchIsAttaching = attaching
         loadTask = Task {
             defer { if fetchToken == token { fetchToken = nil } }
             // The kept copy goes up while the gateway's is asked for (`reload`).
             let kept = opening ? await keptTranscript() : nil
             var fetchGeneration = rowsGeneration
             async let shown: Bool = opening ? showKept(kept) : false
-            do {
-                let stored: String?
-                if !roster.isConnected, roster.bot(named: botName)?.canonicalSession == nil {
-                    // Opened before the roster came (a launch, from the device): the id the chat
-                    // had, else the kept copy's. Without either, the roster calls back once online.
-                    stored = sessionID ?? kept?.sessionID
-                    guard stored != nil else {
-                        _ = await shown
-                        // Once online already, its call back came while this load was out and left
-                        // the chat to it (`botChatReconnected`): ask again, or nothing would.
-                        if BotChatColdStart.shouldReloadAfterOfflineMiss(
-                            isConnected: roster.isConnected,
-                            hasCanonicalSession: roster.bot(named: botName)?.canonicalSession != nil,
-                            isActive: BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
+            let maxAttempts = attaching ? 1 : (1 + backgroundSyncRetryDelays.count)
+            for attempt in 0..<maxAttempts {
+                do {
+                    let stored: String?
+                    if !attaching {
+                        // Background sync resolves only from local state: never call
+                        // `resolveBotChat`, which would wake a paused socket via `session.list`.
+                        stored = roster.bot(named: botName)?.canonicalSession?.resolvedID ?? sessionID ?? kept?.sessionID
+                        guard stored != nil else {
+                            _ = await shown
+                            return
+                        }
+                    } else if !roster.isConnected, roster.bot(named: botName)?.canonicalSession == nil {
+                        // Opened before the roster came (a launch, from the device): the id the chat
+                        // had, else the kept copy's. Without either, the roster calls back once online.
+                        stored = sessionID ?? kept?.sessionID
+                        guard stored != nil else {
+                            _ = await shown
+                            // Once online already, its call back came while this load was out and left
+                            // the chat to it (`botChatReconnected`): ask again, or nothing would.
+                            if BotChatColdStart.shouldReloadAfterOfflineMiss(
+                                isConnected: roster.isConnected,
+                                hasCanonicalSession: roster.bot(named: botName)?.canonicalSession != nil,
+                                isActive: BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
+                            ) {
+                                LoadTrace.mark(stableKey, "the roster came meanwhile")
+                                reload(attaching: attaching)
+                            }
+                            return
+                        }
+                    } else {
+                        stored = try await roster.resolveBotChat(botName)
+                    }
+                    guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
+                    LoadTrace.mark(stableKey, "resolved \(stored ?? "nil")")
+                    if let stored {
+                        let keptForSession = (kept?.sessionID == nil || kept?.sessionID == stored) ? kept?.messages : nil
+                        let page = try await fetchLatest(stored, holding: keptForSession)
+                        if await shown { fetchGeneration += 1 }
+                        let transcript = try await latest(page, overKept: kept, id: stored)
+                        LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
+                        guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
+                        if sessionID != stored {
+                            sessionID = stored
+                        }
+                        guard !isWorking, !isFinishing else {
+                            await showHistoryUnderTurn(transcript)
+                            return
+                        }
+                        await applyLoaded(transcript, startedAt: fetchGeneration)
+                        LoadTrace.mark(stableKey, "applied \(items.count) items")
+                    }
+                    _ = await shown
+                    guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
+                    let bot = roster.bot(named: botName)
+                    seenActivity = bot?.activitySession?.lastActive
+                    seenChat = bot?.canonicalSession.map(BotChatMark.init)
+                    loadState = .loaded
+                    if stored != nil { settleOutbox() }
+                    quietRetries = 0
+                    needsReconcile = false
+                    settleLostTurn()
+                    settleUncertainTurn()
+                    if attaching, sessionID != nil, runtimeSessionID == nil, roster.isConnected {
+                        _ = await attachGatewayChat()
+                        LoadTrace.mark(stableKey, "attached")
+                    }
+                    // As for a chat (`reload`): idle once loaded, Up Next goes.
+                    if attaching, !checksQueueAfterLoad, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) {
+                        drainQueueIfIdle(afterLoad: true)
+                    }
+                    if fetchAgain, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) {
+                        reload(attaching: attaching)
+                    }
+                    return
+                } catch is CancellationError {
+                    return
+                } catch {
+                    // Offline: what the device kept stays up, and the roster reloads once it's back.
+                    _ = await shown
+                    let isActive = BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
+                    guard isActive else { return }
+                    if !attaching {
+                        if isQuietlyRetryable(error), attempt + 1 < maxAttempts {
+                            try? await Task.sleep(for: backgroundSyncRetryDelays[attempt])
+                            guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown), !isWorking, !isFinishing else { return }
+                            continue
+                        }
+                        if BotChatColdStart.shouldReloadAfterFailure(
+                            startedConnected: connected,
+                            reconnectsChanged: reconnectGeneration != reconnects,
+                            fetchAgain: fetchAgain,
+                            isEmpty: items.isEmpty,
+                            isActive: isActive
                         ) {
-                            LoadTrace.mark(stableKey, "the roster came meanwhile")
-                            reload(attaching: attaching)
+                            reload(attaching: false)
                         }
                         return
                     }
-                } else {
-                    stored = try await roster.resolveBotChat(botName)
-                }
-                guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
-                LoadTrace.mark(stableKey, "resolved \(stored ?? "nil")")
-                if let stored {
-                    let keptForSession = (kept?.sessionID == nil || kept?.sessionID == stored) ? kept?.messages : nil
-                    let page = try await fetchLatest(stored, holding: keptForSession)
-                    if await shown { fetchGeneration += 1 }
-                    let transcript = try await latest(page, overKept: kept, id: stored)
-                    LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
-                    guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
-                    if sessionID != stored {
-                        sessionID = stored
-                    }
-                    guard !isWorking, !isFinishing else {
-                        await showHistoryUnderTurn(transcript)
+                    if error is SessionTranscript.CatchUpIncomplete {
+                        _ = retriesQuietly(after: error, attaching: true)
                         return
                     }
-                    await applyLoaded(transcript, startedAt: fetchGeneration)
-                    LoadTrace.mark(stableKey, "applied \(items.count) items")
-                }
-                _ = await shown
-                guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
-                let bot = roster.bot(named: botName)
-                seenActivity = bot?.activitySession?.lastActive
-                seenChat = bot?.canonicalSession.map(BotChatMark.init)
-                loadState = .loaded
-                if stored != nil { settleOutbox() }
-                quietRetries = 0
-                needsReconcile = false
-                settleLostTurn()
-                settleUncertainTurn()
-                if attaching, sessionID != nil, runtimeSessionID == nil, roster.isConnected {
-                    _ = await attachGatewayChat()
-                    LoadTrace.mark(stableKey, "attached")
-                }
-                // As for a chat (`reload`): idle once loaded, Up Next goes.
-                if attaching, !checksQueueAfterLoad, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) {
-                    drainQueueIfIdle(afterLoad: true)
-                }
-                if fetchAgain, BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) {
-                    reload(attaching: attaching)
-                }
-            } catch is CancellationError {
-            } catch is SessionTranscript.CatchUpIncomplete {
-                _ = await shown
-                let isActive = BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
-                guard isActive else { return }
-                _ = retriesQuietly(after: SessionTranscript.CatchUpIncomplete(), attaching: attaching)
-            } catch {
-                // Offline: what the device kept stays up, and the roster reloads once it's back.
-                _ = await shown
-                let isActive = BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown)
-                guard isActive, connected || roster.isConnected else { return }
-                if retriesQuietly(after: error, attaching: attaching) { return }
-                // The roster came back or moved while this load was out, and left the chat to it:
-                // it's asked again before anything reads as failed.
-                if BotChatColdStart.shouldReloadAfterFailure(
-                    startedConnected: connected,
-                    reconnectsChanged: reconnectGeneration != reconnects,
-                    fetchAgain: fetchAgain,
-                    isEmpty: items.isEmpty,
-                    isActive: isActive
-                ) {
-                    reload(attaching: attaching)
+                    guard connected || roster.isConnected else { return }
+                    if retriesQuietly(after: error, attaching: true) { return }
+                    // The roster came back or moved while this load was out, and left the chat to it:
+                    // it's asked again before anything reads as failed.
+                    if BotChatColdStart.shouldReloadAfterFailure(
+                        startedConnected: connected,
+                        reconnectsChanged: reconnectGeneration != reconnects,
+                        fetchAgain: fetchAgain,
+                        isEmpty: items.isEmpty,
+                        isActive: isActive
+                    ) {
+                        reload(attaching: true)
+                        return
+                    }
+                    if items.isEmpty {
+                        loadState = .failed(HermesError.botMode(error))
+                    } else {
+                        banner = HermesError.botMode(error)
+                    }
                     return
-                }
-                if items.isEmpty {
-                    loadState = .failed(HermesError.botMode(error))
-                } else {
-                    banner = HermesError.botMode(error)
                 }
             }
         }

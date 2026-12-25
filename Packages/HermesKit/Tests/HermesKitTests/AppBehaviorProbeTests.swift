@@ -1609,7 +1609,7 @@ struct AppBehaviorProbeTests {
                 return nil
             }
         }
-        struct BotSession: Equatable { var id: String; var lastActive: Date? = nil }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil }
         struct BotProfile: Equatable {
             var name: String
             var canonicalSession: BotSession? = nil
@@ -1620,6 +1620,7 @@ struct AppBehaviorProbeTests {
         struct BotChatMark: Equatable { init(_ s: BotSession) {} }
         enum LoadState: Equatable { case idle, loading, loaded, failed(String) }
         struct SessionTranscript { var sessionID: String; var messages: [String] = [] }
+        extension SessionTranscript { struct CatchUpIncomplete: Error {} }
         struct KeptCopy { var sessionID: String?; var messages: [String] = [] }
         enum HermesError: Error { static func botMode(_ e: any Error) -> String { "\(e)" } }
         enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
@@ -1633,7 +1634,7 @@ struct AppBehaviorProbeTests {
         }
         struct BackendClient { static func isSlowAnswer(_ e: any Error) -> Bool { false } }
         struct LinkStub { let url = URL(string: "http://127.0.0.1:19119")! }
-        struct GroupRoomsStub { var refreshed = 0; mutating func refresh() async { refreshed += 1 } }
+        final class GroupRoomsStub { var refreshed = 0; func refresh() async { refreshed += 1 } }
         enum RosterCache {
             nonisolated(unsafe) static var saves = 0
             static func save(_ id: UUID, rows: [JSONValue]) { saves += 1 }
@@ -1641,6 +1642,7 @@ struct AppBehaviorProbeTests {
         enum RosterState { case offline, failed(String) }
         struct ProbeError: Error {}
 
+        @MainActor
         final class RosterProbe {
             var isTornDown = false
             var socket: Int? = 1
@@ -1682,6 +1684,7 @@ struct AppBehaviorProbeTests {
             \#(refresh)
         }
 
+        @MainActor
         final class ConversationProbe {
             var roster: RosterProbe?
             var botName: String? = "alpha"
@@ -1693,6 +1696,8 @@ struct AppBehaviorProbeTests {
             var loadState: LoadState = .loading
             var loadTask: Task<Void, Never>? = nil
             var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
             var isFetching: Bool { fetchToken != nil }
             var fetchAgain = false
             var quietRetry: Task<Void, Never>? = nil
@@ -1731,13 +1736,14 @@ struct AppBehaviorProbeTests {
             func attachGatewayChat() async -> Bool? { attachCalls += 1; return false }
             func drainQueueIfIdle(afterLoad: Bool) { drainCalls += 1 }
             func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool { false }
+            func isQuietlyRetryable(_ error: any Error) -> Bool { false }
 
             \#(readForSync)
             \#(reloadBotChat.replacingOccurrences(of: "fileprivate ", with: ""))
             \#(botRosterChanged)
         }
 
-        Task {
+        Task { @MainActor in
             // P1-6: Late profiles.list response after tearDown() must NOT apply, save cache, or restart a torn-down conversation.
             do {
                 RosterCache.saves = 0
@@ -1838,6 +1844,7 @@ struct AppBehaviorProbeTests {
         let fetchLatest = try AppProbe.declaration(in: model, signature: "private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript")
         let reload = try AppProbe.declaration(in: model, signature: "func reload(attaching: Bool)")
         let reloadBotChat = try AppProbe.declaration(in: model, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
         let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
         let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
@@ -1980,6 +1987,8 @@ struct AppBehaviorProbeTests {
             var quietRetry: Task<Void, Never>? = nil
             var loadTask: Task<Void, Never>? = nil
             var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
@@ -2030,6 +2039,7 @@ struct AppBehaviorProbeTests {
             \#(fetchLatest)
             \#(reload)
             \#(reloadBotChat)
+            \#(isQuietlyRetryable)
             \#(retriesQuietly)
             \#(fold)
             \#(commitPage)
@@ -2670,6 +2680,305 @@ struct AppBehaviorProbeTests {
         """#
         let output = try AppProbe.run(program)
         #expect(output.contains("r2 p2-1 command directives probe passed"))
+    }
+
+    /// P2-2: Runs the real `ConversationModel` `readForSync()`, `reload(attaching:)`,
+    /// `reloadBotChat(attaching:)`, and `retriesQuietly(after:attaching:)` methods to prove:
+    /// 1. 503 -> bounded delay -> success waits until retry finishes and applies synced rows.
+    /// 2. Persistent 503 over budget stops cleanly with zero detached `quietRetry` timers and
+    ///    without setting `.loaded`, `.failed`, or foreground `banner`.
+    /// 3. Cancelling `readForSync()` mid-backoff cancels its background retry immediately without
+    ///    leaking timers or cancelling an unrelated foreground load.
+    /// 4. Paused socket (`isPaused == true`, `isConnected == true`) with missing `canonicalSession`
+    ///    never calls `resolveBotChat`, `retryNow`, `attachGatewayChat`, `drainQueueIfIdle`, or `sendOnLoad`.
+    @Test func realReadForSyncBoundedRetryAndPausedSocketIsolation() throws {
+        let modelSource = try AppProbe.source("App/Model/ConversationModel.swift")
+        let coldStartSource = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
+
+        let readForSync = try AppProbe.declaration(in: modelSource, signature: "func readForSync() async")
+        let reload = try AppProbe.declaration(in: modelSource, signature: "func reload(attaching: Bool)")
+        let reloadBotChat = try AppProbe.declaration(in: modelSource, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let retriesQuietly = try AppProbe.declaration(in: modelSource, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        \#(coldStartSource.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum LoadState: Equatable { case idle, loading, loaded, failed(HermesError) }
+        struct SessionTranscript { var sessionID: String; var messages: [String] = [] }
+        extension SessionTranscript { struct CatchUpIncomplete: Error, Equatable {} }
+        struct KeptCopy { var sessionID: String?; var messages: [String] = [] }
+        enum HermesError: Error, Equatable {
+            case notFound(message: String?)
+            case invalidResponse(String)
+            static func botMode(_ e: any Error) -> HermesError { .invalidResponse("\(e)") }
+        }
+        enum BackendClient {
+            enum Failure: Error { case http(Int, String?) }
+            static func isSlowAnswer(_ error: any Error) -> Bool {
+                if case Failure.http(let status, _) = error { return [502, 503, 504].contains(status) }
+                return false
+            }
+            static func isUnroutedPath(_ s: String) -> Bool { false }
+        }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil }
+        struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil; var activitySession: BotSession? = nil }
+        struct BotChatMark: Equatable { init(_ s: BotSession) {} }
+        enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
+        struct WorkspaceStub { var client: Int? = 1 }
+
+        final class RosterProbe: @unchecked Sendable {
+            var isPaused = false
+            var socket: Int? = nil
+            var isOnline = true
+            // Mirrors real BotRoster.isConnected: `(socket != nil || isPaused) && state.isOnline`
+            var isConnected: Bool { (socket != nil || isPaused) && isOnline }
+            var bots: [String: BotProfile] = [:]
+            var retryNowCalls = 0
+            var resolveCalls = 0
+            var socketWakeups = 0
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func retryNow() { retryNowCalls += 1; socketWakeups += 1 }
+            func resolveBotChat(_ name: String) async throws -> String? {
+                resolveCalls += 1
+                if let canonical = bots[name]?.canonicalSession { return canonical.resolvedID }
+                // Mirrors real BotRoster.resolveBotChat -> request("session.list") -> liveSocket -> waitForSocket
+                if socket == nil, isPaused { socketWakeups += 1 }
+                return nil
+            }
+        }
+
+        actor SyncGate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+            func enterAndSuspend() async {
+                didEnter = true
+                entered?.resume(); entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+            func resumeSuspended() {
+                didRelease = true
+                release?.resume(); release = nil
+            }
+        }
+
+        @MainActor
+        final class Probe {
+            var isTornDown = false
+            var isWorking = false
+            var isFinishing = false
+            var isBotChat = true
+            var botName: String? = "alpha"
+            var roster: RosterProbe? = nil
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var canUseBackend = true
+            var canLoadTranscript = true
+            var usesGateway = true
+            var stableKey: String? = "bot-alpha"
+            var sessionID: String? = nil
+            var runtimeSessionID: String? = nil
+            var items: [String] = []
+            var loadState: LoadState = .idle
+            var banner: HermesError? = nil
+            var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var loadTask: Task<Void, Never>? = nil
+            var fetchAgain = false
+            var reconnectGeneration = 0
+            var rowsGeneration = 0
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+            var quietRetries = 0
+            var quietRetry: Task<Void, Never>? = nil
+            var needsReconcile = true
+            var sendOnLoad: String? = nil
+            var draft = ""
+            var waitingChat: String? = nil
+            var checksQueueAfterLoad = false
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
+            var isFetching: Bool { fetchToken != nil }
+
+            var attachCalls = 0
+            var drainCalls = 0
+            var sendCalls = 0
+            var keptResult: KeptCopy? = nil
+            var onFetchLatest: ((String) async throws -> SessionTranscript)?
+
+            func keptTranscript() async -> KeptCopy? { keptResult }
+            func showKept(_ kept: KeptCopy?) async -> Bool { false }
+            func fetchLatest(_ id: String, holding: [String]? = nil) async throws -> SessionTranscript {
+                try await onFetchLatest!(id)
+            }
+            func latest(_ page: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { page }
+            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int) async { items = t.messages }
+            func settleOutbox() {}
+            func settleLostTurn() {}
+            func settleUncertainTurn() {}
+            func attachGatewayChat() async -> Bool? { attachCalls += 1; return true }
+            func askUnheardRun() async {}
+            func drainQueueIfIdle(afterLoad: Bool) { drainCalls += 1 }
+            func send() { sendCalls += 1 }
+            private func isQuietlyRetryable(_ error: any Error) -> Bool {
+                BackendClient.isSlowAnswer(error) || error is SessionTranscript.CatchUpIncomplete
+            }
+
+            \#(readForSync)
+            \#(reload)
+            \#(reloadBotChat)
+            \#(retriesQuietly)
+        }
+
+        Task { @MainActor in
+            // 1. Paused socket (isPaused == true -> isConnected == true, socket == nil) + missing
+            // canonicalSession: readForSync must NOT call resolveBotChat or wake the socket.
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = true
+                roster.socket = nil
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: nil)
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = nil
+                p.keptResult = nil
+                await p.readForSync()
+                precondition(roster.resolveCalls == 0, "P2-2 paused: readForSync called resolveBotChat (\(roster.resolveCalls))")
+                precondition(roster.socketWakeups == 0, "P2-2 paused: readForSync woke paused socket (\(roster.socketWakeups))")
+                precondition(p.attachCalls == 0 && p.drainCalls == 0 && p.sendCalls == 0, "P2-2 paused: side effects occurred")
+                precondition(p.loadState == .idle, "P2-2 paused: left loadState stuck at \(p.loadState)")
+            }
+
+            // 2. 503 -> delayed retry -> success: readForSync waits until retry succeeds and applies
+            // synced rows, with zero detached quietRetry timers and zero socket wakeups.
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = true
+                roster.socket = nil
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                var attempts = 0
+                p.onFetchLatest = { id in
+                    attempts += 1
+                    if attempts == 1 { throw BackendClient.Failure.http(503, "busy") }
+                    return SessionTranscript(sessionID: id, messages: ["synced-after-503"])
+                }
+                await p.readForSync()
+                precondition(attempts == 2, "P2-2 503->ok: expected 2 attempts before readForSync returned, got \(attempts)")
+                precondition(p.items == ["synced-after-503"], "P2-2 503->ok: synced rows not applied (\(p.items))")
+                precondition(p.loadState == .loaded, "P2-2 503->ok: loadState not loaded")
+                precondition(p.quietRetry == nil, "P2-2 503->ok: left detached quietRetry task")
+                precondition(roster.resolveCalls == 0 && roster.socketWakeups == 0, "P2-2 503->ok: touched socket")
+                precondition(p.attachCalls == 0 && p.drainCalls == 0 && p.sendCalls == 0, "P2-2 503->ok: side effects")
+            }
+
+            // 3. Persistent 503 over budget (both BotChat and normal chat): bounded attempts, zero
+            // detached quietRetry, no .loaded / .failed / banner mutation, no sendOnLoad sent.
+            for isBot in [true, false] {
+                let roster = RosterProbe()
+                roster.isPaused = true
+                roster.socket = nil
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s1"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = isBot
+                p.sessionID = "s1"
+                p.sendOnLoad = "must not send in background"
+                var attempts = 0
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    throw BackendClient.Failure.http(503, "still busy")
+                }
+                await p.readForSync()
+                precondition(attempts == 3, "P2-2 over-budget (bot=\(isBot)): expected 3 bounded attempts, got \(attempts)")
+                precondition(p.quietRetry == nil, "P2-2 over-budget (bot=\(isBot)): left detached quietRetry")
+                precondition(p.loadState == .idle && p.banner == nil, "P2-2 over-budget (bot=\(isBot)): mutated foreground error/loadState")
+                precondition(p.sendCalls == 0 && p.sendOnLoad == "must not send in background", "P2-2 over-budget: sent message in background")
+            }
+
+            // 4. Normal chat readForSync success must NOT send `sendOnLoad`!
+            do {
+                let p = Probe()
+                p.isBotChat = false
+                p.sessionID = "s-norm"
+                p.sendOnLoad = "queued foreground send"
+                p.onFetchLatest = { id in SessionTranscript(sessionID: id, messages: ["fresh"]) }
+                await p.readForSync()
+                precondition(p.items == ["fresh"], "P2-2 normal sync: did not apply rows")
+                precondition(p.sendCalls == 0 && p.sendOnLoad == "queued foreground send", "P2-2 normal sync: fired sendOnLoad in background!")
+                precondition(p.attachCalls == 0 && p.drainCalls == 0, "P2-2 normal sync: attached or drained queue")
+            }
+
+            // 5. Cancelling readForSync during retry delay cancels background retry immediately,
+            // leaving zero dangling attempts, AND cancelling readForSync while a foreground load is
+            // active must NOT cancel the foreground load.
+            do {
+                let p = Probe()
+                p.isBotChat = false
+                p.sessionID = "s-cancel"
+                p.backgroundSyncRetryDelays = [.seconds(30)]
+                let gate = SyncGate()
+                var attempts = 0
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    await gate.enterAndSuspend()
+                    throw BackendClient.Failure.http(503, "busy")
+                }
+                let syncTask = Task { await p.readForSync() }
+                await gate.waitUntilEntered()
+                await gate.resumeSuspended()
+                // Let loadTask enter the 30s backoff sleep, then cancel readForSync and assert fast exit.
+                await Task.yield()
+                await Task.yield()
+                let cancelStarted = Date()
+                syncTask.cancel()
+                await syncTask.value
+                precondition(Date().timeIntervalSince(cancelStarted) < 2.0, "P2-2 cancel: did not cancel 30s backoff sleep promptly")
+                precondition(attempts == 1, "P2-2 cancel: made extra attempt after cancellation")
+                precondition(p.quietRetry == nil, "P2-2 cancel: detached quietRetry leaked")
+
+                // Foreground load isolation: cancelling readForSync while foreground reload(attaching: true)
+                // is running must NOT cancel the foreground load.
+                let fg = Probe()
+                fg.isBotChat = false
+                fg.sessionID = "s-fg"
+                let fgGate = SyncGate()
+                fg.onFetchLatest = { id in
+                    await fgGate.enterAndSuspend()
+                    return SessionTranscript(sessionID: id, messages: ["fg-rows"])
+                }
+                fg.reload(attaching: true)
+                await fgGate.waitUntilEntered()
+                let bgTask = Task { await fg.readForSync() }
+                await Task.yield()
+                let fgCancelStarted = Date()
+                bgTask.cancel()
+                await bgTask.value
+                precondition(Date().timeIntervalSince(fgCancelStarted) < 2.0,
+                             "P2-2 fg isolation: cancelled readForSync hung waiting on foreground loadTask!")
+                await fgGate.resumeSuspended()
+                await fg.loadTask?.value
+                precondition(fg.items == ["fg-rows"] && fg.loadState == .loaded,
+                             "P2-2 fg isolation: cancelling readForSync cancelled foreground load!")
+            }
+
+            print("r2 p2-2 readForSync probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r2 p2-2 readForSync probe passed"))
     }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
