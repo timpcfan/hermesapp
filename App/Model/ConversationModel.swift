@@ -240,6 +240,11 @@ final class ConversationModel: Identifiable {
     /// Shared remaining attempt budget carried across follow-up `reload(attaching: false)` calls
     /// within one `readForSync()` chain so follow-up tasks never reset the retry count.
     @ObservationIgnored private var remainingBackgroundSyncAttempts: Int?
+    /// Identity of the active background `readForSync()` chain across its follow-up hops.
+    @ObservationIgnored private var backgroundSyncChainID: UUID?
+    /// Active `readForSync()` waiters keyed by `backgroundSyncChainID` so cancelling one waiter
+    /// never aborts a shared read still needed by another waiter or a newer generation.
+    @ObservationIgnored private var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
     private var isFetching: Bool { fetchToken != nil }
     /// The roster said the Bot Chat moved while a fetch was out: fetch once more after it, rather
     /// than throw away a fetch a busy Mac may be nearly done with (`botRosterChanged`).
@@ -1721,13 +1726,26 @@ final class ConversationModel: Identifiable {
         let maxAttempts: Int
         if attaching {
             remainingBackgroundSyncAttempts = nil
+            backgroundSyncChainID = nil
             maxAttempts = 1
         } else {
+            if remainingBackgroundSyncAttempts == nil || backgroundSyncChainID == nil {
+                backgroundSyncChainID = UUID()
+            }
             maxAttempts = max(1, remainingBackgroundSyncAttempts ?? (1 + backgroundSyncRetryDelays.count))
             remainingBackgroundSyncAttempts = nil
         }
+        let chainID = backgroundSyncChainID
         loadTask = Task {
-            defer { if fetchToken == token { fetchToken = nil } }
+            defer {
+                if fetchToken == token {
+                    fetchToken = nil
+                    if let chainID, backgroundSyncChainID == chainID {
+                        backgroundSyncChainID = nil
+                        backgroundSyncWaiters[chainID] = nil
+                    }
+                }
+            }
             // What this device saw last shows at once; the gateway's copy is asked for meanwhile,
             // not once the kept one is on screen.
             let kept = opening ? await keptTranscript() : nil
@@ -6236,13 +6254,42 @@ final class ConversationModel: Identifiable {
             }
         }
 
+        @MainActor
+        final class WaiterBox {
+            let id = UUID()
+            var chainID: UUID?
+        }
+
         guard !isTornDown, !isWorking, !isFinishing, sessionID != nil || isBotChat else { return }
         if !isFetching {
             remainingBackgroundSyncAttempts = nil
+            backgroundSyncChainID = nil
             reload(attaching: false)
         }
+        let ownership = WaiterBox()
+        if !fetchIsAttaching, let chainID = backgroundSyncChainID {
+            ownership.chainID = chainID
+            backgroundSyncWaiters[chainID, default: []].insert(ownership.id)
+        }
+        func releaseWaiter(cancelIfLast: Bool) {
+            guard let chainID = ownership.chainID else { return }
+            ownership.chainID = nil
+            backgroundSyncWaiters[chainID]?.remove(ownership.id)
+            let noWaitersLeft = backgroundSyncWaiters[chainID]?.isEmpty ?? true
+            if noWaitersLeft { backgroundSyncWaiters[chainID] = nil }
+            if cancelIfLast, noWaitersLeft, !fetchIsAttaching, backgroundSyncChainID == chainID {
+                loadTask?.cancel()
+                fetchToken = nil
+                remainingBackgroundSyncAttempts = nil
+                backgroundSyncChainID = nil
+            }
+        }
+
         let maxHops = max(4, 1 + backgroundSyncRetryDelays.count)
         var waited = 0
+        defer {
+            releaseWaiter(cancelIfLast: Task.isCancelled || waited >= maxHops)
+        }
         await withTaskCancellationHandler {
             while let task = loadTask, waited < maxHops, !Task.isCancelled {
                 let token = fetchToken
@@ -6251,17 +6298,19 @@ final class ConversationModel: Identifiable {
                 waited += 1
                 if Task.isCancelled || isTornDown || fetchToken == nil || fetchToken == token { break }
             }
-            if !fetchIsAttaching, fetchToken != nil {
-                loadTask?.cancel()
-                fetchToken = nil
-                remainingBackgroundSyncAttempts = nil
-            }
         } onCancel: {
             Task { @MainActor [weak self] in
-                guard let self, !self.fetchIsAttaching else { return }
-                self.loadTask?.cancel()
-                self.fetchToken = nil
-                self.remainingBackgroundSyncAttempts = nil
+                guard let self, let chainID = ownership.chainID else { return }
+                ownership.chainID = nil
+                self.backgroundSyncWaiters[chainID]?.remove(ownership.id)
+                let noWaitersLeft = self.backgroundSyncWaiters[chainID]?.isEmpty ?? true
+                if noWaitersLeft { self.backgroundSyncWaiters[chainID] = nil }
+                if noWaitersLeft, !self.fetchIsAttaching, self.backgroundSyncChainID == chainID {
+                    self.loadTask?.cancel()
+                    self.fetchToken = nil
+                    self.remainingBackgroundSyncAttempts = nil
+                    self.backgroundSyncChainID = nil
+                }
             }
         }
     }
@@ -6286,6 +6335,8 @@ final class ConversationModel: Identifiable {
         loadTask?.cancel()
         fetchToken = nil
         remainingBackgroundSyncAttempts = nil
+        backgroundSyncChainID = nil
+        backgroundSyncWaiters.removeAll()
         storedReplyWait?.cancel()
         midTurnRecovery?.cancel()
         unheardRunCheck?.cancel()
@@ -6373,13 +6424,26 @@ extension ConversationModel {
         let maxAttempts: Int
         if attaching {
             remainingBackgroundSyncAttempts = nil
+            backgroundSyncChainID = nil
             maxAttempts = 1
         } else {
+            if remainingBackgroundSyncAttempts == nil || backgroundSyncChainID == nil {
+                backgroundSyncChainID = UUID()
+            }
             maxAttempts = max(1, remainingBackgroundSyncAttempts ?? (1 + backgroundSyncRetryDelays.count))
             remainingBackgroundSyncAttempts = nil
         }
+        let chainID = backgroundSyncChainID
         loadTask = Task {
-            defer { if fetchToken == token { fetchToken = nil } }
+            defer {
+                if fetchToken == token {
+                    fetchToken = nil
+                    if let chainID, backgroundSyncChainID == chainID {
+                        backgroundSyncChainID = nil
+                        backgroundSyncWaiters[chainID] = nil
+                    }
+                }
+            }
             // The kept copy goes up while the gateway's is asked for (`reload`).
             let kept = opening ? await keptTranscript() : nil
             var fetchGeneration = rowsGeneration
@@ -6427,8 +6491,28 @@ extension ConversationModel {
                         reachedHeld = transcript.reachedHeld
                         LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
                         guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }
-                        if sessionID != stored {
-                            sessionID = stored
+                        let currentCanonical = roster.bot(named: botName)?.canonicalSession?.resolvedID
+                        if !BotChatColdStart.matchesCanonical(
+                            resolvedSessionID: stored,
+                            transcriptSessionID: transcript.sessionID,
+                            currentCanonicalID: currentCanonical
+                        ) {
+                            LoadTrace.mark(stableKey, "canonical moved from \(stored) to \(currentCanonical ?? "nil") mid-load; discarding")
+                            if attaching {
+                                reload(attaching: true)
+                            } else {
+                                let remaining = maxAttempts - (attempt + 1)
+                                if remaining > 0 {
+                                    remainingBackgroundSyncAttempts = remaining
+                                    reload(attaching: false)
+                                }
+                            }
+                            return
+                        }
+                        let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
+                        if sessionID != targetSessionID {
+                            sessionID = targetSessionID
+                            runtimeSessionID = nil
                         }
                         guard !isWorking, !isFinishing else {
                             await showHistoryUnderTurn(transcript)
@@ -6436,6 +6520,18 @@ extension ConversationModel {
                         }
                         await applyLoaded(transcript, startedAt: fetchGeneration)
                         LoadTrace.mark(stableKey, "applied \(items.count) items")
+                    } else if let movedTo = roster.bot(named: botName)?.canonicalSession?.resolvedID {
+                        LoadTrace.mark(stableKey, "canonical appeared (\(movedTo)) mid-load; reloading")
+                        if attaching {
+                            reload(attaching: true)
+                        } else {
+                            let remaining = maxAttempts - (attempt + 1)
+                            if remaining > 0 {
+                                remainingBackgroundSyncAttempts = remaining
+                                reload(attaching: false)
+                            }
+                        }
+                        return
                     }
                     _ = await shown
                     guard BotChatColdStart.isActiveLoad(token: token, currentToken: fetchToken, isCancelled: Task.isCancelled, isTornDown: isTornDown) else { return }

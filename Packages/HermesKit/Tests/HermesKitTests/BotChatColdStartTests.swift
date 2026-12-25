@@ -71,6 +71,15 @@ struct BotChatColdStartTests {
         #expect(!BotChatColdStart.isActiveLoad(token: token, currentToken: token, isCancelled: false, isTornDown: true))
     }
 
+    @Test func canonicalIdentityGuardRejectsStaleSessionAndAllowsCompressionRedirect() {
+        #expect(BotChatColdStart.matchesCanonical(resolvedSessionID: "sess-A", transcriptSessionID: "sess-A", currentCanonicalID: "sess-A"))
+        #expect(BotChatColdStart.matchesCanonical(resolvedSessionID: "sess-A", transcriptSessionID: "sess-A", currentCanonicalID: nil))
+        // Confirmed server compression redirect A -> B where roster also moved to B: accepted.
+        #expect(BotChatColdStart.matchesCanonical(resolvedSessionID: "sess-A", transcriptSessionID: "sess-B", currentCanonicalID: "sess-B"))
+        // Stale session A returned after canonical moved to B (not a redirect): rejected!
+        #expect(!BotChatColdStart.matchesCanonical(resolvedSessionID: "sess-A", transcriptSessionID: "sess-A", currentCanonicalID: "sess-B"))
+    }
+
     /// Simulates the exact cold-start interleavings (`reloadBotChat` + `botChatReconnected` +
     /// `botRosterChanged`): bounded retries, normal single fetch, and zero cross-write on cancel
     /// or chat switch.

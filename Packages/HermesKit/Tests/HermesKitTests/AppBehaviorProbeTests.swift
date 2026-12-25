@@ -1699,6 +1699,8 @@ struct AppBehaviorProbeTests {
             var fetchIsAttaching = true
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
             var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
             var isFetching: Bool { fetchToken != nil }
             var fetchAgain = false
             var quietRetry: Task<Void, Never>? = nil
@@ -1991,6 +1993,8 @@ struct AppBehaviorProbeTests {
             var fetchIsAttaching = true
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
             var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
@@ -2865,6 +2869,8 @@ struct AppBehaviorProbeTests {
             var checksQueueAfterLoad = false
             var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20), .milliseconds(20)]
             var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
             var isFetching: Bool { fetchToken != nil }
 
             var attachCalls = 0
@@ -3146,6 +3152,136 @@ struct AppBehaviorProbeTests {
                 precondition(attempts == 2, "R3-1d: unexpected attempts \(attempts)")
                 precondition(p.items.isEmpty, "R3-1d: cancelled follow-up reload wrote rows")
                 precondition(p.fetchToken == nil, "R3-1d: cancelled follow-up left fetchToken set")
+            }
+
+            // 10. B3 extra: truly offline + canonical + no cache + immediate 404 -> exactly 1 attempt, 0 follow-ups.
+            do {
+                let roster = RosterProbe()
+                roster.isPaused = false
+                roster.socket = nil
+                roster.isOnline = false
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "s-404"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = nil
+                p.keptResult = nil
+                var attempts = 0
+                p.onFetchLatest = { _ in
+                    attempts += 1
+                    throw BackendClient.Failure.http(404, "not found")
+                }
+                await p.readForSync()
+                try? await Task.sleep(for: .milliseconds(40))
+                precondition(attempts == 1, "B3 404: expected 1 attempt, got \(attempts)")
+                precondition(p.fetchToken == nil && p.quietRetry == nil, "B3 404: leaked task")
+            }
+
+            // 11. B4: Two concurrent readForSync() callers share one delayed background HTTP read.
+            // Cancelling waiter 1 must exit waiter 1 promptly WITHOUT cancelling waiter 2's shared read!
+            do {
+                let p = Probe()
+                p.isBotChat = false
+                p.sessionID = "s-shared"
+                let gate = SyncGate()
+                var fetchCalls = 0
+                p.onFetchLatest = { id in
+                    fetchCalls += 1
+                    await gate.enterAndSuspend()
+                    return SessionTranscript(sessionID: id, messages: ["shared-synced"])
+                }
+                let sync1 = Task { @MainActor in await p.readForSync() }
+                await gate.waitUntilEntered()
+                let sync2 = Task { @MainActor in await p.readForSync() }
+                await Task.yield()
+                await Task.yield()
+                let cancelAt = Date()
+                sync1.cancel()
+                await sync1.value
+                precondition(Date().timeIntervalSince(cancelAt) < 2.0, "B4: cancelled waiter 1 did not exit promptly")
+                // Shared read must still be alive for waiter 2!
+                await gate.resumeSuspended()
+                await sync2.value
+                precondition(fetchCalls == 1, "B4: expected 1 shared fetch, got \(fetchCalls)")
+                precondition(p.items == ["shared-synced"] && p.loadState == .loaded,
+                             "B4: cancelling waiter 1 killed waiter 2's shared read! items=\(p.items)")
+
+                // B4-b: Cancelling an already-finished waiter 1 must never disturb a newer generation readForSync #2.
+                let gate2 = SyncGate()
+                p.onFetchLatest = { id in
+                    await gate2.enterAndSuspend()
+                    return SessionTranscript(sessionID: id, messages: ["gen2-synced"])
+                }
+                let syncGen2 = Task { @MainActor in await p.readForSync() }
+                await gate2.waitUntilEntered()
+                sync2.cancel() // late cancel on old generation
+                await gate2.resumeSuspended()
+                await syncGen2.value
+                precondition(p.items == ["gen2-synced"], "B4-b: late cancel on old waiter disturbed gen2 read")
+            }
+
+            // 12. B6: Cold start resolves session A (no chat cache, same fetchToken throughout).
+            // While A's HTTP fetch is suspended, live roster moves canonical to B. When A's HTTP
+            // returns successfully with sessionID == "sess-A", it MUST be discarded (never displayed,
+            // never settling outbox, never attaching to A), and the chat must reload B cleanly.
+            do {
+                let roster = RosterProbe()
+                roster.isOnline = true
+                roster.socket = 1
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                let p = Probe()
+                p.roster = roster
+                p.isBotChat = true
+                p.sessionID = nil
+                p.keptResult = nil
+                let gateA = SyncGate()
+                var fetchedIDs: [String] = []
+                p.onFetchLatest = { id in
+                    fetchedIDs.append(id)
+                    if id == "sess-A" {
+                        await gateA.enterAndSuspend()
+                        return SessionTranscript(sessionID: "sess-A", messages: ["stale-A"])
+                    }
+                    return SessionTranscript(sessionID: "sess-B", messages: ["fresh-B"])
+                }
+                p.reload(attaching: true)
+                await gateA.waitUntilEntered()
+                let tokenBefore = p.fetchToken
+                // Live roster updates canonical to sess-B while sess-A's load keeps the SAME token!
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                precondition(p.fetchToken == tokenBefore, "B6 setup: token unexpectedly changed")
+                await gateA.resumeSuspended()
+                // Await initial loadTask (which discards A and starts reload for B) then B's loadTask.
+                await p.loadTask?.value
+                await p.loadTask?.value
+                precondition(p.sessionID == "sess-B", "B6: adopted stale session A (\(String(describing: p.sessionID)))")
+                precondition(p.items == ["fresh-B"], "B6: displayed stale session A rows (\(p.items))")
+                precondition(p.attachCalls == 1, "B6: attached to stale session A (attachCalls=\(p.attachCalls))")
+                precondition(fetchedIDs == ["sess-A", "sess-B"], "B6: unexpected fetch order \(fetchedIDs)")
+
+                // B6-b: Confirmed server compression redirect (resolved A, server returns transcript
+                // with sessionID == "sess-B", roster also at "sess-B") IS accepted without extra reload.
+                let roster2 = RosterProbe()
+                roster2.isOnline = true
+                roster2.socket = 1
+                roster2.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-A"))
+                let p2 = Probe()
+                p2.roster = roster2
+                p2.isBotChat = true
+                let gateComp = SyncGate()
+                var compFetches = 0
+                p2.onFetchLatest = { _ in
+                    compFetches += 1
+                    await gateComp.enterAndSuspend()
+                    return SessionTranscript(sessionID: "sess-B", messages: ["compressed-B"])
+                }
+                p2.reload(attaching: true)
+                await gateComp.waitUntilEntered()
+                roster2.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                await gateComp.resumeSuspended()
+                await p2.loadTask?.value
+                precondition(compFetches == 1 && p2.sessionID == "sess-B" && p2.items == ["compressed-B"],
+                             "B6-b: rejected confirmed compression redirect!")
             }
 
             print("r2 p2-2 readForSync probe passed")

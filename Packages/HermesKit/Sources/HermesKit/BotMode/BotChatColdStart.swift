@@ -50,4 +50,16 @@ public enum BotChatColdStart {
     ) -> Bool {
         !isTornDown && isLoading && !isFetching && !hasQuietRetry
     }
+
+    /// Whether a fetched Bot Chat transcript still belongs to the Bot's current canonical session.
+    /// Allows a confirmed server compression redirect (`transcriptSessionID == currentCanonicalID`)
+    /// and rejects a stale session A when the roster moved canonical to B mid-load under the same token.
+    public static func matchesCanonical(
+        resolvedSessionID: String,
+        transcriptSessionID: String,
+        currentCanonicalID: String?
+    ) -> Bool {
+        guard let currentCanonicalID else { return true }
+        return currentCanonicalID == resolvedSessionID || currentCanonicalID == transcriptSessionID
+    }
 }
