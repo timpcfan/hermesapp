@@ -2366,18 +2366,14 @@ final class ConversationModel: Identifiable {
     /// missing (a long turn can add more rows than a page). With rows held (shown, or cached),
     /// a short page first: what's new lands without the dashboard reading and sending 150 rows.
     private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript {
-        let held = rawMessages.isEmpty ? kept ?? [] : rawMessages
-        let size = held.isEmpty ? SessionTranscript.firstPage : SessionTranscript.catchUpPage
-        var page = try await fetchPage(id, limit: size, offset: 0)
-        var rounds = 0
-        while !page.reaches(rawMessages.isEmpty ? held : rawMessages), rounds < 10 {
-            let more = try await fetchPage(id, limit: 200, offset: page.messages.count)
-            page = SessionTranscript(
-                sessionID: page.sessionID,
-                messages: SessionTranscript.merge(earlier: more.messages, before: page.messages),
-                hasEarlier: more.hasEarlier
-            )
-            rounds += 1
+        let fallback = rawMessages.isEmpty ? kept ?? [] : rawMessages
+        guard let page = try await SessionTranscript.catchUp(
+            holding: { self.rawMessages.isEmpty ? fallback : self.rawMessages },
+            fetch: { limit, offset in try await self.fetchPage(id, limit: limit, offset: offset) }
+        ) else {
+            // Persistent forward drift across retries: preserve current rows rather than apply a
+            // mixed snapshot out of order.
+            return SessionTranscript(sessionID: id, messages: rawMessages.isEmpty ? fallback : rawMessages, hasEarlier: hasEarlierMessages)
         }
         return page
     }
@@ -2419,7 +2415,7 @@ final class ConversationModel: Identifiable {
         let held = rawMessages
         guard let page = try? await SessionTranscript.above(held, fetch: { offset in
             try await fetchPage(sessionID, limit: 200, offset: offset)
-        }), self.sessionID == sessionID, !isFinishing, startsWhere(held) else { return }
+        }), page.status == .loaded, self.sessionID == sessionID, !isFinishing, startsWhere(held) else { return }
         // Folded off the main thread, with the replies that go in just above what's on screen
         // parsed ahead (scrolling up shows them next).
         let base = rawMessages

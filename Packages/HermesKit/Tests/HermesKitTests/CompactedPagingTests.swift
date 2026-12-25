@@ -72,22 +72,19 @@ private struct HeldRows {
     }
 
     /// The short page, followed by bigger ones until it reaches the rows held (`fetchLatest`).
-    mutating func catchUp(_ chat: CompactedChat) {
-        var page = chat.page(SessionTranscript.catchUpPage)
-        while !page.reaches(rows) {
-            let more = chat.page(200, offset: page.messages.count)
-            page = SessionTranscript(
-                sessionID: "s",
-                messages: SessionTranscript.merge(earlier: more.messages, before: page.messages),
-                hasEarlier: more.hasEarlier
-            )
-        }
+    mutating func catchUp(_ chat: CompactedChat) async {
+        let held = rows
+        guard let page = await SessionTranscript.catchUp(
+            holding: { held },
+            fetch: { limit, offset in chat.page(limit, offset: offset) }
+        ) else { return }
         take(page)
     }
 
     /// Scrolling up (`loadEarlier`).
     mutating func loadEarlier(_ chat: CompactedChat, limit: Int = 200) async {
         let page = await SessionTranscript.above(rows) { chat.page(limit, offset: $0) }
+        guard page.status == .loaded else { return }
         rows = SessionTranscript.merge(earlier: page.messages, before: rows)
         hasEarlier = page.hasEarlier
     }
@@ -120,7 +117,7 @@ struct CompactedPagingTests {
         chat.compact()
         for step in 1...30 {
             chat.add(2)
-            held.catchUp(chat)
+            await held.catchUp(chat)
             #expect(held.texts == chat.texts, "catch-up \(step)")
             #expect(Set(held.ids).count == held.ids.count, "catch-up \(step)")
         }
@@ -142,14 +139,14 @@ struct CompactedPagingTests {
     /// The rows held have the kept messages' old ids, and more arrived than a short page holds: the
     /// page starts in kept messages whose new ids the held rows don't have.
     @Test(arguments: [4, 12, 22, 23, 24, 60, 300])
-    func aLateCatchUpReachesBackPastTheKeptMessages(arrived: Int) {
+    func aLateCatchUpReachesBackPastTheKeptMessages(arrived: Int) async {
         var chat = CompactedChat(rows: 400)
         var held = HeldRows()
         held.open(chat)
         let before = held.texts
         chat.compact()
         chat.add(arrived)
-        held.catchUp(chat)
+        await held.catchUp(chat)
         // Everything from some row on, without a gap, and no less than was held.
         #expect(held.texts == chat.texts.suffix(held.rows.count))
         #expect(Set(before).isSubset(of: held.texts))
@@ -157,14 +154,14 @@ struct CompactedPagingTests {
     }
 
     /// The first messages get new ids too, higher than the rows after them.
-    @Test func aShortChatKeepsItsFirstMessages() {
+    @Test func aShortChatKeepsItsFirstMessages() async {
         var chat = CompactedChat(rows: 40)
         chat.compact()
         var held = HeldRows()
         held.open(chat)
         #expect(held.ids == [41, 42, 43] + Array(4...20) + Array(45...64) + [44])
         chat.add(1)
-        held.catchUp(chat)
+        await held.catchUp(chat)
         #expect(held.ids == [41, 42, 43] + Array(4...20) + Array(45...64) + [44, 65])
         #expect(!held.hasEarlier)
     }
@@ -180,11 +177,11 @@ struct CompactedPagingTests {
         #expect(!held.hasEarlier)
         for _ in 1...2 {
             chat.compact()
-            held.catchUp(chat)
+            await held.catchUp(chat)
             #expect(held.texts == chat.texts)
             #expect(!held.hasEarlier)
             chat.add(6)
-            held.catchUp(chat)
+            await held.catchUp(chat)
             #expect(held.texts == chat.texts)
             #expect(!held.hasEarlier)
         }
@@ -197,10 +194,10 @@ struct CompactedPagingTests {
         held.open(chat)
         for _ in 1...2 {
             chat.compact()
-            held.catchUp(chat)
+            await held.catchUp(chat)
             #expect(held.hasEarlier)
             chat.add(6)
-            held.catchUp(chat)
+            await held.catchUp(chat)
             #expect(held.hasEarlier)
         }
         while held.hasEarlier { await held.loadEarlier(chat) }
@@ -229,7 +226,7 @@ struct CompactedPagingTests {
         held.open(chat)
         while held.hasEarlier { await held.loadEarlier(chat) }
         chat.compact()
-        held.catchUp(chat)
+        await held.catchUp(chat)
         #expect(held.texts == chat.texts)
         #expect(!held.hasEarlier)
     }
@@ -250,7 +247,7 @@ struct CompactedPagingTests {
             guard held.rows.count > before else { break }
         }
         #expect(held.rows.count == 400)
-        held.catchUp(chat)
+        await held.catchUp(chat)
         #expect(held.texts == chat.texts)
         #expect(!held.hasEarlier)
     }
@@ -267,7 +264,7 @@ struct CompactedPagingTests {
         await held.loadEarlier(chat)
         #expect(held.texts == (1...150).map { "\($0)" })
         #expect(!held.hasEarlier)
-        held.catchUp(chat)
+        await held.catchUp(chat)
         #expect(held.texts == chat.texts)
     }
 
@@ -279,18 +276,18 @@ struct CompactedPagingTests {
         var held = HeldRows()
         held.open(chat)
         chat.compact()
-        if caughtUpFirst { held.catchUp(chat) }
+        if caughtUpFirst { await held.catchUp(chat) }
         chat.add(2)
         while held.hasEarlier { await held.loadEarlier(chat) }
-        held.catchUp(chat)
+        await held.catchUp(chat)
         #expect(held.texts == chat.texts)
         #expect(!held.hasEarlier)
     }
 
-    /// The first row held is no longer in the chat: the search for it ends at the chat's start, or
-    /// where a server keeps sending the same page, with nothing put in a wrong place.
-    @Test func aRowThatIsGoneEndsTheSearch() async {
-        let gone = SessionMessage(id: 1, role: "user", content: .text("gone"))
+    /// The first row held is no longer in the chat, or a server keeps returning the same full
+    /// page: neither puts rows in a wrong place, and neither falsely marks the start of history.
+    @Test func aRowThatIsGoneOrRepeatedFullPageNeverFalselyMarksStart() async {
+        let gone = SessionMessage(id: 0, role: "user", content: .text("gone"))
         let chat = CompactedChat(rows: 500)
         let held = [gone] + chat.page(10).messages.dropFirst()
         var asked: [Int] = []
@@ -299,7 +296,8 @@ struct CompactedPagingTests {
             return chat.page(200, offset: offset - 5)
         }
         #expect(page.messages.isEmpty)
-        #expect(!page.hasEarlier)
+        #expect(page.status == .anchorMissing)
+        #expect(page.hasEarlier)
         #expect(asked == [10, 210, 410])
 
         var rounds = 0
@@ -308,7 +306,8 @@ struct CompactedPagingTests {
             return chat.page(200)
         }
         #expect(stuck.messages.isEmpty)
-        #expect(!stuck.hasEarlier)
+        #expect(stuck.status == .incomplete)
+        #expect(stuck.hasEarlier)
         #expect(rounds == 2)
     }
 
@@ -456,5 +455,185 @@ struct CompactedPagingTests {
             Issue.record("expected matched user row 142")
         }
         #expect(Set(held.texts).count == held.texts.count)
+    }
+
+    /// P1-1: Independent messages with the same role, timestamp and text (both non-consecutive and
+    /// consecutive across a page boundary) must never be dropped when exact IDs already establish
+    /// the join boundary or when no compaction re-IDing happened.
+    @Test func identicalTextAndTimestampMessagesWithDistinctIDsAreNeverDropped() {
+        let sameTime = Date(timeIntervalSince1970: 1_790_000_999)
+        func row(_ id: Int, _ text: String, at time: Date? = nil) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: time ?? Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        // Non-consecutive duplicate: 126 and 129 share role, timestamp and text; 127 & 128 are unrelated.
+        let held = (1...150).map { id in
+            (id == 126 || id == 129) ? row(id, "same", at: sameTime) : row(id, "m\(id)")
+        }
+        let catchUp = SessionTranscript(
+            sessionID: "s",
+            messages: (129...152).map { id in id == 129 ? row(id, "same", at: sameTime) : row(id, "m\(id)") },
+            hasEarlier: true
+        )
+        let appended = catchUp.appending(toEarlier: held)
+        #expect(appended.compactMap(\.id) == Array(1...152))
+
+        // Direct merge with exact-ID boundary at 129 also keeps 126, 127, 128.
+        let mergedExact = SessionTranscript.merge(earlier: Array(held.prefix(129)), before: catchUp.messages)
+        #expect(mergedExact.compactMap(\.id) == Array(1...152))
+
+        // Consecutive duplicates right across a disjoint page boundary (100 and 101 share time & text).
+        let earlierPage = (1...100).map { id in id == 100 ? row(id, "ok", at: sameTime) : row(id, "m\(id)") }
+        let laterPage = (101...150).map { id in id == 101 ? row(id, "ok", at: sameTime) : row(id, "m\(id)") }
+        let mergedConsecutive = SessionTranscript.merge(earlier: earlierPage, before: laterPage)
+        #expect(mergedConsecutive.compactMap(\.id) == Array(1...150))
+
+        // Non-consecutive duplicates across disjoint pages (50 and 120 share time & text).
+        let earlierDisjoint = (1...100).map { id in id == 50 ? row(id, "ping", at: sameTime) : row(id, "m\(id)") }
+        let laterDisjoint = (101...200).map { id in id == 120 ? row(id, "ping", at: sameTime) : row(id, "m\(id)") }
+        let mergedDisjoint = SessionTranscript.merge(earlier: earlierDisjoint, before: laterDisjoint)
+        #expect(mergedDisjoint.compactMap(\.id) == Array(1...200))
+
+        // Compaction copy disambiguation: msg 1 and msg 3 share text & time; held starts at old
+        // msg 3 followed by msg 4. Compaction re-IDed msg 1..3 to 153..155; neighbor alignment
+        // picks 155 (followed by 4) rather than 153 (followed by 2), preserving msg 1 and msg 2.
+        let compactedEarlier = [
+            row(153, "same", at: sameTime),
+            row(154, "m2"),
+            row(155, "same", at: sameTime),
+            row(4, "m4"),
+        ]
+        let heldFromOld3 = [
+            row(3, "same", at: sameTime),
+            row(4, "m4"),
+            row(5, "m5"),
+        ]
+        let mergedCompacted = SessionTranscript.merge(earlier: compactedEarlier, before: heldFromOld3)
+        #expect(mergedCompacted.compactMap(\.id) == [153, 154, 3, 4, 5])
+    }
+
+    /// P1-2: When 199, 200, 201, or 400 new rows arrive between the initial catch-up fetch and
+    /// its follow-up offset fetch (before or after compaction), forward drift is detected and
+    /// catch-up restarts cleanly from offset 0 instead of placing newer rows above older ones.
+    @Test(arguments: [199, 200, 201, 400], [false, true])
+    func catchUpDetectsForwardDriftAndRestartsCleanly(burst: Int, compacted: Bool) async {
+        var chat = CompactedChat(rows: 400)
+        var held = HeldRows()
+        held.open(chat) // holds 251...400
+        if compacted { chat.compact() }
+        chat.add(50) // server now at 450 (+ summary if compacted)
+
+        var injected = false
+        var calls = 0
+        let page = await SessionTranscript.catchUp(
+            holding: { held.rows },
+            fetch: { limit, offset in
+                calls += 1
+                let result = chat.page(limit, offset: offset)
+                if !injected {
+                    injected = true
+                    chat.add(burst)
+                }
+                return result
+            }
+        )
+        #expect(page != nil)
+        let merged = page!.caughtUp(with: held.rows, hasEarlier: held.hasEarlier)
+        #expect(merged.messages.map(\.content.text) == chat.texts.suffix(merged.messages.count))
+        #expect(Set(merged.messages.compactMap(\.id)).count == merged.messages.count)
+        #expect(merged.messages.last?.content.text == chat.texts.last)
+        #expect(calls >= 3)
+    }
+
+    /// P1-2: If concurrent writes drift every restart beyond budget, `catchUp` returns `nil` so
+    /// the caller keeps its existing history instead of applying an out-of-order mix.
+    @Test func persistentForwardDriftReturnsNilToPreserveHeldHistory() async {
+        var chat = CompactedChat(rows: 400)
+        var held = HeldRows()
+        held.open(chat)
+        chat.add(50)
+
+        let result = await SessionTranscript.catchUp(
+            holding: { held.rows },
+            maxRounds: 4,
+            maxRestarts: 2,
+            fetch: { limit, offset in
+                let page = chat.page(limit, offset: offset)
+                chat.add(250) // every fetch is pushed forward by more than a page
+                return page
+            }
+        )
+        #expect(result == nil)
+    }
+
+    /// P1-3: Repeated full pages (200 unseen rows arriving between two fetches), continuously
+    /// shifting windows (hitting `maxRounds`), and task cancellation all preserve `hasEarlier == true`
+    /// and report `.incomplete` so scrolling up can retry and legacy branching never uses truncated history.
+    @Test func abovePreservesHasEarlierOnNonProgressBudgetAndCancellation() async {
+        // 1. Repeated full page (251...450 twice while 1...250 still exist above).
+        var chat = CompactedChat(rows: 400)
+        var held = HeldRows()
+        held.open(chat) // holds 251...400, hasEarlier = true
+        chat.add(200)   // server has 1...600; first fetch(offset: 150) returns 251...450
+        var fetchCalls = 0
+        let nonProgress = await SessionTranscript.above(held.rows) { offset in
+            fetchCalls += 1
+            let page = chat.page(200, offset: offset)
+            if fetchCalls == 1 {
+                chat.add(200) // shifts window so offset 350 returns 251...450 again
+            }
+            return page
+        }
+        #expect(nonProgress.status == .incomplete)
+        #expect(nonProgress.hasEarlier)
+        #expect(nonProgress.messages.isEmpty)
+
+        // 2. Continuously moving window hits `maxRounds` budget without infinite loop.
+        var movingChat = CompactedChat(rows: 400)
+        let movingHeld = movingChat.page(SessionTranscript.firstPage).messages
+        movingChat.add(400)
+        var budgetCalls = 0
+        let budgeted = await SessionTranscript.above(movingHeld, maxRounds: 3) { offset in
+            budgetCalls += 1
+            let page = movingChat.page(200, offset: offset)
+            movingChat.add(180) // keeps shifting forward without matching `movingHeld.first`
+            return page
+        }
+        #expect(budgeted.status == .incomplete)
+        #expect(budgeted.hasEarlier)
+        #expect(budgetCalls <= 3)
+
+        // 3. Cancellation stops immediately and keeps `hasEarlier == true`.
+        let snapshotRows = held.rows
+        let snapshotChat = chat
+        let cancelledTask = Task {
+            await SessionTranscript.above(snapshotRows) { offset in
+                snapshotChat.page(200, offset: offset)
+            }
+        }
+        cancelledTask.cancel()
+        let cancelled = await cancelledTask.value
+        #expect(cancelled.status == .incomplete)
+        #expect(cancelled.hasEarlier)
+        #expect(cancelled.messages.isEmpty)
+
+        // 4. Legacy branch `loadAllEarlier` must return false when `above` stops `.incomplete`.
+        var simulatedHasEarlier = true
+        var simulatedRows = held.rows
+        var pages = 0
+        while simulatedHasEarlier, pages < 50 {
+            let before = simulatedRows.count
+            let earlier = await SessionTranscript.above(simulatedRows) { _ in
+                chat.page(200, offset: 350) // stuck full page with hasEarlier = true
+            }
+            if earlier.status == .loaded {
+                simulatedRows = SessionTranscript.merge(earlier: earlier.messages, before: simulatedRows)
+                simulatedHasEarlier = earlier.hasEarlier
+            }
+            pages += 1
+            if simulatedRows.count == before { break }
+        }
+        #expect(simulatedHasEarlier) // refuses legacy branch count on incomplete history
+        #expect(simulatedRows.count == held.rows.count)
     }
 }
