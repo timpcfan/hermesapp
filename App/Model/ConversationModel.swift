@@ -2690,7 +2690,7 @@ final class ConversationModel: Identifiable {
     /// its quotes in the bar, its words in the field. Quotes already in the bar stay; the
     /// returning ones join them.
     private func restoreUnsent(_ text: String, passages: [QuotedReply.Passage] = []) {
-        guard draft.isEmpty, replyingTo.isEmpty else {
+        guard composerDraft.isEmpty, editingQueued == nil, editing == nil else {
             var item = QueuedFollowUp(text: text)
             item.isHeld = true
             QuoteMemory.bind(message: text, passages: passages, localRowID: "queue-\(item.id)", chat: inboxKey)
@@ -2769,8 +2769,10 @@ final class ConversationModel: Identifiable {
             let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
             draft = ""
             helperSteerTarget = nil
-            if editingQueued != nil {
+            if let editing = editingQueued {
                 editingQueued = nil
+                quoteEdit = nil
+                queue.insert(editing.original, at: min(editing.index, queue.count))
                 composerDraft = ComposerDraft()
                 restoreStashedDraft()
             }
@@ -2795,14 +2797,6 @@ final class ConversationModel: Identifiable {
             guard canSendCommand else { return }
             draftCommand = nil
             runCommand(command, argument: argument.isEmpty ? nil : argument)
-            if editingQueued != nil {
-                editingQueued = nil
-                if composerDraft.isEmpty {
-                    restoreStashedDraft()
-                } else {
-                    stashedDraft = nil
-                }
-            }
             sentPast(passing)
             return
         }
@@ -3054,6 +3048,43 @@ final class ConversationModel: Identifiable {
         catalog.load(roster: roster, profile: gatewayProfile)
     }
 
+    /// Enters argument-waiting command mode (`composerCommand`). Refuses to clobber an active
+    /// queued- or history-edit session so neither the edited item nor the stashed draft is lost.
+    @discardableResult
+    func beginCommand(_ name: String) -> Bool {
+        guard editingQueued == nil, editing == nil else {
+            addReceipt(String(localized: "Finish or cancel editing before running a command."), symbol: "info.circle")
+            return false
+        }
+        draftReferences = []
+        draft = ""
+        draftCommand = name
+        return true
+    }
+
+    /// Closes an active queued-message edit before a slash command runs: returns the queued item
+    /// to its original position and restores any stashed draft so commands from the `/` menu,
+    /// option picks, or Send behave identically and never drop the queued item or stashed draft.
+    /// Commands that only prefill the composer (missing argument for `/model`, `/reasoning`,
+    /// `/title`) are blocked while editing so they cannot overwrite the edit or stashed draft.
+    private func finishQueuedEditForCommand(prefillsComposer: Bool) -> Bool {
+        guard let editing = editingQueued else {
+            draftCommand = nil
+            draft = ""
+            return true
+        }
+        if prefillsComposer {
+            addReceipt(String(localized: "Finish or cancel editing the queued message first."), symbol: "info.circle")
+            return false
+        }
+        editingQueued = nil
+        quoteEdit = nil
+        queue.insert(editing.original, at: min(editing.index, queue.count))
+        composerDraft = ComposerDraft()
+        restoreStashedDraft()
+        return true
+    }
+
     /// Runs a slash command. The app handles its own (new chat, rename, model, reasoning, retry,
     /// stop, steer, queue…); the rest run on the gateway (`slash.exec`, then
     /// `command.dispatch`), and the chat shows a command card with what came of it.
@@ -3061,8 +3092,8 @@ final class ConversationModel: Identifiable {
         let name = SlashCommands.canonical(rawName)
         let argument = rawArgument?.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasArgument = !(argument ?? "").isEmpty
-        draftCommand = nil
-        draft = ""
+        let prefillsComposer = !hasArgument && ["model", "reasoning", "title"].contains(name)
+        guard finishQueuedEditForCommand(prefillsComposer: prefillsComposer) else { return }
         switch name {
         case "new":
             if isBotChat {
@@ -3633,7 +3664,10 @@ final class ConversationModel: Identifiable {
     }
 
     func beginEditing(_ entry: UserEntry) {
-        if editingQueued != nil { cancelEditingQueued() }
+        guard editingQueued == nil else {
+            addReceipt(String(localized: "Finish or cancel editing the queued message first."), symbol: "info.circle")
+            return
+        }
         editing = entry
         draftCommand = nil
         draftReferences = MessageParts.valid(entry.parts?.references ?? referenceVocabulary.references(in: entry.text), in: entry.text)
@@ -4573,6 +4607,10 @@ final class ConversationModel: Identifiable {
     /// Tapping a queued message puts it in the field; it leaves the queue until Send puts it back.
     func editQueued(_ item: QueuedFollowUp) {
         guard attachmentSteers[item.id] == nil else { return }
+        guard editing == nil else {
+            addReceipt(String(localized: "Finish or cancel editing the message first."), symbol: "info.circle")
+            return
+        }
         if editingQueued != nil { cancelEditingQueued() }
         guard let index = queue.firstIndex(where: { $0.id == item.id }) else { return }
         discardHandTypedPrompt(submissionID: item.id.uuidString)
@@ -5882,7 +5920,7 @@ final class ConversationModel: Identifiable {
         live = nil
         isStopping = false
         var heldID: UUID?
-        if draft.isEmpty, replyingTo.isEmpty, attachments.isEmpty, self.files.isEmpty {
+        if composerDraft.isEmpty, editingQueued == nil, editing == nil {
             // As it was sent: its skills and mentions too.
             if QuotedReply.parse(text)?.comments.contains(where: { !$0.isEmpty }) == true {
                 let opened = openQuoted(text)

@@ -1327,6 +1327,255 @@ struct AppBehaviorProbeTests {
         #expect(!inspectorTab.contains(".handlesExternalEvents("))
         #expect(!inspectorPanel.contains(".handlesExternalEvents("))
     }
+
+    /// P1-4, P1-5, P2-1: Runs the real `ConversationModel` draft-stash, failure-restore,
+    /// edit-switch, and command-entry methods extracted from `ConversationModel.swift`.
+    @Test func realConversationDraftRestoreEditSwitchAndCommandPathsPreserveUserDrafts() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let composerDraftSource = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Composer/ComposerDraft.swift")
+        let editQueued = try AppProbe.declaration(in: model, signature: "func editQueued(_ item: QueuedFollowUp)")
+        let cancelEditingQueued = try AppProbe.declaration(in: model, signature: "func cancelEditingQueued()")
+        let restoreStashedDraft = try AppProbe.declaration(in: model, signature: "private func restoreStashedDraft()")
+        let composerDraftProp = try AppProbe.declaration(in: model, signature: "private var composerDraft: ComposerDraft<ImageAttachment, FileAttachment>")
+        let restoreDraft = try AppProbe.declaration(in: model, signature: "private func restoreDraft(text: String, images: [ImageAttachment], files: [FileAttachment], error: any Error)")
+        let retryRefused = try AppProbe.declaration(in: model, signature: "func retryRefused()")
+        let restoreUnsent = try AppProbe.declaration(in: model, signature: "private func restoreUnsent(_ text: String, passages: [QuotedReply.Passage] = [])")
+        let beginEditing = try AppProbe.declaration(in: model, signature: "func beginEditing(_ entry: UserEntry)")
+        let beginCommand = try AppProbe.declaration(in: model, signature: "func beginCommand(_ name: String) -> Bool")
+        let finishQueuedEditForCommand = try AppProbe.declaration(in: model, signature: "private func finishQueuedEditForCommand(prefillsComposer: Bool) -> Bool")
+        let composerView = try AppProbe.source("App/Views/Composer/ComposerView.swift")
+        let choose = try AppProbe.declaration(in: composerView, signature: "private func choose(_ choice: SlashChoice)")
+        #expect(choose.contains("conversation.beginCommand(info.name)"))
+        let runCommandSrc = try AppProbe.declaration(in: model, signature: "func runCommand(_ rawName: String, argument rawArgument: String?)")
+        #expect(runCommandSrc.contains("finishQueuedEditForCommand(prefillsComposer: prefillsComposer)"))
+
+        let program = #"""
+        import Foundation
+        public struct MessageReference: Equatable, Sendable {
+            public enum Kind: Equatable, Sendable { case bot, file }
+            public var kind: Kind
+            public var value: String
+            public var location: Int
+        }
+        public enum MessageParts {
+            public static func valid(_ refs: [MessageReference], in text: String) -> [MessageReference] { refs }
+            public struct Container: Equatable {
+                public var references: [MessageReference] = []
+                public var hasStructure: Bool { !references.isEmpty }
+            }
+        }
+        public enum QuotedReply {
+            public struct Passage: Hashable, Sendable, Identifiable {
+                public let id: String
+                public var author: String
+                public var quote: String
+                public var comment: String
+                public var rowID: String
+                public init(author: String, quote: String, rowID: String, comment: String = "", id: String = UUID().uuidString) {
+                    self.id = id; self.author = author; self.quote = quote; self.rowID = rowID; self.comment = comment
+                }
+            }
+            public struct Parsed { public var quotes: [String]; public var comments: [String] }
+            public static func parse(_ text: String) -> Parsed? { nil }
+            public struct Draft: Equatable, Sendable {
+                public var passages: [Passage]
+                public init(_ passages: [Passage] = []) { self.passages = passages }
+                public var isEmpty: Bool { passages.isEmpty }
+                public mutating func removeAll() { passages = [] }
+                public func merging(_ other: Draft) -> Draft {
+                    var out = passages
+                    for p in other.passages where !out.contains(where: { $0.id == p.id && $0 == p }) { out.append(p) }
+                    return Draft(out)
+                }
+            }
+        }
+        \#(composerDraftSource.replacingOccurrences(of: "import Foundation", with: ""))
+        struct ImageAttachment: Equatable { var id: String }
+        struct FileAttachment: Equatable { var id: String }
+        struct QueuedFollowUp: Equatable {
+            var id = UUID()
+            var text: String
+            var parts: MessageParts.Container? = nil
+            var skills: [String] = []
+            var images: [ImageAttachment] = []
+            var files: [FileAttachment] = []
+            var isHeld = false
+        }
+        struct EditingQueued { var original: QueuedFollowUp; var index: Int }
+        struct UserEntry: Equatable { var id: String; var text: String; var parts: MessageParts.Container? = nil }
+        struct QuoteEdit {}
+        enum QuoteMemory { static func bind(message: String, passages: [QuotedReply.Passage], localRowID: String, chat: String?) {} }
+        enum HermesError: Error, Equatable {
+            case refusal(String), invalidResponse(String)
+            var isRefusal: Bool { if case .refusal = self { return true }; return false }
+            var errorDescription: String? { switch self { case .refusal(let s), .invalidResponse(let s): return s } }
+            var refusalOffersRetry: Bool { true }
+        }
+        struct RefusedNotice { var line: String; var heldItemID: UUID?; var offersRetry: Bool }
+        struct ReferenceVocabulary { func references(in text: String) -> [MessageReference] { [] } }
+
+        final class Probe {
+            var draft = ""
+            var draftReferences: [MessageReference] = []
+            var draftCommand: String? = nil
+            var replyingTo = QuotedReply.Draft()
+            var attachments: [ImageAttachment] = []
+            var files: [FileAttachment] = []
+            var skills: [String] = []
+            var queue: [QueuedFollowUp] = []
+            var editingQueued: EditingQueued? = nil
+            var editing: UserEntry? = nil
+            var quoteEdit: QuoteEdit? = nil
+            var stashedDraft: ComposerDraft<ImageAttachment, FileAttachment>? = nil
+            var attachmentSteers: [UUID: Int] = [:]
+            var pendingUser: String? = nil
+            var live: String? = nil
+            var isStopping = false
+            var isWorking = false
+            var isFinishing = false
+            var isBotTurnOpen = false
+            var turnParts: MessageParts.Container? = nil
+            var turnSkills: [String] = []
+            var refusedNotice: RefusedNotice? = nil
+            var banner: HermesError? = nil
+            var inboxKey: String? = "chat-1"
+            var referenceVocabulary = ReferenceVocabulary()
+            var receipts: [String] = []
+            var sentCalls = 0
+            var sentQueuedIDs: [UUID] = []
+
+            func discardHandTypedPrompt(submissionID: String) {}
+            func openQuoted(_ text: String, localRowID: String? = nil) -> (draft: QuotedReply.Draft, message: String) { (QuotedReply.Draft(), text) }
+            func endDelivery() {}
+            func resetReadingContinuity() {}
+            func sentItem(text: String, images: [ImageAttachment], files: [FileAttachment]) -> QueuedFollowUp {
+                QueuedFollowUp(text: text, parts: turnParts, skills: turnSkills, images: images, files: files)
+            }
+            func animateRows(_ body: () -> Void) { body() }
+            func addReceipt(_ text: String, symbol: String) { receipts.append(text) }
+            func send() { sentCalls += 1 }
+            func sendQueued(_ item: QueuedFollowUp) { sentQueuedIDs.append(item.id) }
+
+            \#(editQueued)
+            \#(cancelEditingQueued)
+            \#(restoreStashedDraft)
+            \#(composerDraftProp)
+            \#(restoreDraft)
+            \#(retryRefused)
+            \#(restoreUnsent)
+            \#(beginEditing)
+            \#(beginCommand)
+            \#(finishQueuedEditForCommand)
+
+            func invokeFinishQueuedEditForCommand(prefillsComposer: Bool) -> Bool {
+                finishQueuedEditForCommand(prefillsComposer: prefillsComposer)
+            }
+
+            func invokeRestoreDraft(text: String, images: [ImageAttachment] = [], files: [FileAttachment] = [], error: any Error) {
+                restoreDraft(text: text, images: images, files: files, error: error)
+            }
+            func invokeRestoreUnsent(_ text: String, passages: [QuotedReply.Passage] = []) {
+                restoreUnsent(text, passages: passages)
+            }
+        }
+
+        // P1-4a: Restored pure command draft must not be polluted by restoreDraft, and retryRefused must retry held item (not call send() on the command).
+        do {
+            let p = Probe()
+            p.draftCommand = "goal"
+            p.turnSkills = ["deploy"]
+            p.invokeRestoreDraft(text: "failed msg", error: HermesError.refusal("busy"))
+            precondition(p.draftCommand == "goal" && p.draft.isEmpty, "pure command draft polluted: draft='\(p.draft)' cmd=\(String(describing: p.draftCommand))")
+            precondition(p.queue.count == 1 && p.queue[0].isHeld && p.queue[0].text == "failed msg" && p.queue[0].skills == ["deploy"], "failed msg not held in queue")
+            p.retryRefused()
+            precondition(p.sentCalls == 0 && p.sentQueuedIDs == [p.queue[0].id], "retryRefused executed restored command instead of held item")
+        }
+
+        // P1-4b: Restored pure skills draft must not be overwritten by restoreDraft.
+        do {
+            let p = Probe()
+            p.skills = ["research"]
+            p.turnSkills = ["other"]
+            p.invokeRestoreDraft(text: "failed msg", error: HermesError.invalidResponse("err"))
+            precondition(p.skills == ["research"] && p.draft.isEmpty, "pure skills draft overwritten: skills=\(p.skills) draft='\(p.draft)'")
+            precondition(p.queue.count == 1 && p.queue[0].isHeld && p.queue[0].skills == ["other"], "failed msg not held")
+        }
+
+        // P1-4c: Ask Aside / Background failure (`restoreUnsent`) must not pollute pure image/file/skill/command drafts.
+        for label in ["image", "file", "skill", "command"] {
+            let p = Probe()
+            switch label {
+            case "image": p.attachments = [ImageAttachment(id: "img1")]
+            case "file": p.files = [FileAttachment(id: "clip.mp4")]
+            case "skill": p.skills = ["research"]
+            case "command": p.draftCommand = "goal"
+            default: break
+            }
+            let comment = QuotedReply.Passage(author: "Hermes", quote: "Q", rowID: "r1", comment: "note")
+            p.invokeRestoreUnsent("failed aside", passages: [comment])
+            precondition(p.draft.isEmpty, "restoreUnsent polluted \(label) draft")
+            precondition(p.queue.count == 1 && p.queue[0].isHeld && p.queue[0].text == "failed aside", "restoreUnsent did not hold failed aside for \(label)")
+        }
+
+        // P1-5: Switching from queue edit to history edit (and vice versa) is blocked without losing stashed draft.
+        do {
+            let p = Probe()
+            p.draft = "my draft"
+            p.draftCommand = "goal"
+            p.attachments = [ImageAttachment(id: "p1")]
+            p.skills = ["research"]
+            let q = QueuedFollowUp(text: "queued item")
+            p.queue = [q]
+            p.editQueued(q)
+            p.beginEditing(UserEntry(id: "u1", text: "history item"))
+            precondition(p.editing == nil && p.editingQueued != nil, "history edit overwrote active queue edit")
+            p.cancelEditingQueued()
+            precondition(p.draft == "my draft" && p.draftCommand == "goal" && p.attachments == [ImageAttachment(id: "p1")] && p.skills == ["research"],
+                         "stashed draft lost after blocked history edit switch")
+
+            // Reverse direction: active history edit blocks starting a queue edit.
+            p.draftCommand = nil
+            p.beginEditing(UserEntry(id: "u1", text: "history item"))
+            precondition(p.editing?.id == "u1")
+            p.editQueued(q)
+            precondition(p.editingQueued == nil && p.editing?.id == "u1" && p.queue == [q], "queue edit clobbered history edit")
+        }
+
+        // P2-1: Command menu / option pick / prefill / command-mode entry during queued edit.
+        do {
+            let p = Probe()
+            let comment1 = QuotedReply.Passage(author: "Hermes", quote: "Ship it", rowID: "r1", comment: "c1")
+            let comment2 = QuotedReply.Passage(author: "Hermes", quote: "Ship it", rowID: "r1", comment: "c2")
+            p.replyingTo = QuotedReply.Draft([comment1, comment2])
+            p.attachments = [ImageAttachment(id: "img1")]
+            p.files = [FileAttachment(id: "clip.mp4")]
+            p.skills = ["release"]
+            let q = QueuedFollowUp(text: "queued item")
+            p.queue = [q]
+            p.editQueued(q)
+
+            // Entering argument-waiting command mode while editing a queued item is blocked cleanly.
+            precondition(!p.beginCommand("goal"), "beginCommand should block during queued edit")
+            precondition(p.draftCommand == nil && p.editingQueued != nil, "blocked beginCommand mutated state")
+
+            // A command that would prefill the composer (missing arg for /model) is blocked cleanly.
+            precondition(!p.invokeFinishQueuedEditForCommand(prefillsComposer: true), "prefill command should block during queued edit")
+            precondition(p.editingQueued != nil && p.stashedDraft != nil, "blocked prefill command dropped edit/stash")
+
+            // Executing a direct menu command (/status) or option pick (/model sonnet) returns the
+            // queued item to its slot and restores the full stashed draft (including multi-comments).
+            precondition(p.invokeFinishQueuedEditForCommand(prefillsComposer: false))
+            precondition(p.editingQueued == nil && p.stashedDraft == nil, "command did not finish queued edit")
+            precondition(p.queue == [q], "command dropped queued item instead of returning it")
+            precondition(p.attachments == [ImageAttachment(id: "img1")] && p.files == [FileAttachment(id: "clip.mp4")] && p.skills == ["release"] && p.replyingTo.passages == [comment1, comment2],
+                         "command failed to restore full stashed draft")
+        }
+
+        print("draft probe passed")
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("draft probe passed"))
+    }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {
     let source = try AppProbe.source("App/Views/Sidebar/ProfileRailView.swift")

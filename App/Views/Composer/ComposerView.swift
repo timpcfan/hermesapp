@@ -969,10 +969,9 @@ struct ComposerView: View {
             let info = entry.info ?? SlashCommands.info(entry.name)
             if CommandMode.takesArgument(info) {
                 // Command mode (`composerCommand`): the pill starts the field.
-                conversation.draftReferences = []
-                conversation.draft = ""
-                conversation.draftCommand = info.name
-                focused.wrappedValue = true
+                if conversation.beginCommand(info.name) {
+                    focused.wrappedValue = true
+                }
             } else {
                 conversation.runCommand(entry.name, argument: nil)
             }
