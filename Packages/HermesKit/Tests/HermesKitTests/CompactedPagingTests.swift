@@ -838,4 +838,122 @@ struct CompactedPagingTests {
         let branch = SessionBranch.decide(at: .before("m4"), in: combined, authority: false, loadedAll: !page.hasEarlier)
         #expect(branch == .legacy(count: 3))
     }
+
+    /// R3-3: Independent messages with identical role, timestamp, and content sitting directly
+    /// across a page boundary AFTER compaction must never be dropped during `catchUp`, `above`,
+    /// `stitchEarlier`, or `merge`, while genuine compaction copies are still deduplicated.
+    @Test func crossPageIdenticalMessagesAfterCompactionArePreservedWhileCompactionCopiesDeduplicate() async {
+        let sameTime = Date(timeIntervalSince1970: 1_790_000_888)
+        func row(_ id: Int, _ text: String, at time: Date? = nil) -> SessionMessage {
+            SessionMessage(
+                id: id,
+                role: "user",
+                content: .text(text),
+                timestamp: time ?? Date(timeIntervalSince1970: 1_790_000_000 + Double(id))
+            )
+        }
+
+        // 3A-1: `catchUp` when held ends at 120("ok", t) and compacted catch-up page starts at
+        // independent row 121("ok", t) followed by compacted tail + summary (nonMonotonic == true).
+        do {
+            let held = (1...119).map { row($0, "m\($0)") } + [row(120, "ok", at: sameTime)]
+            // Chat has 1...120("ok",t), 121("ok",t), compacted tail 146...165, summary 145, + 2 rows 166,167.
+            let fullChat: [SessionMessage] =
+                [row(142, "m1"), row(143, "m2"), row(144, "m3")]
+                + (4...119).map { row($0, "m\($0)") }
+                + [row(120, "ok", at: sameTime), row(121, "ok", at: sameTime)]
+                + (146...165).map { row($0, "m\($0 - 24)") }
+                + [row(145, "summary"), row(166, "m166"), row(167, "m167")]
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                fetch: { limit, offset in
+                    let slice = Array(fullChat.dropLast(offset).suffix(limit))
+                    return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+                }
+            )
+            #expect(page != nil)
+            let merged = page!.caughtUp(with: held, hasEarlier: false)
+            #expect(merged.messages.contains { $0.id == 120 })
+            #expect(merged.messages.contains { $0.id == 121 })
+            #expect(merged.messages.count == fullChat.count)
+        }
+
+        // 3A-2: `catchUp` when BOTH 120("ok", t) and independent 121("ok", t) were re-IDed into
+        // the compacted tail (120 -> 144, 121 -> 145, summary 125) and the 24-row catchUpPage starts
+        // right at 145("ok", t) (copy of 121, NOT 120). Must keep BOTH 120/144 and 121/145!
+        do {
+            let held = (1...119).map { row($0, "m\($0)") } + [row(120, "ok", at: sameTime)]
+            let fullChat: [SessionMessage] =
+                [row(122, "m1"), row(123, "m2"), row(124, "m3")]
+                + (4...101).map { row($0, "m\($0)") }
+                + (126...143).map { row($0, "m\($0 - 24)") } // copies of 102...119
+                + [row(144, "ok", at: sameTime), row(145, "ok", at: sameTime), row(125, "summary")]
+                + (146...167).map { row($0, "m\($0)") } // 22 rows after summary -> 24-row page starts at 145!
+            let page = await SessionTranscript.catchUp(
+                holding: { held },
+                fetch: { limit, offset in
+                    let slice = Array(fullChat.dropLast(offset).suffix(limit))
+                    return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+                }
+            )
+            #expect(page != nil)
+            let merged = page!.caughtUp(with: held, hasEarlier: false)
+            let okCount = merged.messages.filter { $0.content.text == "ok" }.count
+            #expect(okCount == 2)
+            #expect(merged.messages.map(\.content.text) == fullChat.map(\.content.text))
+            #expect(Set(merged.messages.compactMap(\.id)).count == merged.messages.count)
+        }
+
+        // 3B: Static 353-row compacted chat where independent rows 3 (compacted to 355) and 4
+        // share identical role/time/content and land right across the page boundary (`offset=150`
+        // returns `[4("same",t)...203]`, `offset=350` returns `[353, 354, 355("same",t)]`).
+        do {
+            let held = [row(4, "same", at: sameTime)] + (5...153).map { row($0, "m\($0)") }
+            let fullChat: [SessionMessage] =
+                [row(353, "m1"), row(354, "m2"), row(355, "same", at: sameTime), row(4, "same", at: sameTime)]
+                + (5...332).map { row($0, "m\($0)") }
+                + (357...376).map { row($0, "m\($0 - 24)") }
+                + [row(356, "summary")]
+            #expect(fullChat.count == 353)
+            let page = await SessionTranscript.above(held) { offset in
+                let slice = Array(fullChat.dropLast(offset).suffix(200))
+                return SessionTranscript(sessionID: "s", messages: slice, hasEarlier: offset + slice.count < fullChat.count)
+            }
+            #expect(page.status == .loaded)
+            #expect(!page.hasEarlier)
+            #expect(page.messages.compactMap(\.id) == [353, 354, 355])
+            let combined = page.prepending(before: held)
+            #expect(combined.prefix(4).compactMap(\.id) == [353, 354, 355, 4])
+        }
+
+        // 3C: Direct `merge(earlier:before:)` preserves independent duplicate `[153,154,155("same",t)]`
+        // before `[4("same",t), 5]`, while still deduplicating genuine >=2-row compaction overlap.
+        do {
+            let independent = SessionTranscript.merge(
+                earlier: [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime)],
+                before: [row(4, "same", at: sameTime), row(5, "m5")]
+            )
+            #expect(independent.compactMap(\.id) == [153, 154, 155, 4, 5])
+
+            let compactionOverlap = SessionTranscript.merge(
+                earlier: [row(153, "m1"), row(154, "m2"), row(155, "same", at: sameTime), row(4, "m4")],
+                before: [row(3, "same", at: sameTime), row(4, "m4"), row(5, "m5")]
+            )
+            #expect(compactionOverlap.compactMap(\.id) == [153, 154, 3, 4, 5])
+        }
+
+        // 3D: 152-row chat compacted with 0 new rows (`held = [3...152]`, `offset=150` returns
+        // `[153(1), 154(2), 155(3)]` with `hasEarlier = false`): disambiguates via 1 overlap fetch
+        // so genuine compaction copy 155 of row 3 is still deduplicated without duplicating row 3.
+        do {
+            var chat = CompactedChat(rows: 152)
+            var held = HeldRows()
+            held.open(chat) // holds 3...152
+            chat.compact()  // 153 rows, 0 new rows added
+            await held.loadEarlier(chat)
+            #expect(!held.hasEarlier)
+            #expect(held.texts == (1...152).map { "\($0)" })
+            #expect(Set(held.ids).count == held.ids.count)
+        }
+    }
 }
