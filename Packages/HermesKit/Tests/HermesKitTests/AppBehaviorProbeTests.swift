@@ -1715,6 +1715,9 @@ struct AppBehaviorProbeTests {
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var latestFetchedSessionID: String? = nil
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
+            var rawMessages: [String] = []
             var needsReconcile = false
             var checksQueueAfterLoad = false
             var banner: String? = nil
@@ -1993,6 +1996,15 @@ struct AppBehaviorProbeTests {
             var banner: HermesError? = nil
             var lastFetchedAt: Date? = nil
             var latestFetchedSessionID: String? = nil
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
+            var isSwitchingBotSession: Bool {
+                guard isBotChat, let botName else { return false }
+                if let pending = switchingToSessionID, pending != sessionID { return true }
+                guard let canonical = roster?.bot(named: botName)?.canonicalSession?.resolvedID else { return false }
+                let loadedID = sessionID ?? rowsSessionID
+                return loadedID != nil && loadedID != canonical
+            }
             var needsReconcile = false
             var sendOnLoad: String? = nil
             var draft = ""
@@ -2996,6 +3008,9 @@ struct AppBehaviorProbeTests {
             var sendCalls = 0
             var keptResult: KeptCopy? = nil
             var latestFetchedSessionID: String? = nil
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
+            var rawMessages: [String] = []
             var onFetchLatest: ((String) async throws -> SessionTranscript)?
 
             func keptTranscript() async -> KeptCopy? { keptResult }
@@ -3489,6 +3504,8 @@ struct AppBehaviorProbeTests {
             var isFinishing = false
             var botName: String? = "alpha"
             var sessionID: String? = nil
+            var rowsSessionID: String? = nil
+            var isSwitchingBotSession = false
             var loadState: LoadState = .loaded
             var hasEarlierMessages = true
             var isLoadingEarlier = false
@@ -3737,16 +3754,21 @@ struct AppBehaviorProbeTests {
         let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
         let settleOutbox = try AppProbe.declaration(in: model, signature: "private func settleOutbox(")
         let botRosterChanged = try AppProbe.declaration(in: model, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
+        let isSwitchingBotSession = try AppProbe.declaration(in: model, signature: "private var isSwitchingBotSession: Bool")
         let ensureRuntime = try AppProbe.declaration(in: model, signature: "private func ensureRuntime() async throws -> String")
         let attachForSendSrc = try AppProbe.declaration(in: model, signature: "private func attachForSend() async throws -> String")
         let attachGatewayChatSrc = try AppProbe.declaration(in: model, signature: "fileprivate func attachGatewayChat(patient: Bool = false) async -> Bool?")
         let runGatewayTurnSrc = try AppProbe.declaration(in: model, signature: "fileprivate func runGatewayTurn(text: String, images: [ImageAttachment], files: [FileAttachment], messageID: UUID) async")
-        #expect(attachForSendSrc.contains("sessionID != canonical"))
-        #expect(attachGatewayChatSrc.contains("guard !isTornDown, sessionID == stored else { return nil }"))
+        let sendSrc = try AppProbe.declaration(in: model, signature: "func send()")
+        #expect(attachForSendSrc.contains("if isSwitchingBotSession"))
+        #expect(attachForSendSrc.contains("throw BotSessionSwitchRequired()"))
+        #expect(attachGatewayChatSrc.contains("guard !isTornDown, !isSwitchingBotSession, sessionID == stored else { return nil }"))
         #expect(attachGatewayChatSrc.contains("canonical != stored"))
-        #expect(runGatewayTurnSrc.contains("if canonicalSwitches < 3"))
-        #expect(runGatewayTurnSrc.contains("await takeBack(staged, runtime: runtime, roster: roster)"))
+        #expect(runGatewayTurnSrc.contains("if isSwitchingBotSession {\n                    throw BotSessionSwitchRequired()"))
+        #expect(runGatewayTurnSrc.contains("if error is BotSessionSwitchRequired"))
+        #expect(runGatewayTurnSrc.contains("await takeBack(staged, runtime: stagedOn, roster: roster)"))
         #expect(runGatewayTurnSrc.contains("restoreDraft("))
+        #expect(sendSrc.contains("if isSwitchingBotSession"))
 
         let program = #"""
         import Foundation
@@ -3820,6 +3842,7 @@ struct AppBehaviorProbeTests {
         struct SessionCall { var method: String; var params: [String: JSONValue] }
         enum SessionWire { static func createBotChat(profile: String, sessionAuthority: Bool) -> [String: JSONValue] { [:] } }
         struct WorkspaceStub { var client: Int? = 1 }
+        enum TurnEvent { case sessionChanged(String) }
 
         final class RosterStub: @unchecked Sendable {
             var isConnected = true
@@ -3856,7 +3879,10 @@ struct AppBehaviorProbeTests {
             var usesGateway = false
             var stableKey: String? = "k"
             var sessionID: String? = "s1"
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
             var runtimeSessionID: String? = nil
+            private struct BotSessionSwitchRequired: Error {}
             var replayCursor = ReplayCursor()
             var rawMessages: [SessionMessage] = []
             var items: [String] = []
@@ -3922,6 +3948,7 @@ struct AppBehaviorProbeTests {
             func saveCache() {}
             func showHistoryUnderTurn(_ t: SessionTranscript) async {}
             func send() {}
+            func apply(_ event: TurnEvent) {}
             func settleLostTurn() {}
             func settleUncertainTurn() {}
             func attachGatewayChat() async -> Bool? {
@@ -3956,6 +3983,7 @@ struct AppBehaviorProbeTests {
             \#(showKept)
             \#(settleOutbox)
             \#(botRosterChanged)
+            \#(isSwitchingBotSession)
             \#(ensureRuntime)
 
             func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
@@ -4092,23 +4120,26 @@ struct AppBehaviorProbeTests {
                 p.reload(attaching: true)
                 await prepareGate.waitUntilEntered()
 
-                // (a) Old runtime A must ALREADY be invalidated before async prepare!
+                // (a) Old runtime A must ALREADY be invalidated before async prepare, and sessionID
+                // must remain sess-A (never relabelling A's rows as B before prepare commits)!
                 precondition(p.runtimeSessionID == nil,
                              "R5 P1-3: old runtime A survived into async prepare (\(String(describing: p.runtimeSessionID)))")
+                precondition(p.sessionID == "sess-A",
+                             "R6 single-identity: relabelled A's rows during prepare (\(String(describing: p.sessionID)))")
 
-                // (b) User sends while B is suspended in prepare -> ensureRuntime MUST target sess-B!
+                // (b) Send attempt during prepare MUST fail closed (never reuse rt-A, never silently
+                // mutate sessionID to sess-B behind rawMessages' back)!
                 p.isWorking = true
                 p.live = "user-turn"
-                let runtime: String
+                var blocked = false
                 do {
-                    runtime = try await p.invokeEnsureRuntime()
+                    let rt = try await p.invokeEnsureRuntime()
+                    fatalError("R5/R6 P1-3: ensureRuntime returned \(rt) during canonical switch!")
                 } catch {
-                    fatalError("R5 P1-3: ensureRuntime threw \(error)")
+                    blocked = true
                 }
-                precondition(runtime == "rt-sess-B",
-                             "R5 P1-3: send during prepare reused stale runtime (\(runtime)) instead of sess-B!")
-                precondition(p.attachedForSendSessions == ["sess-B"],
-                             "R5 P1-3: attachForSend targeted wrong session (\(p.attachedForSendSessions))")
+                precondition(blocked && p.attachedForSendSessions.isEmpty && p.sessionID == "sess-A",
+                             "R5/R6 P1-3: send during prepare was not safely blocked (attached=\(p.attachedForSendSessions), sessionID=\(String(describing: p.sessionID)))")
 
                 // (c) Resume prepare -> applyLoaded returns false due to active turn -> must NOT mark seenChat=B or settle outbox!
                 await prepareGate.resumeSuspended()
@@ -4155,8 +4186,9 @@ struct AppBehaviorProbeTests {
                 await p.loadTask?.value
             }
 
-            // 2c. R5 P1-3: Clearing stale sessionID + runtimeSessionID before async prepare ensures
-            // a send started during prepare cannot re-attach stale sess-A even before prepare finishes!
+            // 2c. R5/R6 P1-3: Marking switchingToSessionID + clearing runtimeSessionID before async
+            // prepare blocks sends to stale A during prepare, and once prepare commits B, sends
+            // cleanly attach sess-B!
             do {
                 let p = Probe()
                 let roster = RosterStub()
@@ -4170,6 +4202,7 @@ struct AppBehaviorProbeTests {
                 p.botName = "alpha"
                 p.roster = roster
                 p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
                 p.runtimeSessionID = "rt-A"
                 p.rawMessages = [row(1, "from-A")]
                 p.items = ["from-A"]
@@ -4179,21 +4212,26 @@ struct AppBehaviorProbeTests {
                 }
                 p.reload(attaching: true)
                 await prepareGate.waitUntilEntered()
-                precondition(p.sessionID == nil && p.runtimeSessionID == nil,
-                             "R5 P1-3 (2c): stale sessionID/runtimeSessionID were not cleared before async prepare!")
-                p.isWorking = true
-                p.live = "turn"
+                precondition(p.runtimeSessionID == nil && p.switchingToSessionID == "sess-B" && p.sessionID == "sess-A",
+                             "R5/R6 P1-3 (2c): wrong pre-prepare switch state!")
+                var blocked = false
+                do {
+                    _ = try await p.invokeEnsureRuntime()
+                } catch {
+                    blocked = true
+                }
+                precondition(blocked && p.attachedForSendSessions.isEmpty, "R5/R6 P1-3 (2c): send during prepare was not blocked")
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                Probe.onPrepare = nil
                 let runtime: String
                 do {
                     runtime = try await p.invokeEnsureRuntime()
                 } catch {
-                    fatalError("R5 P1-3 (2c): ensureRuntime threw \(error)")
+                    fatalError("R5/R6 P1-3 (2c): post-commit ensureRuntime threw \(error)")
                 }
-                precondition(runtime == "rt-sess-B" && p.attachedForSendSessions == ["sess-B"],
-                             "R5 P1-3 (2c): failed to attach sess-B when sessionID cleared before prepare (\(runtime), \(p.attachedForSendSessions))")
-                await prepareGate.resumeSuspended()
-                await p.loadTask?.value
-                Probe.onPrepare = nil
+                precondition(runtime == "rt-sess-B" && p.attachedGatewaySessions == ["sess-B"],
+                             "R5/R6 P1-3 (2c): failed to attach sess-B after prepare committed (\(runtime), \(p.attachedGatewaySessions))")
             }
 
             print("r5 cached-scroll-up + canonical-send probe passed")
@@ -4203,6 +4241,488 @@ struct AppBehaviorProbeTests {
         """#
         let output = try AppProbe.run(program)
         #expect(output.contains("r5 cached-scroll-up + canonical-send probe passed"))
+    }
+
+    /// R6: Reproduces and verifies all three single-identity consistency and compressed-outbox
+    /// regressions using real `ConversationModel` methods:
+    /// 1. P1 (Cross-session splice): Sending during `prepare(B)` must NOT mutate `sessionID` to B
+    ///    while `rawMessages` still belong to A, and `loadEarlier()` / `saveCache()` must never
+    ///    splice B's history onto A or cache A's rows under B.
+    /// 2. P1 (Turn completion reverting to A & pre-submit switch): Finishing a `LiveTurn` whose
+    ///    `sessionID` is stale A must NEVER revert `self.sessionID` from B back to A or fetch A;
+    ///    and a canonical switch during a send before submit must pause cleanly, preserve the
+    ///    retryable draft, and trigger canonical reload instead of silently redirecting behind
+    ///    `LiveTurn`'s back.
+    /// 3. P2 (Compressed normal-chat redirect outbox settlement): When a normal chat's `reload`
+    ///    adopts a server-redirected `transcript.sessionID` (e.g. compaction rotation), freshness
+    ///    (`latestFetchedSessionID`) must bind to the committed `self.sessionID` so `settleOutbox()`
+    ///    settles missing and arrived items instead of silently skipping them.
+    @Test func realSingleIdentityConsistencyAndCompressedOutboxSettlement() throws {
+        let model = try AppProbe.source("App/Model/ConversationModel.swift")
+        let sessionModels = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift")
+        let coldStart = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/BotMode/BotChatColdStart.swift")
+        let submitCheck = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/SubmitCheck.swift")
+        let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
+        let loadEarlier = try AppProbe.declaration(in: model, signature: "func loadEarlier() async -> Bool")
+        let startsWhere = try AppProbe.declaration(in: model, signature: "private func startsWhere(_ rows: [SessionMessage]) -> Bool")
+        let fetchLatest = try AppProbe.declaration(in: model, signature: "private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript")
+        let reload = try AppProbe.declaration(in: model, signature: "func reload(attaching: Bool)")
+        let reloadBotChat = try AppProbe.declaration(in: model, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
+        let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
+        let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
+        let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
+        let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
+        let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
+        let saveCache = try AppProbe.declaration(in: model, signature: "private func saveCache()")
+        let settleOutbox = try AppProbe.declaration(in: model, signature: "private func settleOutbox()")
+        let botRosterChanged = try AppProbe.declaration(in: model, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
+        let isSwitchingBotSession = try AppProbe.declaration(in: model, signature: "private var isSwitchingBotSession: Bool")
+        let ensureRuntime = try AppProbe.declaration(in: model, signature: "private func ensureRuntime() async throws -> String")
+        let resolveFinishedTurnSession = try AppProbe.declaration(in: model, signature: "private func resolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool)")
+        let finishTurnSrc = try AppProbe.declaration(in: model, signature: "private func finishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async")
+
+        let program = #"""
+        import Foundation
+        import Dispatch
+        import OSLog
+
+        public enum JSONValue: Equatable, Sendable {
+            case string(String), number(Double), bool(Bool), null
+            var stringValue: String? { if case .string(let s) = self { return s }; return nil }
+        }
+        public struct ToolCall: Equatable, Sendable { public var id: String; public var name: String; public var arguments: String }
+        public enum MessageContent: Equatable, Sendable {
+            case text(String)
+            public var text: String { switch self { case .text(let s): return s } }
+        }
+        public struct SessionMessage: Equatable, Sendable {
+            public var id: Int?
+            public var role: String
+            public var content: MessageContent
+            public var toolCalls: [ToolCall] = []
+            public var toolCallID: String? = nil
+            public var timestamp: Date? = nil
+            public var displayKind: String? = nil
+            public var isWaitingInQueue: Bool = false
+
+            public func isSameMessage(as other: SessionMessage) -> Bool {
+                if let a = id, let b = other.id, a == b { return true }
+                guard let a = timestamp, let b = other.timestamp,
+                      abs(a.timeIntervalSince(b)) < 0.001,
+                      role == other.role,
+                      content == other.content,
+                      toolCallID == other.toolCallID,
+                      toolCalls.map(\.id) == other.toolCalls.map(\.id) else { return false }
+                return true
+            }
+        }
+        \#(sessionTranscriptDecl)
+        \#(coldStart.replacingOccurrences(of: "import Foundation", with: ""))
+        \#(submitCheck.replacingOccurrences(of: "import Foundation", with: ""))
+
+        enum LoadState: Equatable { case idle, loading, loaded, failed(HermesError) }
+        enum HermesError: Error, Equatable {
+            case notFound(message: String?)
+            case invalidResponse(String)
+            static func botMode(_ e: any Error) -> HermesError { .invalidResponse("\(e)") }
+        }
+        enum GatewaySocket { enum Failure: Error { case notConnected } }
+        struct GatewayRPCError: Error { var code: Int }
+        enum BackendClient {
+            enum Failure: Error { case http(Int, String?) }
+            static func isSlowAnswer(_ e: any Error) -> Bool { false }
+            static func isUnroutedPath(_ s: String) -> Bool { false }
+        }
+        enum LoadTrace { static func begin(_ a: String, _ b: String) {}; static func mark(_ a: String?, _ b: String) {} }
+        enum ConnectionLog { static let logger = Logger(subsystem: "probe", category: "test") }
+        enum TranscriptCache {
+            struct Entry { var sessionID: String?; var messages: [SessionMessage]; var hasEarlier: Bool }
+            nonisolated(unsafe) static var saved: [(sessionID: String, messageIDs: [Int])] = []
+            static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
+                saved.append((sessionID, messages.compactMap(\.id)))
+            }
+        }
+        struct QueuedFollowUp: Equatable {
+            enum Note { case mayHaveArrived }
+            var text: String
+            var isHeld = false
+            var note: Note? = nil
+        }
+        struct KeptOutboxItem { var message: QueuedFollowUp; var sentAt: Date; var knownNewestID: Int? }
+        struct BotSession: Equatable { var id: String; var resolvedID: String { id }; var lastActive: Date? = nil; var messageCount: Int? = nil; var preview: String? = nil }
+        struct BotProfile: Equatable { var name: String; var canonicalSession: BotSession? = nil; var activitySession: BotSession? = nil }
+        struct BotChatMark: Equatable {
+            var count: Int?; var preview: String?
+            init(_ s: BotSession) { count = s.messageCount; preview = s.preview }
+        }
+        struct ReplayCursor {}
+        struct SessionCall { var method: String; var params: [String: JSONValue] }
+        enum SessionWire { static func createBotChat(profile: String, sessionAuthority: Bool) -> [String: JSONValue] { [:] } }
+        struct WidgetsStub { var gatewayID = UUID() }
+        struct WorkspaceStub { var client: Int? = 1; var widgets = WidgetsStub() }
+        enum TurnEvent { case sessionChanged(String) }
+        struct LiveTurn {
+            var sessionID: String?
+            var didChangeSession = false
+        }
+
+        final class RosterStub: @unchecked Sendable {
+            var botID = UUID()
+            var isConnected = true
+            var bots: [String: BotProfile] = [:]
+            func bot(named name: String) -> BotProfile? { bots[name] }
+            func retryNow() {}
+            func resolveBotChat(_ name: String) async throws -> String? {
+                bots[name]?.canonicalSession?.resolvedID
+            }
+            func request(_ builder: (Bool) -> SessionCall) async throws -> [String: JSONValue] {
+                ["session_id": .string("rt-created"), "stored_session_id": .string("sess-created")]
+            }
+            func request(_ method: String, _ params: [String: JSONValue]) async throws -> [String: JSONValue] { [:] }
+        }
+
+        @MainActor
+        final class Probe {
+            private struct FoldedPage {
+                var messages: [SessionMessage]
+                var hasEarlier: Bool
+                var changed: Bool
+            }
+
+            var isTornDown = false
+            var isBotChat = false
+            var botName: String? = nil
+            var botChatTitle = "Bot"
+            var roster: RosterStub? = nil
+            var workspace: WorkspaceStub? = WorkspaceStub()
+            var canUseBackend = false
+            var canLoadTranscript = true
+            var usesGateway = false
+            var stableKey: String? = "k"
+            var cacheKey: String? = "cache-k"
+            var sessionID: String? = "s1"
+            var rowsSessionID: String? = nil
+            var switchingToSessionID: String? = nil
+            var runtimeSessionID: String? = nil
+            private struct BotSessionSwitchRequired: Error {}
+            var replayCursor = ReplayCursor()
+            var rawMessages: [SessionMessage] = []
+            var items: [String] = []
+            var turnReceipts: [String] = []
+            var hasEarlierMessages = false
+            var isLoadingEarlier = false
+            var isWorking = false
+            var isFinishing = false
+            var live: String? = nil
+            var pendingUser: String? = nil
+            var turnInFlight: Bool { pendingUser != nil || live != nil }
+            var loadState: LoadState = .idle
+            var banner: HermesError? = nil
+            var lastFetchedAt: Date? = nil
+            var latestFetchedSessionID: String? = nil
+            var needsReconcile = false
+            var sendOnLoad: String? = nil
+            var draft = ""
+            var waitingChat: String? = nil
+            var checksQueueAfterLoad = false
+            var quietRetries = 0
+            var quietRetry: Task<Void, Never>? = nil
+            var loadTask: Task<Void, Never>? = nil
+            var loadEarlierTask: Task<Bool, Never>? = nil
+            var fetchToken: UUID? = nil
+            var fetchIsAttaching = true
+            var backgroundSyncRetryDelays: [Duration] = [.milliseconds(20)]
+            var remainingBackgroundSyncAttempts: Int? = nil
+            var backgroundSyncChainID: UUID? = nil
+            var backgroundSyncWaiters: [UUID: Set<UUID>] = [:]
+            var fetchAgain = false
+            var reconnectGeneration = 0
+            var rowsGeneration = 0
+            var seenActivity: Date? = nil
+            var seenChat: BotChatMark? = nil
+            var keptFromBefore: [KeptOutboxItem] = []
+            var queue: [QueuedFollowUp] = []
+            var isFetching: Bool { fetchToken != nil }
+
+            var cachedEntry: TranscriptCache.Entry? = nil
+            var attachedForSendSessions: [String?] = []
+            var fetchedPageSessions: [String] = []
+            var onFetchPage: ((String, Int, Int) async throws -> SessionTranscript)?
+            nonisolated(unsafe) static var onPrepare: (([SessionMessage]) async -> [String])? = nil
+
+            func keptTranscript() async -> TranscriptCache.Entry? { cachedEntry }
+            func historyUnderTurn(_ messages: [SessionMessage]) -> [SessionMessage] { messages }
+            func latest(_ page: SessionTranscript, overKept kept: TranscriptCache.Entry?, id: String) async throws -> SessionTranscript { page }
+            func fetchPage(_ id: String, limit: Int, offset: Int) async throws -> SessionTranscript {
+                fetchedPageSessions.append(id)
+                return try await onFetchPage!(id, limit, offset)
+            }
+            static func prepare(_ messages: [SessionMessage], hasEarlier: Bool, hidesSilence: Bool, warming end: Int = 0) async -> [String] {
+                if let onPrepare { return await onPrepare(messages) }
+                return messages.map(\.content.text)
+            }
+            func preloadImages(for built: [String]) async {}
+            func rebuild(from messages: [SessionMessage], built: [String]? = nil) {
+                rawMessages = messages
+                items = built ?? messages.map(\.content.text)
+                rowsGeneration += 1
+            }
+            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func send() {}
+            func apply(_ event: TurnEvent) {}
+            func settleLostTurn() {}
+            func settleUncertainTurn() {}
+            func attachGatewayChat() async -> Bool? {
+                runtimeSessionID = sessionID.map { "rt-\($0)" }
+                return true
+            }
+            func attachForSend() async throws -> String {
+                attachedForSendSessions.append(sessionID)
+                let rt = "rt-\(sessionID ?? "nil")"
+                runtimeSessionID = rt
+                return rt
+            }
+            func ensureChatRuntime() async throws -> String { "rt-chat" }
+            func askUnheardRun() async {}
+            func drainQueueIfIdle(afterLoad: Bool) {}
+            func animateRows(_ body: () -> Void) { body() }
+            func saveOutbox() {}
+            func reload() { reload(attaching: true) }
+
+            \#(loadEarlier)
+            \#(startsWhere)
+            \#(fetchLatest)
+            \#(reload)
+            \#(reloadBotChat)
+            \#(isQuietlyRetryable)
+            \#(retriesQuietly)
+            \#(fold)
+            \#(commitPage)
+            \#(merge)
+            \#(applyLoaded)
+            \#(showKept)
+            \#(saveCache)
+            \#(settleOutbox)
+            \#(botRosterChanged)
+            \#(isSwitchingBotSession)
+            \#(ensureRuntime)
+            \#(resolveFinishedTurnSession)
+
+            func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
+            func invokeResolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool) {
+                resolveFinishedTurnSession(finished)
+            }
+        }
+
+        func row(_ id: Int, _ text: String) -> SessionMessage {
+            SessionMessage(id: id, role: "user", content: .text(text), timestamp: Date(timeIntervalSince1970: 1_790_000_000 + Double(id)))
+        }
+
+        actor SyncGate {
+            var entered: CheckedContinuation<Void, Never>?
+            var release: CheckedContinuation<Void, Never>?
+            var didEnter = false
+            var didRelease = false
+            func waitUntilEntered() async {
+                if didEnter { return }
+                await withCheckedContinuation { entered = $0 }
+            }
+            func enterAndSuspend() async {
+                didEnter = true
+                entered?.resume()
+                entered = nil
+                if didRelease { return }
+                await withCheckedContinuation { release = $0 }
+            }
+            func resumeSuspended() {
+                didRelease = true
+                release?.resume()
+                release = nil
+            }
+        }
+
+        Task { @MainActor in
+            // 1. R6 P2: Normal chat compaction redirect adopts server's new `transcript.sessionID`.
+            // Freshness (`latestFetchedSessionID`) MUST bind to the committed `self.sessionID`
+            // ("rotated-s2"), NOT the shadowed local old ID ("old-s1"), so `settleOutbox()` settles!
+            do {
+                let p = Probe()
+                p.sessionID = "old-s1"
+                p.rowsSessionID = "old-s1"
+                p.loadState = .idle
+                let oldRows = (1...150).map { row($0, "m\($0)") }
+                p.cachedEntry = TranscriptCache.Entry(sessionID: "old-s1", messages: oldRows, hasEarlier: false)
+                let sentAt = Date(timeIntervalSince1970: 1_790_000_151)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "missing-151"), sentAt: sentAt, knownNewestID: 150)]
+                p.onFetchPage = { _, _, _ in
+                    // Server compacted and returned rotated session ID "rotated-s2" without row 151.
+                    SessionTranscript(sessionID: "rotated-s2", messages: oldRows, hasEarlier: false)
+                }
+                p.reload(attaching: true)
+                await p.loadTask?.value
+                precondition(p.sessionID == "rotated-s2", "R6 P2 setup: did not adopt rotated session ID")
+                precondition(p.latestFetchedSessionID == "rotated-s2",
+                             "R6 P2: latestFetchedSessionID bound to old ID (\(String(describing: p.latestFetchedSessionID))) instead of rotated-s2!")
+                precondition(p.keptFromBefore.isEmpty && p.queue.count == 1 && p.queue[0].isHeld,
+                             "R6 P2: settleOutbox silently skipped after normal-chat compaction redirect! kept=\(p.keptFromBefore.count) queue=\(p.queue.count)")
+            }
+
+            // 1b. R6 P2 arrived case: rotated session ID contains row 151 -> settles as ARRIVED!
+            do {
+                let p = Probe()
+                p.sessionID = "old-s1"
+                p.rowsSessionID = "old-s1"
+                p.loadState = .idle
+                let oldRows = (1...150).map { row($0, "m\($0)") }
+                p.cachedEntry = TranscriptCache.Entry(sessionID: "old-s1", messages: oldRows, hasEarlier: false)
+                let sentAt = Date(timeIntervalSince1970: 1_790_000_151)
+                p.keptFromBefore = [KeptOutboxItem(message: QueuedFollowUp(text: "arrived-151"), sentAt: sentAt, knownNewestID: 150)]
+                p.onFetchPage = { _, _, _ in
+                    SessionTranscript(sessionID: "rotated-s2", messages: oldRows + [row(151, "arrived-151")], hasEarlier: false)
+                }
+                p.reload(attaching: true)
+                await p.loadTask?.value
+                precondition(p.sessionID == "rotated-s2" && p.latestFetchedSessionID == "rotated-s2", "R6 P2 arrived: wrong session/freshness")
+                precondition(p.keptFromBefore.isEmpty && p.queue.isEmpty,
+                             "R6 P2 arrived: arrived send was not settled cleanly! kept=\(p.keptFromBefore.count) queue=\(p.queue.count)")
+            }
+
+            // 2. R6 P1-1: Cross-session splice & cache poisoning during `prepare(B)`.
+            // Connected to A (`rawMessages = [row(100, "A-100")]`, `hasEarlierMessages = true`).
+            // Canonical moves A -> B, `reloadBotChat` suspends in `prepare(B)`.
+            // Attempting to send (`ensureRuntime`) + scroll up (`loadEarlier`) during `prepare(B)`
+            // must NEVER relabel A's rows as B, NEVER splice B's earlier pages onto A, and NEVER
+            // write A's rows into TranscriptCache under `sessionID = "sess-B"`.
+            do {
+                TranscriptCache.saved = []
+                let p = Probe()
+                let roster = RosterStub()
+                let sessionA = BotSession(id: "sess-A", lastActive: Date(), messageCount: 1, preview: "A-100")
+                let sessionB = BotSession(id: "sess-B", lastActive: Date().addingTimeInterval(5), messageCount: 2, preview: "B-200")
+                let botA = BotProfile(name: "alpha", canonicalSession: sessionA, activitySession: sessionA)
+                let botB = BotProfile(name: "alpha", canonicalSession: sessionB, activitySession: sessionB)
+                roster.bots["alpha"] = botA
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = "sess-A"
+                p.rowsSessionID = "sess-A"
+                p.runtimeSessionID = "rt-A"
+                p.rawMessages = [row(100, "A-100")]
+                p.items = ["A-100"]
+                p.hasEarlierMessages = true
+                p.loadState = .loaded
+                p.seenChat = BotChatMark(sessionA)
+
+                let prepareGate = SyncGate()
+                Probe.onPrepare = { msgs in
+                    await prepareGate.enterAndSuspend()
+                    return msgs.map(\.content.text)
+                }
+                p.onFetchPage = { id, _, offset in
+                    if offset > 0 {
+                        // Earlier page of B!
+                        return SessionTranscript(sessionID: id, messages: [row(1, "B-1")], hasEarlier: false)
+                    }
+                    return SessionTranscript(sessionID: id, messages: [row(200, "B-200")], hasEarlier: true)
+                }
+
+                roster.bots["alpha"] = botB
+                p.reload(attaching: true)
+                await prepareGate.waitUntilEntered()
+
+                // Old runtime A must be invalidated before prepare, and sessionID must NOT have been
+                // flipped to sess-B while rawMessages still belong to sess-A!
+                precondition(p.runtimeSessionID == nil, "R6 P1-1: stale rt-A survived into prepare(B)")
+                precondition(p.sessionID != "sess-B", "R6 P1-1: relabelled A's rows as sess-B before prepare committed!")
+
+                // Calling ensureRuntime() during switch MUST fail closed instead of mutating sessionID
+                // to sess-B behind rawMessages' back (or reusing stale rt-A)!
+                var sendBlocked = false
+                do {
+                    let rt = try await p.invokeEnsureRuntime()
+                    fatalError("R6 P1-1: ensureRuntime unexpectedly returned \(rt) while switching A -> B (sessionID=\(String(describing: p.sessionID)))!")
+                } catch {
+                    sendBlocked = true
+                }
+                precondition(sendBlocked, "R6 P1-1: send was not blocked during A -> B switch")
+                precondition(p.sessionID != "sess-B", "R6 P1-1: ensureRuntime mutated sessionID to sess-B while rawMessages still hold A!")
+
+                // Scrolling up during the switch must NOT splice B's rows onto A or cache A as B!
+                let progressed = await p.loadEarlier()
+                precondition(!progressed, "R6 P1-1: loadEarlier progressed across A -> B switch!")
+                precondition(p.rawMessages.map(\.content.text) == ["A-100"],
+                             "R6 P1-1: cross-session splice occurred! rows=\(p.rawMessages.map(\.content.text))")
+                precondition(!TranscriptCache.saved.contains { $0.sessionID == "sess-B" && $0.messageIDs.contains(100) },
+                             "R6 P1-1: poisoned TranscriptCache for sess-B with A's rows! saved=\(TranscriptCache.saved)")
+
+                // Resume prepare(B): B commits cleanly with ONLY B's rows, and then ensureRuntime works!
+                await prepareGate.resumeSuspended()
+                await p.loadTask?.value
+                Probe.onPrepare = nil
+                precondition(p.sessionID == "sess-B" && p.rowsSessionID == "sess-B", "R6 P1-1: B did not commit cleanly")
+                precondition(p.rawMessages.map(\.content.text) == ["B-200"],
+                             "R6 P1-1: B rows contaminated by A! rows=\(p.rawMessages.map(\.content.text))")
+                do {
+                    let rtB = try await p.invokeEnsureRuntime()
+                    precondition(rtB == "rt-sess-B", "R6 P1-1: post-commit send did not attach sess-B (\(rtB))")
+                } catch {
+                    fatalError("R6 P1-1: post-commit ensureRuntime threw \(error)")
+                }
+            }
+
+            // 3. R6 P1-2: Real `resolveFinishedTurnSession(_:)` prevents original turn completion
+            // from reverting a newer canonical/session identity back to A or fetching A.
+            do {
+                // 3a. Session already moved to B, finishing turn still holds initial A (didChangeSession == false):
+                let p = Probe()
+                let roster = RosterStub()
+                roster.bots["alpha"] = BotProfile(name: "alpha", canonicalSession: BotSession(id: "sess-B"))
+                p.isBotChat = true
+                p.botName = "alpha"
+                p.roster = roster
+                p.sessionID = "sess-B"
+                p.rowsSessionID = "sess-B"
+                let staleTurn = LiveTurn(sessionID: "sess-A", didChangeSession: false)
+                let res = p.invokeResolveFinishedTurnSession(staleTurn)
+                precondition(p.sessionID == "sess-B", "R6 P1-2 (3a): finishTurn reverted sessionID back to \(String(describing: p.sessionID))!")
+                precondition(res.fetchID == nil && res.reloadCanonical,
+                             "R6 P1-2 (3a): finishTurn tried to fetch stale session (\(String(describing: res.fetchID)))!")
+
+                // 3b. Turn submitted on A finishes after canonical switched to B (self.sessionID still A):
+                let p2 = Probe()
+                p2.isBotChat = true
+                p2.botName = "alpha"
+                p2.roster = roster
+                p2.sessionID = "sess-A"
+                p2.rowsSessionID = "sess-A"
+                p2.runtimeSessionID = "rt-A"
+                let res2 = p2.invokeResolveFinishedTurnSession(LiveTurn(sessionID: "sess-A", didChangeSession: false))
+                precondition(res2.fetchID == nil && res2.reloadCanonical && p2.runtimeSessionID == nil,
+                             "R6 P1-2 (3b): stale Bot turn completion did not clear rt-A and defer to canonical reload!")
+
+                // 3c. Normal chat genuine mid-turn compression rotation (didChangeSession == true):
+                let p3 = Probe()
+                p3.isBotChat = false
+                p3.sessionID = "s-1"
+                p3.rowsSessionID = "s-1"
+                let res3 = p3.invokeResolveFinishedTurnSession(LiveTurn(sessionID: "s-2", didChangeSession: true))
+                precondition(p3.sessionID == "s-2" && p3.rowsSessionID == "s-2" && res3.fetchID == "s-2" && !res3.reloadCanonical,
+                             "R6 P1-2 (3c): normal chat mid-turn rotation did not adopt s-2!")
+            }
+
+            print("r6 single-identity + compressed-outbox probe passed")
+            exit(0)
+        }
+        dispatchMain()
+        """#
+        let output = try AppProbe.run(program)
+        #expect(output.contains("r6 single-identity + compressed-outbox probe passed"))
+        #expect(finishTurnSrc.contains("let turnSession = resolveFinishedTurnSession(finished)"))
+        #expect(finishTurnSrc.contains("shouldReloadCanonical = turnSession.reloadCanonical"))
+        #expect(finishTurnSrc.contains("if shouldReloadCanonical, !isTornDown {\n                reload(attaching: true)"))
     }
 }
 @Test func macRailSeparatesSelectionFromReordering() throws {

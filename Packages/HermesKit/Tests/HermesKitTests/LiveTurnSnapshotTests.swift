@@ -64,4 +64,19 @@ struct LiveTurnSnapshotTests {
         #expect(second.diff?.contains("+changed") == true)
         #expect(live.snapshot.answer == "Done.")
     }
+
+    @Test func didChangeSessionTracksExplicitSessionRotationsOnly() {
+        var live = LiveTurn(id: "t", sessionID: "sess-A")
+        #expect(!live.didChangeSession)
+
+        // Same-id event does not count as a rotation.
+        live.apply(SequencedTurnEvent(seq: 1, event: .sessionChanged("sess-A")))
+        #expect(!live.didChangeSession)
+        #expect(live.sessionID == "sess-A")
+
+        // Distinct session id marks an explicit rotation.
+        live.apply(SequencedTurnEvent(seq: 2, event: .sessionChanged("sess-A2")))
+        #expect(live.didChangeSession)
+        #expect(live.sessionID == "sess-A2")
+    }
 }

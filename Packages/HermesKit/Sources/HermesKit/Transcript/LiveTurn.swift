@@ -9,6 +9,10 @@ public struct LiveTurn: Sendable, Equatable {
     public private(set) var runID: String?
     /// The effective session id, which compression can change mid-turn.
     public private(set) var sessionID: String?
+    /// Whether this turn received an explicit `.sessionChanged` event (e.g. brand-new chat
+    /// creation or mid-turn compression rotation), distinguishing a genuine new session id from
+    /// the stale initial id captured before a canonical switch.
+    public private(set) var didChangeSession = false
     public private(set) var lastSeq: Int?
     public private(set) var approval: ApprovalRequest?
     /// A transient line such as "Compacting context…".
@@ -192,6 +196,7 @@ public struct LiveTurn: Sendable, Equatable {
             answerRetracted = text.isEmpty
 
         case .sessionChanged(let id):
+            if id != sessionID { didChangeSession = true }
             sessionID = id
 
         case .status(let text):
