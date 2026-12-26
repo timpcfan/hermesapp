@@ -1259,7 +1259,43 @@ final class ConversationModel: Identifiable {
         return runtimeSessionID
     }
 
-    var checkpointRowsGeneration: Int { rowsGeneration }
+    /// The visible row numbers in a restore request refer to this snapshot. Older pages
+    /// may be prepended while the gateway is applying the checkpoint.
+    struct CheckpointWindow {
+        let rows: [SessionMessage]
+        let hasEarlier: Bool
+        let generation: Int
+    }
+
+    var checkpointWindow: CheckpointWindow {
+        CheckpointWindow(rows: rawMessages, hasEarlier: hasEarlierMessages, generation: rowsGeneration)
+    }
+
+    func stillContainsCheckpointTail(_ window: CheckpointWindow) -> Bool {
+        if rowsGeneration == window.generation { return true }
+        if window.rows.isEmpty { return rawMessages.isEmpty }
+        return rawMessages.suffix(window.rows.count).elementsEqual(window.rows)
+    }
+
+    /// TranscriptBuilder numbers rows without storage IDs from the first displayed turn.
+    /// A user's text preceding a compaction divider belongs to the same underlying row.
+    private func undoAnchor(_ userID: String, in window: CheckpointWindow) -> (index: Int, itemID: String)? {
+        let suffix = userID.hasSuffix("-p") ? "-p" : ""
+        let key = String(userID.dropLast(suffix.count))
+        if key.hasPrefix("m"), let id = Int(key.dropFirst()), key == "m\(id)",
+           let index = rawMessages.firstIndex(where: { $0.id == id && $0.role == "user" }) {
+            return (index, userID)
+        }
+        guard key.hasPrefix("i"), let position = Int(key.dropFirst()), key == "i\(position)" else { return nil }
+        let original = Self.fromTurnStart(window.rows, hasEarlier: window.hasEarlier)
+        guard original.indices.contains(position), original[position].id == nil, original[position].role == "user" else { return nil }
+        let distanceFromEnd = original.count - position
+        let visible = Self.fromTurnStart(rawMessages, hasEarlier: hasEarlierMessages)
+        guard distanceFromEnd <= visible.count else { return nil }
+        let index = rawMessages.count - distanceFromEnd
+        guard rawMessages[index] == original[position] else { return nil }
+        return (index, "i\(visible.count - distanceFromEnd)\(suffix)")
+    }
 
     /// A restore started on A must not edit B, or a later visit to A with the same row IDs.
     var checkpointVisit: Int? {
@@ -1269,15 +1305,15 @@ final class ConversationModel: Identifiable {
 
     /// The gateway dropped turns from `userID` on (an undo or restore): take them out here, say
     /// what happened where they were, and load the stored chat again.
-    func applyUndo(from userID: String?, note: RestoredNote, returning message: String?) {
-        if let userID {
+    func applyUndo(from userID: String?, in window: CheckpointWindow, note: RestoredNote, returning message: String?) {
+        let anchor = userID.flatMap { undoAnchor($0, in: window) }
+        if userID != nil {
             // An already-started read must not bring back the confirmed rewind. The refresh
             // below may fail offline, so update the source rows and the cache immediately.
             acceptedHistoryRead = historyRead
             loadEarlierTask?.cancel()
-            if let id = SessionMutation.storedMessageID(rowID: userID),
-               let index = rawMessages.firstIndex(where: { $0.id == id && $0.role == "user" }) {
-                rawMessages.removeSubrange(index...)
+            if let anchor {
+                rawMessages.removeSubrange(anchor.index...)
                 rowsGeneration += 1
                 refreshLocalPromptHistory()
                 if rawMessages.isEmpty, hasEarlierMessages, let cacheKey, let sessionID {
@@ -1289,7 +1325,7 @@ final class ConversationModel: Identifiable {
             }
         }
         animateRows {
-            if let userID, let index = items.firstIndex(where: { $0.id == userID }) {
+            if let id = anchor?.itemID ?? userID, let index = items.firstIndex(where: { $0.id == id }) {
                 let gone = Set(items[index...].map(\.id))
                 localItems.removeAll { gone.contains($0.item.id) }
                 items.removeSubrange(index...)

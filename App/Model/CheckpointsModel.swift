@@ -317,13 +317,13 @@ final class CheckpointsModel {
         working.insert(key)
         defer { working.remove(key) }
         let removed = turnsRemoved(restoring: target.checkpoint)
-        let rows = conversation.checkpointRowsGeneration
+        let window = conversation.checkpointWindow
         guard let runtime = await conversation.runtimeForCheckpoints() else { return }
         func stillHere() -> Bool {
             guard conversation.checkpointVisit == visit, conversation.runtimeSessionID == runtime,
                   !conversation.isWorking, !conversation.isFinishing else { return false }
             // Another device may have appended a turn. Re-read before deciding what was removed.
-            guard conversation.checkpointRowsGeneration == rows else {
+            guard conversation.stillContainsCheckpointTail(window) else {
                 conversation.reload()
                 return false
             }
@@ -371,6 +371,7 @@ final class CheckpointsModel {
             sheet = nil
             conversation.applyUndo(
                 from: removed.indices.contains(first) ? removed[first].userID : nil,
+                in: window,
                 note: note,
                 returning: removed.indices.contains(first) ? removed[first].text : nil
             )
