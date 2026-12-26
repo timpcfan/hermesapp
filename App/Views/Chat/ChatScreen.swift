@@ -101,8 +101,14 @@ struct ChatScreen: View {
         if collapseExpansion.isInteracting != active {
             collapseExpansion.interactionChanged(active)
         }
-        guard collapseExpansion.composerFocused != focused else { return }
-        collapseExpansion.focusChanged(focused)
+        #if os(macOS)
+        let effectiveFocused = focused
+            && MacComposerFocusGate.allowsComposerFocusRequest(quoteEditActive: conversation.quoteEdit != nil)
+        #else
+        let effectiveFocused = focused
+        #endif
+        guard collapseExpansion.composerFocused != effectiveFocused else { return }
+        collapseExpansion.focusChanged(effectiveFocused)
     }
 
     private var composerFocusedBinding: Binding<Bool> {
@@ -175,7 +181,16 @@ struct ChatScreen: View {
 
     private func expandAndFocusComposer() {
         withAnimation(collapseAnimation) {
+            #if os(macOS)
+            if MacComposerFocusGate.allowsComposerFocusRequest(quoteEditActive: conversation.quoteEdit != nil) {
+                collapseExpansion.expandAndFocus()
+            } else {
+                collapseExpansion.userExpanded = true
+                collapseExpansion.focusChanged(false)
+            }
+            #else
             collapseExpansion.expandAndFocus()
+            #endif
             isComposerCollapsed = false
         }
     }

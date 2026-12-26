@@ -174,6 +174,19 @@ struct ComposerView: View {
         onInteractionChange?(overrideActive ?? hasActivePresentation)
     }
 
+    private var suppressesComposerFocus: Bool {
+        #if os(macOS)
+        !MacComposerFocusGate.allowsComposerFocusRequest(quoteEditActive: conversation.quoteEdit != nil)
+        #else
+        false
+        #endif
+    }
+
+    private func focusComposer() {
+        guard !suppressesComposerFocus else { return }
+        focused.wrappedValue = true
+    }
+
     private func composerContent(sections: [SlashMenu.Section]) -> some View {
         VStack(spacing: 8) {
             if !sections.isEmpty {
@@ -403,13 +416,13 @@ struct ComposerView: View {
             pathItems = await conversation.completePath(token)
         }
         .onChange(of: conversation.editing?.id) { _, id in
-            if id != nil { focused.wrappedValue = true }
+            if id != nil { focusComposer() }
         }
         .onChange(of: conversation.editingQueued?.original.id) { _, id in
-            if id != nil { focused.wrappedValue = true }
+            if id != nil { focusComposer() }
         }
         .onChange(of: conversation.replyingTo.passages.last?.id) { _, id in
-            if id != nil { focused.wrappedValue = true }
+            if id != nil { focusComposer() }
         }
         #if os(macOS)
         // Quote Selection puts the cursor here every time, the same words quoted again too —
@@ -617,7 +630,8 @@ struct ComposerView: View {
                         onPeek: { peek = $0 },
                         onPasteImages: pasteImages,
                         onPasteFiles: { urls in await attachFiles(urls) },
-                        onTransientFocusLoss: onTransientFocusLoss
+                        onTransientFocusLoss: onTransientFocusLoss,
+                        suppressesFocus: suppressesComposerFocus
                     )
                     .padding(.horizontal, 18)
                     .padding(.top, 15)
@@ -677,7 +691,7 @@ struct ComposerView: View {
         .environment(\.composerSizing, sizing)
         .glassEffect(.regular, in: .rect(cornerRadius: sizing.cornerRadius))
         .contentShape(RoundedRectangle(cornerRadius: sizing.cornerRadius, style: .continuous))
-        .onTapGesture { if !recorder.isActive { focused.wrappedValue = true } }
+        .onTapGesture { if !recorder.isActive { focusComposer() } }
         .onGeometryChange(for: CGFloat.self, of: \.size.width) { panelWidth = $0 }
     }
 
@@ -964,7 +978,7 @@ struct ComposerView: View {
                 conversation.skills.append(entry.name)
             }
             field.replaceQuery(with: "")
-            focused.wrappedValue = true
+            focusComposer()
         case .entry(let entry) where entry.unavailable != nil:
             // It says why on its row; nothing to run.
             return
@@ -973,7 +987,7 @@ struct ComposerView: View {
             if CommandMode.takesArgument(info) {
                 // Command mode (`composerCommand`): the pill starts the field.
                 if conversation.beginCommand(info.name) {
-                    focused.wrappedValue = true
+                    focusComposer()
                 }
             } else {
                 conversation.runCommand(entry.name, argument: nil)
@@ -987,10 +1001,10 @@ struct ComposerView: View {
                 // A folder stays open for the next part of the path; `@diff` and the like are text.
                 field.replaceQuery(with: item.text + (item.isFolder || item.text.hasSuffix(":") ? "" : " "))
             }
-            focused.wrappedValue = true
+            focusComposer()
         case .bot(let bot, _):
             field.insert(MessageReference(kind: .bot, value: bot.mentionTag))
-            focused.wrappedValue = true
+            focusComposer()
         }
         slashSelection = nil
     }
@@ -1381,7 +1395,7 @@ struct ComposerView: View {
         Task {
             let words = await dictation.finish()
             field.endDictation(words)
-            focused.wrappedValue = true
+            focusComposer()
         }
     }
 
@@ -1611,7 +1625,7 @@ struct ComposerView: View {
                 Button("File on Gateway…", systemImage: "externaldrive.connected.to.line.below") {
                     let draft = conversation.draft
                     conversation.draft = draft.isEmpty || draft.hasSuffix(" ") ? draft + "@" : draft + " @"
-                    focused.wrappedValue = true
+                    focusComposer()
                 }
             }
             if conversation.usesGateway, conversation.slashCatalog?.skills.isEmpty == false {
@@ -1622,11 +1636,11 @@ struct ComposerView: View {
                 Button("Skills…", systemImage: "book.closed") {
                     showsAllSkills = true
                     if conversation.draft.isEmpty { conversation.draft = "/" }
-                    focused.wrappedValue = true
+                    focusComposer()
                 }
                 Button("Commands…", systemImage: "slash.circle") {
                     if conversation.draft.isEmpty { conversation.draft = "/" }
-                    focused.wrappedValue = true
+                    focusComposer()
                 }
                 Divider()
             }
@@ -2242,6 +2256,7 @@ struct QuoteCommentEditor: ViewModifier {
                 onSave: { conversation.saveQuote(edit, comment: $0) },
                 onCancel: { conversation.quoteEdit = nil }
             )
+            .id(edit.id)
         }
     }
 }
@@ -2255,9 +2270,11 @@ private struct QuoteEditorFocus: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: conversation.selectedWords.replies) {
-                if conversation.quoteEdit == nil { focused.wrappedValue = true }
+                if MacComposerFocusGate.allowsComposerFocusRequest(quoteEditActive: conversation.quoteEdit != nil) {
+                    focused.wrappedValue = true
+                }
             }
-            .onChange(of: conversation.quoteEdit?.id) { old, id in
+            .onChange(of: conversation.quoteEdit?.id, initial: true) { old, id in
                 switch QuoteCommentFocus.change(from: old, to: id) {
                 case .releaseComposer:
                     focused.wrappedValue = false

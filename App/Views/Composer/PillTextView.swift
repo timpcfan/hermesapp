@@ -486,7 +486,10 @@ final class PillNSTextView: NSTextView {
     var onFocusChange: ((Bool) -> Void)?
     var onMoveToWindow: (() -> Void)?
     var onTransientFocusLoss: (() -> Void)?
+    var onWindowDidBecomeKey: (() -> Void)?
+    var allowsFirstResponder: (() -> Bool)?
     var onLayout: (() -> Void)?
+    private var windowKeyObserver: (any NSObjectProtocol)?
     /// An input method's word was chosen or cancelled (`docs/composer.md` §5).
     var onCompositionEnd: (() -> Void)?
     /// A word is being composed: the placeholder hides while it sits in the field.
@@ -585,12 +588,32 @@ final class PillNSTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
 
+    func teardownWindowObservers() {
+        if let windowKeyObserver {
+            NotificationCenter.default.removeObserver(windowKeyObserver)
+            self.windowKeyObserver = nil
+        }
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window != nil { onMoveToWindow?() }
+        teardownWindowObservers()
+        guard let window else { return }
+        windowKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.onWindowDidBecomeKey?() }
+        }
+        onMoveToWindow?()
+    }
+
+    override var acceptsFirstResponder: Bool {
+        if allowsFirstResponder?() == false { return false }
+        return super.acceptsFirstResponder
     }
 
     override func becomeFirstResponder() -> Bool {
+        if allowsFirstResponder?() == false { return false }
         let became = super.becomeFirstResponder()
         if became { onFocusChange?(true) }
         return became
@@ -652,6 +675,8 @@ struct PillTextView {
     var onPasteFiles: ([URL]) async -> Void = { _ in }
     /// Fires on macOS when focus leaves the field because a popover or sheet opened on its window.
     var onTransientFocusLoss: (() -> Void)? = nil
+    /// Suppresses macOS composer focus while an auxiliary editor (such as the quote comment popover) owns input.
+    var suppressesFocus = false
 
     static var font: PlatformFont {
         #if os(iOS)
@@ -684,6 +709,7 @@ struct PillTextView {
         weak var textView: PillNSTextView?
         weak var scrollView: NSScrollView?
         var isDismantled = false
+        var focusGate = MacComposerFocusGate()
         #endif
         /// Set while the field is changed from code, so the change isn't echoed back.
         private var isApplying = false
@@ -1503,9 +1529,90 @@ struct PillTextView {
             #if os(iOS)
             textView?.becomeFirstResponder()
             #else
-            if let textView { textView.window?.makeFirstResponder(textView) }
+            guard let textView, let window = textView.window, window.isKeyWindow,
+                  MacComposerFocusGate.allowsFirstResponder(
+                      isDismantled: isDismantled,
+                      suppressesFocus: parent.suppressesFocus,
+                      hasTransientPresentation: hasTransientPresentation(in: window)
+                  ) else { return }
+            window.makeFirstResponder(textView)
             #endif
         }
+
+        #if os(macOS)
+        func hasTransientPresentation(in window: NSWindow) -> Bool {
+            window.attachedSheet != nil
+                || NSApp.keyWindow?.parent === window
+                || (window.childWindows?.contains { child in
+                    child.isVisible && String(describing: type(of: child)).contains("Popover")
+                } == true)
+        }
+
+        func syncFocus() {
+            guard let textView else { return }
+            let window = textView.window
+            let action = focusGate.planSync(
+                isDismantled: isDismantled,
+                isFocused: parent.isFocused,
+                suppressesFocus: parent.suppressesFocus,
+                isFirstResponder: window?.firstResponder === textView,
+                hasWindow: window != nil,
+                windowIsKey: window?.isKeyWindow ?? false,
+                hasTransientPresentation: window.map(hasTransientPresentation(in:)) ?? false
+            )
+            switch action {
+            case .requestFirstResponder(let generation):
+                guard let window else { return }
+                scheduleFirstResponderRequest(generation: generation, textView: textView, window: window)
+            case .resignFirstResponder(let generation):
+                guard let window else { return }
+                DispatchQueue.main.async { [weak self, weak textView, weak window] in
+                    guard let self, let textView, let window,
+                          self.focusGate.shouldExecuteResign(
+                              generation: generation,
+                              isDismantled: self.isDismantled,
+                              isFocused: self.parent.isFocused,
+                              suppressesFocus: self.parent.suppressesFocus,
+                              isFirstResponder: window.firstResponder === textView,
+                              sameWindow: textView.window === window
+                          ) else { return }
+                    window.makeFirstResponder(nil)
+                }
+            case .deferUntilWindowKey, .none:
+                break
+            }
+        }
+
+        func handleWindowDidBecomeKey() {
+            guard let textView, let window = textView.window else { return }
+            guard let generation = focusGate.planWindowDidBecomeKey(
+                isDismantled: isDismantled,
+                isFocused: parent.isFocused,
+                suppressesFocus: parent.suppressesFocus,
+                isFirstResponder: window.firstResponder === textView,
+                windowIsKey: window.isKeyWindow,
+                hasTransientPresentation: hasTransientPresentation(in: window)
+            ) else { return }
+            scheduleFirstResponderRequest(generation: generation, textView: textView, window: window)
+        }
+
+        private func scheduleFirstResponderRequest(generation: UInt64, textView: PillNSTextView, window: NSWindow) {
+            DispatchQueue.main.async { [weak self, weak textView, weak window] in
+                guard let self, let textView, let window,
+                      self.focusGate.shouldExecuteRequest(
+                          generation: generation,
+                          isDismantled: self.isDismantled,
+                          isFocused: self.parent.isFocused,
+                          suppressesFocus: self.parent.suppressesFocus,
+                          isFirstResponder: window.firstResponder === textView,
+                          sameWindow: textView.window === window,
+                          windowIsKey: window.isKeyWindow,
+                          hasTransientPresentation: self.hasTransientPresentation(in: window)
+                      ) else { return }
+                window.makeFirstResponder(textView)
+            }
+        }
+        #endif
 
         #if DEBUG
         func typeForTesting(_ text: String) {
@@ -1778,21 +1885,26 @@ extension PillTextView: NSViewRepresentable {
             coordinator?.updateCursorSnapshot(deferPublish: false)
             coordinator?.updateGhostPreview()
         }
+        textView.allowsFirstResponder = { [weak coordinator] in
+            guard let coordinator else { return false }
+            return MacComposerFocusGate.allowsFirstResponder(
+                isDismantled: coordinator.isDismantled,
+                suppressesFocus: coordinator.parent.suppressesFocus,
+                hasTransientPresentation: false
+            )
+        }
         textView.onMoveToWindow = { [weak coordinator] in
-            guard let coordinator, !coordinator.isDismantled, let textView = coordinator.textView,
-                  coordinator.parent.isFocused, let window = textView.window, window.isKeyWindow,
-                  window.firstResponder !== textView else { return }
-            DispatchQueue.main.async {
-                guard !coordinator.isDismantled, coordinator.parent.isFocused,
-                      textView.window === window, window.isKeyWindow,
-                      window.firstResponder !== textView else { return }
-                window.makeFirstResponder(textView)
-            }
+            coordinator?.syncFocus()
+        }
+        textView.onWindowDidBecomeKey = { [weak coordinator] in
+            coordinator?.handleWindowDidBecomeKey()
         }
         textView.onTransientFocusLoss = { [weak coordinator] in
             guard let coordinator, !coordinator.isDismantled else { return }
             DispatchQueue.main.async {
-                guard !coordinator.isDismantled else { return }
+                guard !coordinator.isDismantled,
+                      let textView = coordinator.textView,
+                      textView.window?.firstResponder !== textView else { return }
                 coordinator.parent.onTransientFocusLoss?()
             }
         }
@@ -1800,9 +1912,22 @@ extension PillTextView: NSViewRepresentable {
             guard let coordinator, !coordinator.isDismantled else { return }
             coordinator.updateCursorSnapshot(deferPublish: true, isFirstResponderOverride: focused)
             coordinator.updateGhostPreview(isFirstResponderOverride: focused)
-            guard coordinator.parent.isFocused != focused else { return }
+            guard let generation = coordinator.focusGate.planFocusChangeWriteback(
+                focused: focused,
+                currentBoundFocus: coordinator.parent.isFocused,
+                isDismantled: coordinator.isDismantled,
+                suppressesFocus: coordinator.parent.suppressesFocus
+            ) else { return }
             DispatchQueue.main.async {
-                guard !coordinator.isDismantled else { return }
+                guard let textView = coordinator.textView,
+                      coordinator.focusGate.shouldCommitFocusChangeWriteback(
+                          generation: generation,
+                          focused: focused,
+                          isDismantled: coordinator.isDismantled,
+                          suppressesFocus: coordinator.parent.suppressesFocus,
+                          isCurrentlyFirstResponder: textView.window?.firstResponder === textView,
+                          currentBoundFocus: coordinator.parent.isFocused
+                      ) else { return }
                 coordinator.parent.isFocused = focused
             }
         }
@@ -1828,22 +1953,15 @@ extension PillTextView: NSViewRepresentable {
         context.coordinator.updatePlaceholder()
         context.coordinator.updateCapsule()
         context.coordinator.updateGhostPreview()
-        let isFirstResponder = textView.window?.firstResponder === textView
-        // Only while its own window is the one taking keys: a popover (a comment's editor) is a
-        // window of its own, and taking the responder back would close it focus first.
-        if isFocused, !isFirstResponder, let window = textView.window, window.isKeyWindow {
-            DispatchQueue.main.async { window.makeFirstResponder(textView) }
-        } else if !isFocused, isFirstResponder, let window = textView.window {
-            let coordinator = context.coordinator
-            DispatchQueue.main.async {
-                guard !coordinator.isDismantled, !coordinator.parent.isFocused, window.firstResponder === textView else { return }
-                window.makeFirstResponder(nil)
-            }
-        }
+        // Only while its own window is the one taking keys and no comment editor holds focus:
+        // a popover is a window of its own, and taking the responder back would steal input.
+        context.coordinator.syncFocus()
     }
 
     static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
         coordinator.isDismantled = true
+        coordinator.focusGate.noteDismantled()
+        (scrollView.documentView as? PillNSTextView)?.teardownWindowObservers()
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {

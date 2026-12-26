@@ -400,7 +400,7 @@ struct PassageCommentEditor: View {
 
     private var field: some View {
         #if os(macOS)
-        CommentField(text: $comment, onSave: { onSave(comment) })
+        CommentField(editID: edit.id, text: $comment, onSave: { onSave(comment) })
             .frame(height: 88)
             .padding(.horizontal, -9)
         #else
@@ -480,6 +480,7 @@ struct PassageCommentEditor: View {
 /// Quote can be followed by typing, and saves with ⌘Return. SwiftUI's TextEditor leaves the first to
 /// the popover's window and turns the second into a newline (`docs/inbox.md` §4).
 struct CommentField: NSViewRepresentable {
+    let editID: String
     @Binding var text: String
     let onSave: () -> Void
 
@@ -510,6 +511,7 @@ struct CommentField: NSViewRepresentable {
         view.textContainerInset = NSSize(width: 4, height: 6)
         view.string = text
         view.onSave = onSave
+        view.syncEdit(id: editID)
         view.setAccessibilityLabel("Comment")
         scroll.documentView = view
         return scroll
@@ -520,6 +522,11 @@ struct CommentField: NSViewRepresentable {
         guard let view = scroll.documentView as? CommentTextView else { return }
         view.onSave = onSave
         if !view.hasMarkedText(), view.string != text { view.string = text }
+        view.syncEdit(id: editID)
+    }
+
+    static func dismantleNSView(_ scroll: NSScrollView, coordinator: Coordinator) {
+        (scroll.documentView as? CommentTextView)?.teardown()
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -538,32 +545,75 @@ struct CommentField: NSViewRepresentable {
 /// screen.
 final class CommentTextView: NSTextView {
     var onSave: (() -> Void)?
+    private(set) var editID: String?
     private var keyObserver: (any NSObjectProtocol)?
+    private var claimGate = QuoteCommentFocus.CommentClaimGate()
 
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
+    func teardown() {
         if let keyObserver {
             NotificationCenter.default.removeObserver(keyObserver)
             self.keyObserver = nil
         }
+        claimGate.noteDetached()
+    }
+
+    func syncEdit(id: String) {
+        editID = id
+        guard claimGate.shouldClaimForEditUpdate(id), window != nil else { return }
+        claimKeys(activateFromParent: true)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        teardown()
         guard let window else { return }
         // A popover's window takes the keys after it shows, and the same window can serve a
         // second Quote: asking for them each time it becomes key keeps typing in this field.
         keyObserver = NotificationCenter.default.addObserver(
             forName: NSWindow.didBecomeKeyNotification, object: window, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.claimKeys() }
+            MainActor.assumeIsolated { self?.claimKeys(activateFromParent: false) }
         }
-        claimKeys()
+        claimKeys(activateFromParent: true)
     }
 
-    private func claimKeys() {
+    private func claimKeys(activateFromParent: Bool) {
+        let generation = claimGate.beginClaim(editID: editID)
         DispatchQueue.main.async { [weak self] in
-            guard let self, let window = self.window, window.isKeyWindow else { return }
-            if window.firstResponder !== self { window.makeFirstResponder(self) }
-            guard window.firstResponder === self, self.string.isEmpty, !self.hasMarkedText() else { return }
-            self.setSelectedRange(NSRange(location: 0, length: 0))
+            guard let self, let window = self.window else { return }
+            let resolution = self.claimGate.resolveClaim(
+                generation: generation,
+                activateFromParent: activateFromParent,
+                isAttachedToWindow: true,
+                windowIsVisible: window.isVisible,
+                windowCanBecomeKey: window.canBecomeKey,
+                windowIsKey: window.isKeyWindow,
+                parentWindowIsKey: window.parent?.isKeyWindow == true,
+                isAlreadyFirstResponder: window.firstResponder === self,
+                hasMarkedText: self.hasMarkedText(),
+                editID: self.editID
+            )
+            switch resolution.action {
+            case .activateWindowAndFocus:
+                window.makeKey()
+                if window.isKeyWindow, window.firstResponder !== self {
+                    window.makeFirstResponder(self)
+                }
+            case .focusOnly:
+                if window.firstResponder !== self {
+                    window.makeFirstResponder(self)
+                }
+            case .none:
+                break
+            }
+            guard resolution.shouldPositionCaret,
+                  window.isKeyWindow,
+                  window.firstResponder === self,
+                  !self.hasMarkedText() else { return }
+            let end = (self.string as NSString).length
+            self.setSelectedRange(NSRange(location: end, length: 0))
             self.updateInsertionPointStateAndRestartTimer(true)
+            self.claimGate.markCaretPositioned(editID: self.editID)
         }
     }
 
@@ -583,9 +633,13 @@ final class CommentTextView: NSTextView {
     /// Return or the keypad's Enter, with ⌘ and nothing else: Save.
     private func saves(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
-        guard flags == .command, event.keyCode == 36 || event.keyCode == 76 else { return false }
-        if !hasMarkedText() { onSave?() }
-        return true
+        let result = QuoteCommentFocus.handlesSaveShortcut(
+            isCommandOnly: flags == .command,
+            isReturnOrEnter: event.keyCode == 36 || event.keyCode == 76,
+            hasMarkedText: hasMarkedText()
+        )
+        if result.shouldSave { onSave?() }
+        return result.handled
     }
 }
 #endif
