@@ -1,6 +1,6 @@
 import Foundation
 
-/// When the iPhone chat composer folds away into two round buttons (`docs/chat.md` §4,
+/// When the iPhone or Mac chat composer folds away while reading back (`docs/chat.md` §4,
 /// `docs/composer.md` §5) and how the transcript normalizes its distance from the bottom so
 /// collapsing or expanding never flips `isFollowing` or yanks the scroll view.
 public enum ComposerCollapse {
@@ -52,6 +52,12 @@ public enum ComposerCollapse {
         public var userExpanded: Bool
         /// A composer-hosted picker, sheet, popover, trim queue, alert, or attachment import is active.
         public var isInteracting: Bool
+        /// On macOS, expanding -> collapsing requires an intentional upward scroll away from the
+        /// bottom so opening at unread, search results, warm restore, or a growing reply never
+        /// auto-collapses the bar.
+        public var requiresUserScrollToCollapse: Bool
+        /// Whether the person has actively scrolled up away from the bottom in the current visit.
+        public var hasUserScrolledAway: Bool
 
         /// At the folded viewport's end the normalized distance still includes the height
         /// freed by the bar. Count that space only when bringing the bar back.
@@ -79,7 +85,9 @@ public enum ComposerCollapse {
             isLandingOrGliding: Bool = false,
             scrollElapsedMs: Int? = nil,
             userExpanded: Bool = false,
-            isInteracting: Bool = false
+            isInteracting: Bool = false,
+            requiresUserScrollToCollapse: Bool = false,
+            hasUserScrolledAway: Bool = false
         ) {
             self.isCollapsed = isCollapsed
             self.isPhoneCompact = isPhoneCompact
@@ -100,6 +108,8 @@ public enum ComposerCollapse {
             self.scrollElapsedMs = scrollElapsedMs
             self.userExpanded = userExpanded
             self.isInteracting = isInteracting
+            self.requiresUserScrollToCollapse = requiresUserScrollToCollapse
+            self.hasUserScrolledAway = hasUserScrolledAway
         }
     }
 
@@ -134,9 +144,22 @@ public enum ComposerCollapse {
             composerFocused || keyboardVisible
         }
 
+        /// On macOS, idle first-responder focus after opening a chat or sending a message must not
+        /// block upward scrolling from collapsing the bar; only an explicitly expanded, focused
+        /// editing session (e.g. clicking Reply, Edit, or Quote) holds the bar open.
+        public var isExplicitlyEditing: Bool {
+            userExpanded && composerFocused
+        }
+
         /// Whether tapping the transcript should explicitly dismiss the keyboard or expanded bar.
         public var allowsExplicitTapDismiss: Bool {
             composerFocused || (userExpanded && !isInteracting)
+        }
+
+        /// On macOS, clicking the transcript body exits an explicitly expanded composer without
+        /// intercepting clicks during normal reading.
+        public var allowsMacExplicitTapDismiss: Bool {
+            userExpanded && !isInteracting
         }
 
         /// User explicitly opened the composer (tapped collapsed Reply, Quote, or Edit).
@@ -200,6 +223,15 @@ public enum ComposerCollapse {
             }
         }
 
+        /// Focus left the field on macOS because a transient popover or sheet opened on the same
+        /// window. Keeps `userExpanded` alive until that interaction finishes.
+        public mutating func transientFocusLoss() {
+            composerFocused = false
+            if userExpanded {
+                hadTransientKeyboardDismissal = true
+            }
+        }
+
         /// User resumed intentional transcript scrolling while idle.
         public mutating func renewedScroll() {
             guard !isInteracting, !keyboardUp else { return }
@@ -207,9 +239,26 @@ public enum ComposerCollapse {
             hadTransientKeyboardDismissal = false
         }
 
+        /// On macOS, an intentional upward scroll while idle (not interacting and not in an
+        /// explicitly expanded + focused editing session) clears `userExpanded`.
+        public mutating func renewedScrollOnDesktop() {
+            guard !isInteracting, !isExplicitlyEditing else { return }
+            userExpanded = false
+            hadTransientKeyboardDismissal = false
+        }
+
         /// Transcript returned to the bottom while idle; normal at-bottom rules keep the bar open.
         public mutating func reachedBottom() {
             guard !isInteracting, !keyboardUp else { return }
+            userExpanded = false
+            hadTransientKeyboardDismissal = false
+        }
+
+        /// On macOS, returning to the bottom clears `userExpanded` even if the field keeps idle
+        /// first-responder focus, so a later upward scroll can collapse again without stealing
+        /// the cursor.
+        public mutating func reachedBottomOnDesktop() {
+            guard !isInteracting else { return }
             userExpanded = false
             hadTransientKeyboardDismissal = false
         }
@@ -300,6 +349,12 @@ public enum ComposerCollapse {
         elapsedMs < debounceMilliseconds && abs(displacement) < minimumScrollDisplacement
     }
 
+    /// Whether a scroll gesture moved upward (toward older messages, decreasing `top`) far enough
+    /// to count as actively scrolling away from the bottom on macOS.
+    public static func didScrollUp(from startTop: Double, to currentTop: Double) -> Bool {
+        startTop - currentTop >= minimumScrollDisplacement
+    }
+
     /// Whether the collapsed Reply button shows its orange indicator dot.
     ///
     /// Matches `ConversationModel`'s composer content check (`hasDraftText`, attachments, files,
@@ -346,8 +401,14 @@ public enum ComposerCollapse {
         if state.isAtEnd { return false }
         if state.isCollapsed { return true }
 
+        // On macOS, only active upward scrolling away from the bottom (or explicitly dismissing an
+        // expanded composer after scrolling away) transitions from expanded to collapsed.
+        if state.requiresUserScrollToCollapse, !state.hasUserScrolledAway {
+            return false
+        }
+
         // Expanding → collapsing requires clearing the hysteresis threshold so shrinking the bottom
-        // inset cannot hit `UIScrollView`'s maximum-offset clamp.
+        // inset cannot hit `UIScrollView`/`NSScrollView`'s maximum-offset clamp.
         let threshold = collapseThreshold(estimatedCollapseDelta: state.collapseDelta)
         guard state.hasLaterRows || state.effectiveDistance > threshold else {
             return false

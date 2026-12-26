@@ -1028,19 +1028,30 @@ Check with the mock: "video links".
   once; the first tap goes to the first of them, the next to the end), else the round arrow back
   to the latest (`newMessagesPill`, `docs/inbox.md` §4). Otherwise, while the reader is within
   72 pt of the end, the chat follows any growth; scrolling up stops following and the pill
-  resumes it. On iPhone (compact width), reading back in a chat that fills the screen folds the
-  bottom bar into two 44 pt round glass buttons — the jump arrow on the left (stepping to the
-  first unread message, then the end, hiding the centred pill while folded) and a Reply button on
-  the right (with an orange dot while a draft, attachment, file, skill, quote, edit, command or
-  queued follow-up waits) — after a 120 ms drag debounce and a hysteresis margin above the bar's
-  height drop (`ComposerCollapse`). Distance checks normalize against the expanded bar's bottom
-  inset while folded and keep `minInset` unchanged so folding never flips following or shifts the
-  transcript. The bar returns when the latest row reaches the folded viewport's bottom
-  (within 8 pt), or sooner if already in the 72 pt follow range. The last row moves up with
-  the returning bar, without opening the keyboard. Tapping Reply, quoting or editing
-  expands and focuses the field; raising the keyboard hides both buttons until the keyboard goes
-  away. Empty or short chats, pending approvals or requests, Listen playback, dictation or voice
-  recording, and the send glide keep the bar expanded. iPad and Mac are unchanged. Settings → Chat → Keep chat at bottom when sending (off by default) turns the page
+  resumes it. On iPhone (compact width) and Mac, reading back in a chat that fills the screen folds the
+  bottom bar after a 120 ms drag debounce and a hysteresis margin above the bar's height drop
+  (`ComposerCollapse`), hiding the centred jump pill while folded. On iPhone it folds into two
+  44 pt round glass buttons at the bottom corners — the jump arrow on the left (stepping to the
+  first unread message, then the end) and a Reply button on the right (with an orange dot while
+  a draft, attachment, file, skill, quote, edit, command or queued follow-up waits). On Mac it
+  folds into one bottom-right 92×44 pt glass capsule holding both 44 pt buttons across a hairline
+  divider (unread count badge at top-leading, orange draft dot at top-trailing), and only after
+  the person actively scrolls upward away from the bottom (at least 4 pt): opening at unread,
+  jumping to a search result, warm restore or a growing reply never auto-collapses it. Distance
+  checks normalize against the expanded bar's bottom inset and container height while folded and
+  keep `minInset` unchanged so folding never flips following or shifts the transcript. The bar
+  returns when the latest row reaches the folded viewport's bottom (within 8 pt), or sooner if
+  already in the 72 pt follow range. On iPhone the last row moves up with the returning bar
+  without opening the keyboard; tapping Reply, quoting or editing expands and focuses the field,
+  and raising the keyboard hides both buttons until the keyboard goes away. On Mac idle
+  first-responder focus after opening a chat or sending never blocks upward scrolling from
+  folding the bar; only an explicitly expanded, focused editing session (clicking Reply, quoting
+  or editing) holds it open, clicking the transcript body dismisses it while no popover or sheet
+  is open, transient focus loss to a popover or sheet keeps it open until the interaction ends,
+  and returning to the bottom clears that expansion without stealing the cursor so a later upward
+  scroll can fold it again. Empty or short chats, pending approvals or requests, Listen playback,
+  dictation or voice recording, active composer popovers/sheets/imports and the send glide keep
+  the bar expanded on both platforms; iPad is unchanged. Settings → Chat → Keep chat at bottom when sending (off by default) turns the page
   off: the message lands at the bottom with the earlier messages above it and no blank room, and
   the reply grows from the bottom, followed while you're at the end (`SendScroll`). With Reduce
   Motion on, that follow goes at once instead of easing. The transcript's scroller is an overlay

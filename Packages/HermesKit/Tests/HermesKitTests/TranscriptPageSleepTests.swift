@@ -375,6 +375,8 @@ struct TranscriptPageSleepTests {
             var warmStore: Model? { conversation.registered ? conversation : nil }
             var warmKey: String? { conversation.inboxKey }
             var onTopScrolledChange: ((Bool) -> Void)? { nil }
+            let collapsedUnreadCount = Box(wrappedValue: 0)
+            var below: [String] = []
             var scenePhase: ScenePhase { .active }
             var rowCount: Int { conversation.rows.count }
             var revision = 0

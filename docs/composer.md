@@ -205,16 +205,25 @@ its states, audio and system integration, is in [voice.md](voice.md) §4.
 
 - **Send with Return** (Settings → Chat, on by default): with a hardware keyboard, Return sends
   and Shift-Return starts a new line. The on-screen keyboard's Return always inserts a new line.
-- **iPhone (compact width):** While reading back in a chat that fills the screen, the bottom bar
-  folds into two 44 pt round glass buttons at the bottom corners (16 pt from each edge): `↓` on
-  the left to jump to unread/latest, and `bubble.left` on the right to expand and focus the
-  composer (with an orange dot whenever text, attachments, files, idle skills, quotes, an edit,
-  a command or queued follow-ups are waiting). Scrolling back to the end brings the bar back
-  without an extra pull and keeps the last reply visible. Raising the keyboard hides both buttons. Once the
-  keyboard dismisses, they return if the chat is still scrolled away from the bottom. Empty or
-  short chats, approval/request cards, active Listen playback, dictation or voice recording, and
-  the post-send glide keep the bar expanded (`ComposerCollapse`, [chat.md](chat.md) §4). iPad
-  (including Slide Over) and Mac keep the full bar.
+- **iPhone (compact width) and Mac (collapsed composer):** While reading back in a chat that
+  fills the screen, the bottom bar folds into floating glass controls (`ComposerCollapse`,
+  [chat.md](chat.md) §4). On **iPhone**, it becomes two 44 pt round glass buttons at the bottom
+  corners (16 pt from each edge): `↓` on the left to jump to unread/latest, and `bubble.left` on
+  the right to expand and focus the composer (with an orange dot whenever text, attachments,
+  files, idle skills, quotes, an edit, a command or queued follow-ups are waiting). Raising the
+  keyboard hides both buttons, and they return once the keyboard dismisses if the chat is still
+  scrolled away. On **Mac**, it becomes one bottom-right 92×44 pt glass capsule with `↓` on the
+  left (unread badge at top-leading) and `bubble.left` on the right (orange draft dot at
+  top-trailing) separated by a hairline divider. Unlike iPhone, the Mac folds only after an
+  active upward scroll away from the bottom (opening at unread, search results, warm restore or
+  a growing reply never auto-folds it); idle first-responder focus does not block folding, while
+  explicitly expanding and focusing the bar (Reply, Quote or Edit) holds it open until focus
+  leaves (excluding transient popovers or sheets), the person clicks the transcript body, or the
+  chat returns to the bottom (which clears the expansion without stealing focus). On both
+  platforms, scrolling back to the end brings the full bar back without an extra pull and keeps
+  the last reply visible; empty or short chats, approval/request cards, active Listen playback,
+  dictation or voice recording, active composer popovers/sheets/imports and the post-send glide
+  keep the bar expanded. **iPad** (including Slide Over) keeps the full bar.
 - **iPad** (and iPhone with a hardware keyboard): ⌥Return opens the send-mode menu while a turn
   runs, ⌘Return sends as Send Next while a turn runs and sends otherwise, whether or not Return
   sends ([follow-ups.md](follow-ups.md) §4a).

@@ -28,6 +28,7 @@ struct ComposerCollapseContext: Equatable {
     var isDictatingOrRecording = false
     var userExpanded = false
     var isInteracting = false
+    var requiresUserScrollToCollapse = false
     var collapseDelta: CGFloat = 0
 
     static let disabled = ComposerCollapseContext()
@@ -189,6 +190,8 @@ struct TranscriptView: View {
         isComposerCollapsed: Binding<Bool> = .constant(false),
         collapsedUnreadCount: Binding<Int> = .constant(0),
         collapsedJumpTrigger: Int = 0,
+        onRenewedScroll: (() -> Void)? = nil,
+        onReachedBottom: (() -> Void)? = nil,
         onTopScrolledChange: ((Bool) -> Void)? = nil,
         warmStore: TranscriptWarmStore? = nil,
         windowID: UUID? = nil,
@@ -202,6 +205,8 @@ struct TranscriptView: View {
         self.isComposerCollapsed = isComposerCollapsed
         self.collapsedUnreadCount = collapsedUnreadCount
         self.collapsedJumpTrigger = collapsedJumpTrigger
+        self.onRenewedScroll = onRenewedScroll
+        self.onReachedBottom = onReachedBottom
         self.onTopScrolledChange = onTopScrolledChange
         self.warmStore = warmStore
         self.windowID = windowID
@@ -550,6 +555,9 @@ struct TranscriptView: View {
                 hold.selection.watch(hold.view)
                 if conversation.selectedWords.scrolling { conversation.selectedWords.scrolling = false }
                 onTopScrolledChange?(edge.isScrolledPastTop)
+                if collapsedUnreadCount.wrappedValue != below.count {
+                    collapsedUnreadCount.wrappedValue = below.count
+                }
                 resumeReading()
                 LoadTrace.mark(conversation.stableKey, "resident transcript shown")
                 #if DEBUG
@@ -679,6 +687,14 @@ struct TranscriptView: View {
             ))
             edge.distance = distance
             edge.effectiveDistance = effectiveDistance
+            #if os(macOS)
+            if isScrolledByHand, new.top < old.top {
+                edge.macUpwardScrollDistance += old.top - new.top
+                if edge.macUpwardScrollDistance >= ComposerCollapse.minimumScrollDisplacement {
+                    edge.hasUserScrolledAway = true
+                }
+            }
+            #endif
             edge.top = new.top
             edge.visibleTop = new.visibleTop
             #if os(macOS)
@@ -726,11 +742,24 @@ struct TranscriptView: View {
             // the next page of earlier messages, from memory or from the gateway.
             let fillsScreen = new.height > new.container
             edge.fillsScreen = fillsScreen
+            let atEndNow = ComposerCollapse.isAtEnd(effectiveDistance: Double(effectiveDistance), hasLaterRows: lastShownKey != nil)
+            #if os(macOS)
+            if atEndNow {
+                edge.hasUserScrolledAway = false
+                edge.macUpwardScrollDistance = 0
+            }
             if !isScrolledByHand, !edge.landing,
-               collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting,
-               ComposerCollapse.isAtEnd(effectiveDistance: Double(effectiveDistance), hasLaterRows: lastShownKey != nil) {
+               collapseContext.userExpanded, !collapseContext.isInteracting,
+               atEndNow {
                 onReachedBottom?()
             }
+            #else
+            if !isScrolledByHand, !edge.landing,
+               collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting,
+               atEndNow {
+                onReachedBottom?()
+            }
+            #endif
             evaluateComposerCollapse(site: "scrollGeometry")
             // Near the top of the rows shown (below any room left by rows gone above).
             let nearTop = new.visibleTop < 20 + aboveRoom + Self.nearEdge
@@ -963,12 +992,39 @@ struct TranscriptView: View {
     /// landing state machines as the stack, without applying ScrollHold's correction twice.
     private func collectionChanged(_ layout: TranscriptPlacement, top: CGFloat, size: CGSize) {
         if isScrolledByHand { hold.selection.scrolledByHand() }
+        let collapsed = isComposerCollapsed.wrappedValue
+        let inset = edge.collection?.contentInsets.bottom ?? 0
+        if !collapsed {
+            if (!edge.wasCollapsed || edge.expandedBottomInset == 0),
+               !collapseContext.keyboardUp, !edge.keyboardHiding, inset > 0 {
+                edge.expandedBottomInset = inset
+                edge.expandedContainerHeight = size.height
+            }
+            edge.wasCollapsed = false
+        } else {
+            edge.wasCollapsed = true
+        }
         let distance = layout.height - top - size.height - runway
+        let effectiveDistance = CGFloat(ComposerCollapse.effectiveDistance(
+            rawDistance: Double(distance),
+            isCollapsed: collapsed,
+            expandedBottomInset: Double(edge.expandedBottomInset),
+            currentBottomInset: Double(inset),
+            expandedContainerHeight: Double(edge.expandedContainerHeight),
+            currentContainerHeight: Double(size.height)
+        ))
+        if isScrolledByHand, top < edge.top {
+            edge.macUpwardScrollDistance += edge.top - top
+            if edge.macUpwardScrollDistance >= ComposerCollapse.minimumScrollDisplacement {
+                edge.hasUserScrolledAway = true
+            }
+        }
         edge.distance = distance
-        edge.effectiveDistance = distance
+        edge.effectiveDistance = effectiveDistance
         edge.top = top
         edge.visibleTop = top
         edge.container = size.height
+        edge.inset = inset
         edge.columnWidth = min(size.width, Theme.readableWidth + 40)
         edge.room = size.height - Self.landingGap
         edge.viewport = edge.room
@@ -1002,8 +1058,18 @@ struct TranscriptView: View {
         updateRunway()
         if edge.pinned, holdsTurn, runway > 0, !isScrolledByHand, !edge.landing, let anchor = edge.anchorTop,
            top < anchor - Self.landingGap - 1 { edge.collection?.move(to: .point(anchor - Self.landingGap)) }
+        let atEnd = ComposerCollapse.isAtEnd(effectiveDistance: Double(effectiveDistance), hasLaterRows: lastShownKey != nil)
+        if atEnd {
+            edge.hasUserScrolledAway = false
+            edge.macUpwardScrollDistance = 0
+        }
+        if !isScrolledByHand, !edge.landing,
+           collapseContext.userExpanded, !collapseContext.isInteracting,
+           atEnd {
+            onReachedBottom?()
+        }
+        evaluateComposerCollapse(site: "collectionChanged")
         if isScrolledByHand || (holdsTurn && !edge.landing) {
-            let atEnd = ComposerCollapse.isAtEnd(effectiveDistance: Double(distance), hasLaterRows: lastShownKey != nil)
             if isFollowing != atEnd { isFollowing = atEnd }
         }
         let visible = layout.visible(top: top, viewport: size.height)
@@ -1353,9 +1419,19 @@ struct TranscriptView: View {
             // (The end of the window isn't the end of the chat while reading far back.)
             let atEnd = ComposerCollapse.isAtEnd(effectiveDistance: Double(edge.effectiveDistance), hasLaterRows: lastShownKey != nil)
             if isScrolledByHand, isFollowing != atEnd { isFollowing = atEnd }
+            #if os(macOS)
+            if atEnd {
+                edge.hasUserScrolledAway = false
+                edge.macUpwardScrollDistance = 0
+            }
+            if atEnd, collapseContext.userExpanded, !collapseContext.isInteracting {
+                onReachedBottom?()
+            }
+            #else
             if atEnd, collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
                 onReachedBottom?()
             }
+            #endif
             // Scrolled down to the end of a reply longer than the screen: follow it from here.
             if isScrolledByHand, holdsTurn, runway == 0, atEnd {
                 holdsTurn = false
@@ -1385,9 +1461,19 @@ struct TranscriptView: View {
         edge.collapseDebounceTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(ComposerCollapse.debounceMilliseconds))
             guard !Task.isCancelled else { return }
+            #if os(macOS)
+            guard pageIsVisible else { return }
+            if ComposerCollapse.didScrollUp(from: Double(edge.collapseDragStartTop), to: Double(edge.top)) {
+                edge.hasUserScrolledAway = true
+            }
+            if edge.hasUserScrolledAway, collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
+                onRenewedScroll?()
+            }
+            #else
             if collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
                 onRenewedScroll?()
             }
+            #endif
             evaluateComposerCollapse(site: "debounceTask")
         }
     }
@@ -1400,14 +1486,25 @@ struct TranscriptView: View {
         if let startedAt = edge.collapseDragStartedAt {
             let elapsedMs = elapsedMilliseconds(since: startedAt)
             let displacement = Double(edge.top - edge.collapseDragStartTop)
+            #if os(macOS)
+            if ComposerCollapse.didScrollUp(from: Double(edge.collapseDragStartTop), to: Double(edge.top)) {
+                edge.hasUserScrolledAway = true
+            }
+            #endif
             if ComposerCollapse.isBriefTap(elapsedMs: elapsedMs, displacement: displacement) {
                 edge.suppressedBriefTapMs = elapsedMs
                 return
             }
         }
+        #if os(macOS)
+        if edge.hasUserScrolledAway, collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
+            onRenewedScroll?()
+        }
+        #else
         if collapseContext.userExpanded, !collapseContext.keyboardUp, !collapseContext.isInteracting {
             onRenewedScroll?()
         }
+        #endif
         edge.suppressedBriefTapMs = nil
         evaluateComposerCollapse(site: "debounceEnd")
     }
@@ -1420,6 +1517,9 @@ struct TranscriptView: View {
     }
 
     fileprivate func evaluateComposerCollapse(site: String = "unknown") {
+        #if os(macOS)
+        guard pageIsVisible else { return }
+        #endif
         let elapsedMs: Int?
         if let startedAt = edge.collapseDragStartedAt {
             elapsedMs = elapsedMilliseconds(since: startedAt)
@@ -1427,6 +1527,12 @@ struct TranscriptView: View {
             elapsedMs = edge.suppressedBriefTapMs
         }
         let was = isComposerCollapsed.wrappedValue
+        let hasUserScrolledAway: Bool
+        #if os(macOS)
+        hasUserScrolledAway = edge.hasUserScrolledAway
+        #else
+        hasUserScrolledAway = false
+        #endif
         let state = ComposerCollapse.State(
             isCollapsed: was,
             isPhoneCompact: collapseContext.isPhoneCompact,
@@ -1446,7 +1552,9 @@ struct TranscriptView: View {
             isLandingOrGliding: edge.landing || isGliding,
             scrollElapsedMs: elapsedMs,
             userExpanded: collapseContext.userExpanded,
-            isInteracting: collapseContext.isInteracting
+            isInteracting: collapseContext.isInteracting,
+            requiresUserScrollToCollapse: collapseContext.requiresUserScrollToCollapse,
+            hasUserScrolledAway: hasUserScrolledAway
         )
         let next = ComposerCollapse.decide(state)
         // Every decision, changed or not, with every gate: a decision that keeps returning the same
@@ -2446,6 +2554,12 @@ struct TranscriptView: View {
         /// Non-nil after a brief (< 120 ms) tiny-displacement touch, suppressing collapse until the
         /// next real scroll or gate change.
         var suppressedBriefTapMs: Int?
+        #if os(macOS)
+        /// Whether the reader actively scrolled upward away from the bottom in this visit.
+        var hasUserScrolledAway = false
+        /// Cumulative upward user scroll distance since the last time the chat was at the bottom.
+        var macUpwardScrollDistance: CGFloat = 0
+        #endif
         var flip = false
         var settle: Task<Void, Never>?
         #if os(macOS)
@@ -2851,7 +2965,7 @@ struct TranscriptView: View {
 
     private func scrollToLatest(restoringComposer: Bool = false) {
         #if os(macOS)
-        guard !isScrolledByHand || edge.explicitJump else { return }
+        guard !isScrolledByHand || edge.explicitJump || restoringComposer else { return }
         if let collection = edge.collection {
             // Automatic corrections mustn't opt an active selection into following.
             if !collection.selection.isHolding { collection.move(to: .bottom) }
@@ -3121,19 +3235,33 @@ extension TranscriptView {
 
         func body(content: Content) -> some View {
             content
-                .onChange(of: view.collapsedJumpTrigger) { view.jump() }
+                .onChange(of: view.collapsedJumpTrigger) {
+                    guard view.pageIsVisible else { return }
+                    view.jump()
+                }
                 .onChange(of: view.below.count, initial: true) { _, count in
+                    guard view.pageIsVisible else { return }
                     if view.collapsedUnreadCount.wrappedValue != count {
                         view.collapsedUnreadCount.wrappedValue = count
                     }
                 }
                 .onChange(of: view.collapseContext) {
+                    guard view.pageIsVisible else { return }
                     view.edge.suppressedBriefTapMs = nil
                     view.evaluateComposerCollapse(site: "site2051")
                 }
-                .onChange(of: view.settled) { view.evaluateComposerCollapse(site: "settledChange") }
-                .onChange(of: view.isGliding) { view.evaluateComposerCollapse(site: "glidingChange") }
-                .onChange(of: view.lastShownKey) { view.evaluateComposerCollapse(site: "lastShownKeyChange") }
+                .onChange(of: view.settled) {
+                    guard view.pageIsVisible else { return }
+                    view.evaluateComposerCollapse(site: "settledChange")
+                }
+                .onChange(of: view.isGliding) {
+                    guard view.pageIsVisible else { return }
+                    view.evaluateComposerCollapse(site: "glidingChange")
+                }
+                .onChange(of: view.lastShownKey) {
+                    guard view.pageIsVisible else { return }
+                    view.evaluateComposerCollapse(site: "lastShownKeyChange")
+                }
                 .onDisappear {
                     view.edge.collapseDebounceTask?.cancel()
                     view.edge.collapseDebounceTask = nil
@@ -3380,6 +3508,10 @@ extension TranscriptView {
         #endif
         isFollowing = true
         holdsTurn = false
+        #if os(macOS)
+        edge.hasUserScrolledAway = false
+        edge.macUpwardScrollDistance = 0
+        #endif
         updateBelow { $0.follow() }
         #if os(macOS)
         // The click also owns the request made inside showEndPage.
@@ -4002,6 +4134,12 @@ extension TranscriptView {
         // A search interrupted before the scroll still needs to land when the page returns.
         cancelRowScroll(keepingSearch: flashKey == nil)
         isScrolledByHand = false
+        edge.collapseDebounceTask?.cancel()
+        edge.collapseDebounceTask = nil
+        edge.collapseDragStartedAt = nil
+        edge.suppressedBriefTapMs = nil
+        edge.hasUserScrolledAway = false
+        edge.macUpwardScrollDistance = 0
         edge.trim?.cancel()
         edge.trim = nil
         edge.settle?.cancel()

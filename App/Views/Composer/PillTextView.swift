@@ -484,6 +484,8 @@ final class PillNSTextView: NSTextView {
     var pasteFiles: (([URL]) async -> Void)?
     var spokenText: (() -> String)?
     var onFocusChange: ((Bool) -> Void)?
+    var onMoveToWindow: (() -> Void)?
+    var onTransientFocusLoss: (() -> Void)?
     var onLayout: (() -> Void)?
     /// An input method's word was chosen or cancelled (`docs/composer.md` §5).
     var onCompositionEnd: (() -> Void)?
@@ -583,6 +585,11 @@ final class PillNSTextView: NSTextView {
         return super.performKeyEquivalent(with: event)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { onMoveToWindow?() }
+    }
+
     override func becomeFirstResponder() -> Bool {
         let became = super.becomeFirstResponder()
         if became { onFocusChange?(true) }
@@ -591,7 +598,19 @@ final class PillNSTextView: NSTextView {
 
     override func resignFirstResponder() -> Bool {
         let resigned = super.resignFirstResponder()
-        if resigned { onFocusChange?(false) }
+        if resigned {
+            let hasTransientPresentation = window.map { window in
+                window.attachedSheet != nil
+                    || NSApp.keyWindow?.parent === window
+                    || (window.childWindows?.contains { child in
+                        child.isVisible && String(describing: type(of: child)).contains("Popover")
+                    } == true)
+            } ?? false
+            if hasTransientPresentation {
+                onTransientFocusLoss?()
+            }
+            onFocusChange?(false)
+        }
         return resigned
     }
 }
@@ -631,6 +650,8 @@ struct PillTextView {
     /// Files copied in the Finder or the Files app. On iPhone and iPad they're copies that are
     /// removed once this returns.
     var onPasteFiles: ([URL]) async -> Void = { _ in }
+    /// Fires on macOS when focus leaves the field because a popover or sheet opened on its window.
+    var onTransientFocusLoss: (() -> Void)? = nil
 
     static var font: PlatformFont {
         #if os(iOS)
@@ -662,6 +683,7 @@ struct PillTextView {
         #else
         weak var textView: PillNSTextView?
         weak var scrollView: NSScrollView?
+        var isDismantled = false
         #endif
         /// Set while the field is changed from code, so the change isn't echoed back.
         private var isApplying = false
@@ -1756,12 +1778,33 @@ extension PillTextView: NSViewRepresentable {
             coordinator?.updateCursorSnapshot(deferPublish: false)
             coordinator?.updateGhostPreview()
         }
+        textView.onMoveToWindow = { [weak coordinator] in
+            guard let coordinator, !coordinator.isDismantled, let textView = coordinator.textView,
+                  coordinator.parent.isFocused, let window = textView.window, window.isKeyWindow,
+                  window.firstResponder !== textView else { return }
+            DispatchQueue.main.async {
+                guard !coordinator.isDismantled, coordinator.parent.isFocused,
+                      textView.window === window, window.isKeyWindow,
+                      window.firstResponder !== textView else { return }
+                window.makeFirstResponder(textView)
+            }
+        }
+        textView.onTransientFocusLoss = { [weak coordinator] in
+            guard let coordinator, !coordinator.isDismantled else { return }
+            DispatchQueue.main.async {
+                guard !coordinator.isDismantled else { return }
+                coordinator.parent.onTransientFocusLoss?()
+            }
+        }
         textView.onFocusChange = { [weak coordinator] focused in
-            guard let coordinator else { return }
+            guard let coordinator, !coordinator.isDismantled else { return }
             coordinator.updateCursorSnapshot(deferPublish: true, isFirstResponderOverride: focused)
             coordinator.updateGhostPreview(isFirstResponderOverride: focused)
             guard coordinator.parent.isFocused != focused else { return }
-            DispatchQueue.main.async { coordinator.parent.isFocused = focused }
+            DispatchQueue.main.async {
+                guard !coordinator.isDismantled else { return }
+                coordinator.parent.isFocused = focused
+            }
         }
 
         let scrollView = PillScrollView()
@@ -1793,10 +1836,14 @@ extension PillTextView: NSViewRepresentable {
         } else if !isFocused, isFirstResponder, let window = textView.window {
             let coordinator = context.coordinator
             DispatchQueue.main.async {
-                guard !coordinator.parent.isFocused, window.firstResponder === textView else { return }
+                guard !coordinator.isDismantled, !coordinator.parent.isFocused, window.firstResponder === textView else { return }
                 window.makeFirstResponder(nil)
             }
         }
+    }
+
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        coordinator.isDismantled = true
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView scrollView: NSScrollView, context: Context) -> CGSize? {

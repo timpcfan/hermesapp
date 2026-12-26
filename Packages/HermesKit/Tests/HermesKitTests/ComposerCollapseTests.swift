@@ -543,7 +543,269 @@ struct ComposerCollapseTests {
         #expect(decideAwayFromBottom(expansion, effectiveDistance: 0) == false)
         #expect(decideAwayFromBottom(expansion, effectiveDistance: 500, scrollElapsedMs: 120) == true)
 
-        // iPad and Mac (isPhoneCompact == false) never collapse in any state.
+        // Non-collapsing platforms such as iPad (isPhoneCompact == false) never collapse in any state.
         #expect(decideAwayFromBottom(expansion, isPhoneCompact: false, effectiveDistance: 500) == false)
+    }
+
+    // MARK: - macOS Collapse & Desktop Expansion Lifecycle
+
+    private func decideOnMac(
+        _ expansion: ComposerCollapse.Expansion,
+        isCollapsed: Bool = false,
+        effectiveDistance: Double = 500,
+        collapseDelta: Double = 96,
+        hasLaterRows: Bool = false,
+        scrollElapsedMs: Int? = nil,
+        hasUserScrolledAway: Bool = true
+    ) -> Bool {
+        ComposerCollapse.decide(ComposerCollapse.State(
+            isCollapsed: isCollapsed,
+            isPhoneCompact: true,
+            fillsScreen: true,
+            isEmpty: false,
+            settled: true,
+            effectiveDistance: effectiveDistance,
+            collapseDelta: collapseDelta,
+            hasLaterRows: hasLaterRows,
+            keyboardUp: expansion.isExplicitlyEditing,
+            scrollElapsedMs: scrollElapsedMs,
+            userExpanded: expansion.userExpanded,
+            isInteracting: expansion.isInteracting,
+            requiresUserScrollToCollapse: true,
+            hasUserScrolledAway: hasUserScrolledAway
+        ))
+    }
+
+    @Test func macRequiresActiveUpwardScrollBeforeCollapsing() {
+        // Opening at unread, search results, warm restore, or a growing reply must not auto-collapse.
+        let openedAway = ComposerCollapse.State(
+            isCollapsed: false,
+            effectiveDistance: 500,
+            requiresUserScrollToCollapse: true,
+            hasUserScrolledAway: false
+        )
+        #expect(ComposerCollapse.decide(openedAway) == false)
+
+        var openedWithLaterRows = openedAway
+        openedWithLaterRows.hasLaterRows = true
+        #expect(ComposerCollapse.decide(openedWithLaterRows) == false)
+
+        // didScrollUp requires at least minimumScrollDisplacement (4 pt) of upward travel.
+        #expect(ComposerCollapse.didScrollUp(from: 500, to: 496) == true)
+        #expect(ComposerCollapse.didScrollUp(from: 500, to: 480) == true)
+        #expect(ComposerCollapse.didScrollUp(from: 500, to: 496.1) == false)
+        #expect(ComposerCollapse.didScrollUp(from: 500, to: 500) == false)
+        #expect(ComposerCollapse.didScrollUp(from: 500, to: 520) == false)
+
+        // Once the person actively scrolls up past threshold and debounce, the bar folds.
+        var scrolledUp = openedAway
+        scrolledUp.hasUserScrolledAway = true
+        scrolledUp.scrollElapsedMs = 119
+        #expect(ComposerCollapse.decide(scrolledUp) == false)
+        scrolledUp.scrollElapsedMs = 120
+        #expect(ComposerCollapse.decide(scrolledUp) == true)
+    }
+
+    @Test func macIdleFocusAllowsCollapseWhileExplicitEditingHoldsBarOpen() {
+        var expansion = ComposerCollapse.Expansion()
+        // Idle first-responder focus after opening a chat or sending a message does not block collapse.
+        expansion.focusChanged(true)
+        #expect(expansion.keyboardUp == true)
+        #expect(expansion.isExplicitlyEditing == false)
+        #expect(expansion.allowsMacExplicitTapDismiss == false)
+        #expect(decideOnMac(expansion, hasUserScrolledAway: true) == true)
+
+        // Clicking Reply, Edit, or Quote enters explicit editing and holds the bar open.
+        expansion.expandAndFocus()
+        #expect(expansion.isExplicitlyEditing == true)
+        #expect(expansion.allowsMacExplicitTapDismiss == true)
+        #expect(decideOnMac(expansion, hasUserScrolledAway: true) == false)
+
+        // Renewed upward scroll does not dismiss an active explicit editing session.
+        expansion.renewedScrollOnDesktop()
+        #expect(expansion.userExpanded == true)
+        #expect(decideOnMac(expansion, hasUserScrolledAway: true) == false)
+
+        // Clicking the transcript body explicitly dismisses the expanded bar.
+        expansion.explicitDismiss()
+        #expect(expansion.composerFocused == false)
+        #expect(expansion.userExpanded == false)
+        #expect(expansion.isExplicitlyEditing == false)
+        #expect(decideOnMac(expansion, hasUserScrolledAway: true) == true)
+
+        // Active interaction blocks tap-dismiss and renewed-scroll dismissal.
+        expansion.expandAndFocus()
+        expansion.interactionChanged(true)
+        #expect(expansion.allowsMacExplicitTapDismiss == false)
+        expansion.explicitDismiss()
+        expansion.renewedScrollOnDesktop()
+        #expect(expansion.userExpanded == true)
+        #expect(decideOnMac(expansion, hasUserScrolledAway: true) == false)
+    }
+
+    @Test func macFocusLossAndTransientPopoverHandoff() {
+        // Normal focus loss clears explicit expansion and lets the bar fold.
+        var normal = ComposerCollapse.Expansion()
+        normal.expandAndFocus()
+        #expect(decideOnMac(normal, hasUserScrolledAway: true) == false)
+        normal.focusChanged(false)
+        #expect(normal.userExpanded == false)
+        #expect(normal.isExplicitlyEditing == false)
+        #expect(decideOnMac(normal, hasUserScrolledAway: true) == true)
+
+        // Transient focus loss (popover/sheet on the same window) preserves userExpanded even when
+        // resignFirstResponder immediately follows with focusChanged(false).
+        var transient = ComposerCollapse.Expansion()
+        transient.expandAndFocus()
+        transient.transientFocusLoss()
+        transient.focusChanged(false)
+        #expect(transient.composerFocused == false)
+        #expect(transient.userExpanded == true)
+        #expect(transient.hadTransientKeyboardDismissal == true)
+        #expect(transient.isExplicitlyEditing == false)
+        #expect(decideOnMac(transient, hasUserScrolledAway: true) == false)
+
+        // An intentional upward scroll while idle clears userExpanded and allows collapse again.
+        transient.renewedScrollOnDesktop()
+        #expect(transient.userExpanded == false)
+        #expect(transient.hadTransientKeyboardDismissal == false)
+        #expect(decideOnMac(transient, scrollElapsedMs: 120, hasUserScrolledAway: true) == true)
+
+        // Transient focus loss without userExpanded never sets hadTransientKeyboardDismissal.
+        var idle = ComposerCollapse.Expansion()
+        idle.focusChanged(true)
+        idle.transientFocusLoss()
+        #expect(idle.composerFocused == false)
+        #expect(idle.userExpanded == false)
+        #expect(idle.hadTransientKeyboardDismissal == false)
+    }
+
+    @Test func macReturningToBottomClearsExpansionWithoutStealingFocus() {
+        var expansion = ComposerCollapse.Expansion()
+        expansion.expandAndFocus()
+        #expect(expansion.userExpanded == true)
+        #expect(expansion.composerFocused == true)
+
+        // Active interaction prevents reachedBottomOnDesktop from clearing userExpanded.
+        expansion.interactionChanged(true)
+        expansion.reachedBottomOnDesktop()
+        #expect(expansion.userExpanded == true)
+        expansion.interactionChanged(false)
+
+        // Returning to bottom while idle clears userExpanded even though first-responder focus stays.
+        #expect(decideOnMac(expansion, effectiveDistance: 0, hasUserScrolledAway: false) == false)
+        expansion.reachedBottomOnDesktop()
+        #expect(expansion.userExpanded == false)
+        #expect(expansion.hadTransientKeyboardDismissal == false)
+        #expect(expansion.composerFocused == true)
+        #expect(expansion.isExplicitlyEditing == false)
+
+        // A later upward scroll can fold the bar again without stealing the cursor.
+        #expect(decideOnMac(expansion, effectiveDistance: 300, scrollElapsedMs: 120, hasUserScrolledAway: true) == true)
+    }
+
+    @Test func legacyIOSDefaultsCollapseWithoutUserScrollGate() {
+        let state = ComposerCollapse.State(isCollapsed: false, effectiveDistance: 200)
+        #expect(state.requiresUserScrollToCollapse == false)
+        #expect(state.hasUserScrolledAway == false)
+        #expect(ComposerCollapse.decide(state) == true)
+
+        let withLaterRows = ComposerCollapse.State(isCollapsed: false, effectiveDistance: 0, hasLaterRows: true)
+        #expect(ComposerCollapse.decide(withLaterRows) == true)
+    }
+
+    @Test(arguments: [48.0, 96.0, 144.0])
+    func macDistanceNormalizationPreventsOscillation(collapseDelta: Double) {
+        let threshold = ComposerCollapse.collapseThreshold(estimatedCollapseDelta: collapseDelta)
+        let startDistance = threshold + 1
+
+        // Folding right above the hysteresis threshold.
+        let beforeFold = ComposerCollapse.State(
+            isCollapsed: false,
+            effectiveDistance: startDistance,
+            collapseDelta: collapseDelta,
+            requiresUserScrollToCollapse: true,
+            hasUserScrolledAway: true
+        )
+        #expect(ComposerCollapse.decide(beforeFold) == true)
+
+        // Frame 1 of collapse: container grows before inset updates; normalized distance stays invariant.
+        let frame1Effective = ComposerCollapse.effectiveDistance(
+            rawDistance: startDistance - collapseDelta,
+            isCollapsed: true,
+            expandedBottomInset: collapseDelta + 24,
+            currentBottomInset: collapseDelta + 24,
+            expandedContainerHeight: 700,
+            currentContainerHeight: 700 + collapseDelta
+        )
+        #expect(frame1Effective == startDistance)
+        let frame1State = ComposerCollapse.State(
+            isCollapsed: true,
+            effectiveDistance: frame1Effective,
+            collapseDelta: collapseDelta,
+            requiresUserScrollToCollapse: true,
+            hasUserScrolledAway: true
+        )
+        #expect(ComposerCollapse.decide(frame1State) == true)
+
+        // Settled collapsed state: inset drops to match container growth.
+        let settledEffective = ComposerCollapse.effectiveDistance(
+            rawDistance: startDistance - collapseDelta,
+            isCollapsed: true,
+            expandedBottomInset: collapseDelta + 24,
+            currentBottomInset: 24,
+            expandedContainerHeight: 700,
+            currentContainerHeight: 700 + collapseDelta
+        )
+        #expect(settledEffective == startDistance)
+
+        // Midpoint inside the hysteresis dead-zone preserves either state without oscillating.
+        let deadZone = collapseDelta + 12
+        if deadZone <= ComposerCollapse.expandThreshold {
+            // For a short bar the follow threshold absorbs the entire hysteresis band.
+            var folded = ComposerCollapse.State(isCollapsed: true, effectiveDistance: threshold,
+                                                collapseDelta: collapseDelta, requiresUserScrollToCollapse: true,
+                                                hasUserScrolledAway: true)
+            #expect(!ComposerCollapse.decide(folded))
+            folded.effectiveDistance = threshold + 1
+            #expect(ComposerCollapse.decide(folded))
+        } else {
+            let stayExpanded = ComposerCollapse.State(
+                isCollapsed: false,
+                effectiveDistance: deadZone,
+                collapseDelta: collapseDelta,
+                requiresUserScrollToCollapse: true,
+                hasUserScrolledAway: true
+            )
+            let stayCollapsed = ComposerCollapse.State(
+                isCollapsed: true,
+                effectiveDistance: deadZone,
+                collapseDelta: collapseDelta,
+                requiresUserScrollToCollapse: true,
+                hasUserScrolledAway: true
+            )
+            #expect(ComposerCollapse.decide(stayExpanded) == false)
+            #expect(ComposerCollapse.decide(stayCollapsed) == true)
+        }
+
+        // Returning to the folded bottom (rawDistance == 0) cleanly reopens the bar.
+        let atFoldedBottom = ComposerCollapse.effectiveDistance(
+            rawDistance: 0,
+            isCollapsed: true,
+            expandedBottomInset: collapseDelta + 24,
+            currentBottomInset: 24,
+            expandedContainerHeight: 700,
+            currentContainerHeight: 700 + collapseDelta
+        )
+        #expect(atFoldedBottom == collapseDelta)
+        let reopenState = ComposerCollapse.State(
+            isCollapsed: true,
+            effectiveDistance: atFoldedBottom,
+            rawDistance: 0,
+            collapseDelta: collapseDelta,
+            requiresUserScrollToCollapse: true,
+            hasUserScrolledAway: false
+        )
+        #expect(ComposerCollapse.decide(reopenState) == false)
     }
 }

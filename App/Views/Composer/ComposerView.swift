@@ -18,8 +18,10 @@ struct ComposerView: View {
     /// on helper-steering subpages.
     var allowsPromptHistory = true
     /// Reports when any composer-hosted picker, popover, sheet, alert, or import is active so
-    /// iPhone collapse never unmounts the presenter mid-interaction.
+    /// composer collapse never unmounts the presenter mid-interaction.
     var onInteractionChange: ((Bool) -> Void)? = nil
+    /// Fires on macOS when focus leaves the field because a transient popover or sheet opened.
+    var onTransientFocusLoss: (() -> Void)? = nil
     #if DEBUG
     /// `-HERMES_ATTACH` attaches once per launch: removing a launch argument from UserDefaults
     /// doesn't clear it, so a later draft's composer would attach the files again.
@@ -614,7 +616,8 @@ struct ComposerView: View {
                         onKey: handleKey,
                         onPeek: { peek = $0 },
                         onPasteImages: pasteImages,
-                        onPasteFiles: { urls in await attachFiles(urls) }
+                        onPasteFiles: { urls in await attachFiles(urls) },
+                        onTransientFocusLoss: onTransientFocusLoss
                     )
                     .padding(.horizontal, 18)
                     .padding(.top, 15)

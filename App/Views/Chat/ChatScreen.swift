@@ -55,7 +55,7 @@ struct ChatScreen: View {
     @State private var dockScrolledByPerson = false
     /// The chat with its inspector, for choosing where the Team opens.
     @State private var screenSize: CGSize = .zero
-    /// iPhone composer-collapse state (`ComposerCollapse`, `docs/chat.md` §4).
+    /// iPhone and Mac composer-collapse state (`ComposerCollapse`, `docs/chat.md` §4).
     @State private var isComposerCollapsed = false
     @State private var collapsedUnreadCount = 0
     @State private var collapsedJumpTrigger = 0
@@ -65,19 +65,30 @@ struct ChatScreen: View {
     /// The collapsed buttons float over the chat, so the bar itself takes no room at the bottom.
     private let collapsedBarHeight: CGFloat = 0
 
-    /// Strictly iPhone in compact width: iPad (including Slide Over) and Mac keep the bar expanded.
+    /// iPhone in compact width and Mac (`docs/chat.md` §4); iPad keeps the bar expanded.
     private var allowsComposerCollapse: Bool {
         #if os(iOS)
         UIDevice.current.userInterfaceIdiom == .phone && horizontalSizeClass == .compact
+        #elseif os(macOS)
+        true
         #else
         false
         #endif
     }
 
     private var isComposerInteracting: Bool {
+        #if os(macOS)
         composerPresentationActive
             || conversation.showsFollowUpMenu
             || conversation.pendingAttachmentImports > 0
+            || showsInflight
+            || showsPermissions
+            || conversation.quoteEdit != nil
+        #else
+        composerPresentationActive
+            || conversation.showsFollowUpMenu
+            || conversation.pendingAttachmentImports > 0
+        #endif
     }
 
     private var composerFocused: Bool {
@@ -102,7 +113,11 @@ struct ChatScreen: View {
     }
 
     private var keyboardUp: Bool {
+        #if os(macOS)
+        collapseExpansion.isExplicitlyEditing
+        #else
         collapseExpansion.keyboardUp
+        #endif
     }
 
     private var hasBlockingCollapseCard: Bool {
@@ -140,6 +155,13 @@ struct ChatScreen: View {
             isDictatingOrRecording: conversation.isDictating || conversation.isRecordingVoice,
             userExpanded: collapseExpansion.userExpanded,
             isInteracting: isComposerInteracting,
+            requiresUserScrollToCollapse: {
+                #if os(macOS)
+                true
+                #else
+                false
+                #endif
+            }(),
             collapseDelta: estimatedCollapseDelta
         )
     }
@@ -818,6 +840,22 @@ struct ChatScreen: View {
                     TranscriptView(
                         conversation: conversation,
                         workspace: workspace,
+                        onTap: isFrontPage && collapseExpansion.allowsMacExplicitTapDismiss ? {
+                            guard workspace.currentConversation.id == activeConversationID else { return }
+                            collapseExpansion.explicitDismiss()
+                        } : nil,
+                        collapseContext: isFrontPage ? collapseContext : .disabled,
+                        isComposerCollapsed: isFrontPage ? collapsedBinding : .constant(false),
+                        collapsedUnreadCount: isFrontPage ? $collapsedUnreadCount : .constant(0),
+                        collapsedJumpTrigger: isFrontPage ? collapsedJumpTrigger : 0,
+                        onRenewedScroll: isFrontPage ? {
+                            guard workspace.currentConversation.id == activeConversationID else { return }
+                            collapseExpansion.renewedScrollOnDesktop()
+                        } : nil,
+                        onReachedBottom: isFrontPage ? {
+                            guard workspace.currentConversation.id == activeConversationID else { return }
+                            collapseExpansion.reachedBottomOnDesktop()
+                        } : nil,
                         onTopScrolledChange: { scrolled in
                             guard workspace.currentConversation.id == activeConversationID else { return }
                             isScrolledUnderTitleBar = scrolled
@@ -914,8 +952,11 @@ struct ChatScreen: View {
                         onInteractionChange: { active in
                             composerPresentationActive = active
                             collapseExpansion.interactionChanged(
-                                active || conversation.showsFollowUpMenu || conversation.pendingAttachmentImports > 0
+                                active || isComposerInteracting
                             )
+                        },
+                        onTransientFocusLoss: {
+                            collapseExpansion.transientFocusLoss()
                         }
                     )
                         .glassEffectID("composer", in: bottomGlass)
@@ -1599,8 +1640,8 @@ private struct CollapseKeyboardBehaviour: ViewModifier {
     }
 }
 
-/// The two round glass buttons replacing the iPhone bottom bar while reading back (`docs/chat.md`
-/// §4): jump to latest/unread on the left, expand & focus the composer on the right.
+/// The collapsed glass controls replacing the bottom bar while reading back (`docs/chat.md` §4):
+/// two round corner buttons on iPhone, or one bottom-right 92×44 capsule on Mac.
 private struct CollapsedComposerBar: View {
     let unreadCount: Int
     let hasDraftBadge: Bool
@@ -1609,6 +1650,100 @@ private struct CollapsedComposerBar: View {
     let onReply: () -> Void
 
     var body: some View {
+        #if os(macOS)
+        macBody
+        #else
+        phoneBody
+        #endif
+    }
+
+    #if os(macOS)
+    private var macBody: some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+            GlassEffectContainer {
+                HStack(spacing: 0) {
+                    Button(action: onJump) {
+                        Image(systemName: "arrow.down")
+                            .font(.system(size: 15, weight: .semibold))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.primaryText)
+                    .accessibilityLabel(jumpAccessibilityLabel)
+                    .accessibilityIdentifier("chat.collapsedJump")
+                    .help(jumpHelpLabel)
+
+                    Rectangle()
+                        .fill(Theme.separator)
+                        .frame(width: 1, height: 20)
+                        .frame(width: 4)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+
+                    Button(action: onReply) {
+                        Image(systemName: "bubble.left")
+                            .font(.system(size: 15, weight: .medium))
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Theme.primaryText)
+                    .accessibilityLabel(hasDraftBadge ? Text("Reply, draft waiting") : Text("Reply"))
+                    .accessibilityIdentifier("chat.collapsedReply")
+                    .help(hasDraftBadge ? Text("Reply, draft waiting") : Text("Reply"))
+                }
+                .frame(width: 92, height: 44)
+                .glassEffect(.regular, in: .capsule)
+                .glassEffectID("collapsedCapsule", in: glass)
+                .anchorPreference(key: CollapsedBadgeAnchors.self, value: .bounds) { [.capsule: $0] }
+            }
+            // Badges live outside `GlassEffectContainer` so the glass never hoists above them.
+            .overlayPreferenceValue(CollapsedBadgeAnchors.self) { anchors in
+                GeometryReader { proxy in
+                    if let anchor = anchors[.capsule] {
+                        let rect = proxy[anchor]
+                        if unreadCount > 0 {
+                            Color.clear
+                                .frame(width: rect.width, height: rect.height)
+                                .overlay(alignment: .topLeading) {
+                                    unreadBadge
+                                        .offset(x: -5, y: -5)
+                                        .fixedSize()
+                                }
+                                .position(x: rect.midX, y: rect.midY)
+                        }
+                        if hasDraftBadge {
+                            Color.clear
+                                .frame(width: rect.width, height: rect.height)
+                                .overlay(alignment: .topTrailing) {
+                                    draftBadge
+                                        .offset(x: 2, y: -2)
+                                        .fixedSize()
+                                }
+                                .position(x: rect.midX, y: rect.midY)
+                        }
+                    }
+                }
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
+            }
+        }
+        .padding(.trailing, 18)
+        .padding(.bottom, 12)
+    }
+
+    private var jumpHelpLabel: Text {
+        switch unreadCount {
+        case 0: Text("Scroll to latest")
+        case 1: Text("Jump to 1 new message")
+        default: Text("Jump to \(unreadCount) new messages")
+        }
+    }
+    #endif
+
+    private var phoneBody: some View {
         GlassEffectContainer(spacing: 12) {
             HStack(alignment: .bottom, spacing: 0) {
                 jumpButton
@@ -1627,14 +1762,22 @@ private struct CollapsedComposerBar: View {
                     let rect = proxy[anchor]
                     Color.clear
                         .frame(width: rect.width, height: rect.height)
-                        .overlay(alignment: .topTrailing) { unreadBadge.fixedSize() }
+                        .overlay(alignment: .topTrailing) {
+                            unreadBadge
+                                .offset(x: 5, y: -5)
+                                .fixedSize()
+                        }
                         .position(x: rect.midX, y: rect.midY)
                 }
                 if hasDraftBadge, let anchor = anchors[.reply] {
                     let rect = proxy[anchor]
                     Color.clear
                         .frame(width: rect.width, height: rect.height)
-                        .overlay(alignment: .topTrailing) { draftBadge.fixedSize() }
+                        .overlay(alignment: .topTrailing) {
+                            draftBadge
+                                .offset(x: 2, y: -2)
+                                .fixedSize()
+                        }
                         .position(x: rect.midX, y: rect.midY)
                 }
             }
@@ -1669,7 +1812,6 @@ private struct CollapsedComposerBar: View {
             .padding(.horizontal, 5)
             .frame(minWidth: 18, minHeight: 18)
             .background(Theme.ink, in: Capsule())
-            .offset(x: 5, y: -5)
     }
 
     private var replyButton: some View {
@@ -1691,7 +1833,6 @@ private struct CollapsedComposerBar: View {
             .fill(Theme.warning)
             .frame(width: 11, height: 11)
             .overlay(Circle().stroke(Theme.canvas, lineWidth: 1.5))
-            .offset(x: 2, y: -2)
     }
 
     private var jumpAccessibilityLabel: Text {
@@ -1704,7 +1845,7 @@ private struct CollapsedComposerBar: View {
 }
 
 nonisolated private struct CollapsedBadgeAnchors: SwiftUI.PreferenceKey {
-    enum Slot: Hashable, Sendable { case jump, reply }
+    enum Slot: Hashable, Sendable { case jump, reply, capsule }
     static let defaultValue: [Slot: Anchor<CGRect>] = [:]
     static func reduce(value: inout [Slot: Anchor<CGRect>], nextValue: () -> [Slot: Anchor<CGRect>]) {
         value.merge(nextValue(), uniquingKeysWith: { _, new in new })
