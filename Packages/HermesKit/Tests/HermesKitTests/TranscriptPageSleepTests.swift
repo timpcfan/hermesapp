@@ -235,8 +235,24 @@ struct TranscriptPageSleepTests {
             init(id: String) { self = .user(id) }
             var id: String { switch self { case .user(let id): id } }
         }
+        struct TalkCenter {
+            static let shared = Self()
+            static let call = UUID()
+            struct Record { let id: UUID, startedAt: Date, endedAt: Date }
+            func records(for session: String?) -> [Record] {
+                guard session == "fixture" else { return [] }
+                return [Record(id: Self.call, startedAt: .distantPast, endedAt: .distantFuture)]
+            }
+        }
         enum CallFolding {
+            \#(try declaration("public struct Span:", in: folding))
             \#(try declaration("public struct Folds:", in: folding))
+            static func folds(_ items: [TranscriptItem], spans: [Span]) -> Folds {
+                guard let call = spans.first?.id else { return Folds() }
+                let keys = items.map(\.id).filter { ["hidden", "last"].contains($0) }
+                return Folds(rows: Dictionary(uniqueKeysWithValues: keys.map { ($0, call) }),
+                             cardAfter: keys.last.map { [$0: call] } ?? [:])
+            }
         }
         enum ReadMark { static let slack = 0.0 }
         enum UnreadCounter {
@@ -473,6 +489,24 @@ struct TranscriptPageSleepTests {
             func hide() { stopPageTasks() }
             func show() { edge.warmGeneration += 1; edge.isDisappeared = false }
             var wantsFocus: Bool { voiceOverStillOnLoading }
+            func runFoldedLanding(_ id: String, search: Bool) async {
+                let unrelated = UUID()
+                openCalls.insert(unrelated)
+                conversation.rows = ["hidden", "last", "outside"].map { TranscriptItem(id: $0) }
+                isFollowing = false
+                edge.warmRestored = TranscriptWarmRestore(isFollowing: false)
+                await openTranscript()
+                if search {
+                    conversation.searchFocus = SearchFocus(key: id)
+                    edge.rowScroll = Task { await landOnSearchMatch() }
+                } else {
+                    requestLanding(on: conversation.rows.first { $0.id == id }!)
+                }
+                let deadline = ContinuousClock.now + .seconds(3)
+                while conversation.moves.isEmpty, .now < deadline { try? await Task.sleep(for: .milliseconds(10)) }
+                print("probe folded", id, conversation.moves, openCalls.contains(TalkCenter.call), openCalls.contains(unrelated))
+                cancelRowScroll()
+            }
             func runRestoredSearch() async {
                 // The reader left before the 450 ms fill delay expired. The restored
                 // window is already visible and could fit more rows, but it won't fill.
@@ -935,6 +969,9 @@ struct TranscriptPageSleepTests {
         exerciseHost()
         exerciseUnread()
         exerciseSearch()
+        await Screen().runFoldedLanding("hidden", search: true)
+        await Screen().runFoldedLanding("last", search: false)
+        await Screen().runFoldedLanding("outside", search: false)
         await Screen().runRestoredSearch()
         await Screen().runSignIn()
         await Screen().runInterruptedFill()
@@ -960,6 +997,9 @@ struct TranscriptPageSleepTests {
                           "probe revoked unread [] B", "probe hidden search [] 0", "probe latest [\"Y\"] 1",
                           "probe once [\"Y\"] 1 true", "probe search-Y [\"Y\"] true", "probe hidden loads 1",
                           "probe replacement [\"X\"]", "probe interrupted [\"Y\"] 1", "probe withdrawn [] 1",
+                          "probe folded hidden [\"hidden\"] true true",
+                          "probe folded last [\"last\"] true true",
+                          "probe folded outside [\"outside\"] false true",
                           "probe restored search [\"row\"] false",
                           "probe sign-in [\"Y\"] 2 false false",
                           "probe interrupted fill [\"end\", \"row\"] false",

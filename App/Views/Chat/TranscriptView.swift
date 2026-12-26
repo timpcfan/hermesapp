@@ -1786,7 +1786,20 @@ struct TranscriptView: View {
         guard current() else { return }
         let all = conversation.rows
         let key = conversation.displayID(for: target)
-        if let index = all.firstIndex(where: { $0.id == target.id }) { bringIntoWindow(index, of: all) }
+        if let index = all.firstIndex(where: { $0.id == target.id }) {
+            bringIntoWindow(index, of: all)
+            #if os(macOS)
+            // A collapsed call omits the target or shows only its card at the last turn.
+            // Reveal the actual message before scrolling to its display ID.
+            if scrolls {
+                let calls = TalkCenter.shared.records(for: conversation.sessionID)
+                let spans = calls.map { CallFolding.Span(id: $0.id, start: $0.startedAt, end: $0.endedAt) }
+                if let call = CallFolding.folds([all[index]], spans: spans).rows[target.id], !openCalls.contains(call) {
+                    openCalls.insert(call)
+                }
+            }
+            #endif
+        }
         if scrolls {
             isFollowing = false
             try? await Task.sleep(for: .milliseconds(150))
