@@ -19,7 +19,9 @@ struct MarkdownView: View, Equatable {
     @Environment(\.references) private var references
     @Environment(\.markdownBodyFont) private var bodyFont
     @Environment(\.displayScale) private var displayScale
-    #if os(iOS)
+    #if os(macOS)
+    @Environment(\.selectionReply) private var selectionReply
+    #else
     @Environment(\.dynamicTypeSize) private var typeSize
     @Environment(\.legibilityWeight) private var legibility
     @Environment(\.replyQuote) private var replyQuote
@@ -55,7 +57,12 @@ struct MarkdownView: View, Equatable {
         #if os(macOS)
         if let compact = wholeReplySize, let reply = Self.wholeReply(
             text, compact: compact, vocabulary: references.vocabulary, build: { named in
-                MarkdownCache.reply(for: text, compact: compact, scale: displayScale, named: named)
+                if caches {
+                    MarkdownCache.reply(for: text, compact: compact, scale: displayScale, named: named)
+                } else {
+                    ReplyText.build(
+                        MarkdownCache.streamingBlocks(for: text), compact: compact, scale: displayScale, named: named)
+                }
             }) {
             ReplyTextView(reply: reply, highlight: highlight)
         } else {
@@ -88,11 +95,10 @@ struct MarkdownView: View, Equatable {
     /// type, it stays a block at a time. On iPhone and iPad that is a reply that can be quoted;
     /// with VoiceOver on it is read a block at a time, as before (`docs/chat.md` §3).
     private var wholeReplySize: Bool? {
-        guard selectsWhole, caches, tone == .primary else { return nil }
         #if os(macOS)
-        guard selectsText else { return nil }
+        guard selectsWhole, caches || selectionReply != nil, tone == .primary, selectsText else { return nil }
         #else
-        guard replyQuote != nil, !voiceOver else { return nil }
+        guard selectsWhole, caches, tone == .primary, replyQuote != nil, !voiceOver else { return nil }
         #endif
         switch bodyFont {
         case Theme.Typography.message: return false

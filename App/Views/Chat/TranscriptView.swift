@@ -1801,7 +1801,7 @@ struct TranscriptView: View {
 
     private func jumpToQuote(_ rowID: String) {
         guard pageIsVisible else { return }
-        if let item = conversation.rows.first(where: { $0.id == rowID }) {
+        if let item = conversation.rows.first(where: { $0.id == rowID || conversation.displayID(for: $0) == rowID }) {
             requestLanding(on: item)
             return
         }
@@ -3461,10 +3461,11 @@ extension TranscriptView {
                 AccessibilityNotification.Announcement(words).post()
             }
             .onChange(of: conversation.flashRequest) { _, request in
-                guard let request, let item = conversation.rows.first(where: { $0.id == request.rowID }) else { return }
                 #if os(macOS)
+                guard let request, let item = conversation.rows.first(where: { $0.id == request.rowID || conversation.displayID(for: $0) == request.rowID }) else { return }
                 requestLanding(on: item, scrolls: request.why.scrolls(rowOnScreen: isRowVisible(request.rowID)))
                 #else
+                guard let request, let item = conversation.rows.first(where: { $0.id == request.rowID }) else { return }
                 Task { await land(on: item, scrolls: request.why.scrolls(rowOnScreen: isRowVisible(request.rowID))) }
                 #endif
             }

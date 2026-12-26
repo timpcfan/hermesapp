@@ -309,10 +309,17 @@ struct AssistantTurnView: View, Equatable {
     }
 
     #if os(macOS)
-    /// Words selected in a finished reply quote into the composer from Reply beside them
-    /// (`docs/inbox.md` §4).
+    /// Words selected in a reply on the Mac can be quoted while it streams or once finished.
+    private var canQuoteSelection: Bool {
+        if canQuote { return true }
+        guard quoteActions.isEnabled, turn.isWorking,
+              let shown = shownText, !shown.isInterim else { return false }
+        return !turn.copyableText.isEmpty && QuotedReply.quotes(StreamingMarkdown.displayed(shown.text))
+    }
+
+    /// Words selected in a reply quote into the composer from Quote beside them (`docs/inbox.md` §4).
     private var selectionReply: SelectionReply? {
-        guard canQuote, let words = selectedReplyWords else { return nil }
+        guard canQuoteSelection, let words = selectedReplyWords else { return nil }
         let quoteActions = quoteActions, turn = turn
         return SelectionReply(words: words) { passage in
             quoteActions.reply(.assistant(turn), quoteActions.assistantName, passage)

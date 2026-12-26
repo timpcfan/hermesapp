@@ -37,6 +37,7 @@ struct ReplyTextView: NSViewRepresentable {
     func updateNSView(_ view: ReplyNSTextView, context: Context) {
         view.environment.values = context.environment
         view.show(reply)
+        view.syncSelectionReply()
         view.light(highlight)
     }
 
@@ -649,6 +650,9 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
     private var headings: [Int: ReplyHeadingElement] = [:]
     private var clickMonitor: Any?
     private let menuWatch = SelectionMenuWatch()
+    private var isSelecting = false
+    private var isReloading = false
+    private weak var publishedWords: SelectedReplyWords?
 
     private let contentStorage = NSTextContentStorage()
     private let textLayout = NSTextLayoutManager()
@@ -700,12 +704,30 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
 
     func show(_ reply: ReplyText) {
         guard reply !== self.reply else { return }
+        let preserved = preservedSelection(for: reply)
+        let wasSelecting = isSelecting
         self.reply = reply
         spoken = nil
-        load()
+        load(restoring: preserved, stillSelecting: wasSelecting)
     }
 
-    private func load() {
+    /// Keeps the current selection across streaming appends only when the prefix, drawn slice
+    /// and copied plain text at that exact range are unchanged, so appended or shifted text is
+    /// never pulled into the quote.
+    private func preservedSelection(for next: ReplyText) -> NSRange? {
+        let selection = selectedRange()
+        guard selection.length > 0 else { return nil }
+        let currentStorage = reply.storage.string as NSString
+        let nextStorage = next.storage.string as NSString
+        let end = NSMaxRange(selection)
+        guard end <= currentStorage.length, end <= nextStorage.length else { return nil }
+        guard currentStorage.substring(to: selection.location) == nextStorage.substring(to: selection.location),
+              currentStorage.substring(with: selection) == nextStorage.substring(with: selection),
+              reply.plainText(in: selection) == next.plainText(in: selection) else { return nil }
+        return selection
+    }
+
+    private func load(restoring selection: NSRange? = nil, stillSelecting: Bool = false) {
         let text = NSMutableAttributedString(attributedString: reply.storage)
         blocks = [:]
         for view in blockViews.values { view.removeFromSuperview() }
@@ -726,10 +748,17 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         }
         heights.removeAll()
         layoutSync.invalidate()
+        let affinity = selectionAffinity
+        isReloading = true
         textStorage?.setAttributedString(text)
         measure.load(text)
-        setSelectedRange(NSRange(location: 0, length: 0))
         layOutAtCurrentWidth(force: true)
+        isReloading = false
+        if let selection {
+            setSelectedRanges([NSValue(range: selection)], affinity: affinity, stillSelecting: stillSelecting)
+        } else {
+            setSelectedRange(NSRange(location: 0, length: 0))
+        }
     }
 
     /// The top of the first line: a heading keeps its space above itself, and an empty fence
@@ -935,6 +964,8 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
 
     override func setSelectedRanges(_ ranges: [NSValue], affinity: NSSelectionAffinity, stillSelecting: Bool) {
         super.setSelectedRanges(ranges, affinity: affinity, stillSelecting: stillSelecting)
+        guard !isReloading else { return }
+        isSelecting = stillSelecting
         let selected = ranges.map(\.rangeValue).filter { $0.length > 0 }
         for (index, attachment) in blocks {
             let location = reply.paragraphs[index].range.location
@@ -945,15 +976,31 @@ final class ReplyNSTextView: NSTextView, ReplyBlockOwner {
         publishSelection(stillSelecting: stillSelecting)
     }
 
+    /// Re-syncs the active selection with the current environment (e.g. quoting turned off or a
+    /// streaming turn settled onto its stored row without changing text).
+    func syncSelectionReply() {
+        guard selectedRange().length > 0 || publishedWords != nil else { return }
+        publishSelection(stillSelecting: isSelecting)
+    }
+
     /// Words that can be quoted get Reply beside them once the drag that selects them ends
     /// (`docs/inbox.md` §4).
     private func publishSelection(stillSelecting: Bool) {
-        guard let selectionReply = environment.values.selectionReply else { return }
+        guard let selectionReply = environment.values.selectionReply else {
+            publishedWords?.drop(from: self)
+            publishedWords = nil
+            return
+        }
+        if let previous = publishedWords, previous !== selectionReply.words {
+            previous.drop(from: self)
+        }
         let text = selectionText
         if QuotedReply.quotes(text) {
+            publishedWords = selectionReply.words
             selectionReply.words.select(text, in: self, quote: selectionReply.quote, rests: !stillSelecting)
         } else {
             selectionReply.words.drop(from: self)
+            publishedWords = nil
         }
     }
 
@@ -1760,9 +1807,10 @@ final class SelectedReplyWords {
     private(set) var replies = 0
     /// Valid only during the synchronous quote callback, before dropping the selection loses its geometry.
     @ObservationIgnored private(set) var commentAnchor: CGRect?
-    /// The chat is scrolling, or a reply is streaming: Reply steps aside until it settles.
+    /// The chat is scrolling: Reply steps aside until it settles.
     var scrolling = false { didSet { if scrolling != oldValue, !scrolling { relocate() } } }
-    var streaming = false { didSet { if streaming != oldValue, !streaming { relocate() } } }
+    /// A reply is streaming: Quote stays visible and re-measures when streaming state changes.
+    var streaming = false { didSet { if streaming != oldValue { relocate() } } }
 
     @ObservationIgnored private weak var owner: ReplyNSTextView?
     @ObservationIgnored private var quote: (@MainActor (String) -> Void)?
@@ -1777,7 +1825,7 @@ final class SelectedReplyWords {
 
     /// Where Reply is drawn, in the overlay's space, while it shows.
     var buttonFrame: CGRect? {
-        guard canReply, rests, !menuOpen, !scrolling, !streaming, let lines, let visible,
+        guard canReply, rests, !menuOpen, !scrolling, let lines, let visible,
               let origin = lines.origin(for: buttonSize, visible: visible) else { return nil }
         return CGRect(origin: origin, size: buttonSize)
     }
@@ -1785,6 +1833,16 @@ final class SelectedReplyWords {
     /// Quote Selection: quotes the selected words into the composer and clears the selection.
     func reply() {
         guard canReply, let owner, let quote else { return }
+        let range = owner.selectedRange()
+        guard range.length > 0 else {
+            drop(from: owner)
+            return
+        }
+        let current = owner.plainText(in: range)
+        guard current == passage, QuotedReply.quotes(current) else {
+            drop(from: owner)
+            return
+        }
         let passage = self.passage
         if let canvas, let placement = owner.selectionLines(in: canvas, margin: 0) {
             commentAnchor = placement.lines.commentAnchor(visible: placement.visible)
