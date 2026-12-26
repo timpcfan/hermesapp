@@ -30,9 +30,15 @@ nonisolated enum TranscriptCache {
 
     static func load(_ key: String) async -> Entry? {
         guard let url = file(key) else { return nil }
+        // A chat can reopen before its last save or removal has reached disk.
+        let snapshot: Data? = await withCheckedContinuation { continuation in
+            writes.async(qos: .userInitiated) {
+                continuation.resume(returning: try? Data(contentsOf: url))
+            }
+        }
+        guard let snapshot else { return nil }
         return await Task.detached(priority: .userInitiated) {
-            guard let data = try? Data(contentsOf: url) else { return nil }
-            return try? JSONDecoder().decode(Entry.self, from: data)
+            try? JSONDecoder().decode(Entry.self, from: snapshot)
         }.value
     }
 
@@ -40,11 +46,39 @@ nonisolated enum TranscriptCache {
     /// newer one, nor brings back a chat that was just removed.
     private static let writes = DispatchQueue(label: "co.caffeinatedcode.hermes.transcript-cache", qos: .utility)
 
+    // The queue orders submissions, but a prefetch can answer after a later edit or
+    // removal. Track only outstanding requests, on the actor that submits the writes.
+    @MainActor private static var prefetches: [String: (id: UUID, sessionID: String)] = [:]
+
+    @MainActor final class Prefetch {
+        private let key: String
+        private let id = UUID()
+
+        init(_ key: String, sessionID: String) {
+            self.key = key
+            prefetches[key] = (id, sessionID)
+        }
+
+        var isCurrent: Bool { prefetches[key]?.id == id }
+
+        func save(_ transcript: SessionTranscript, gateway: UUID) {
+            guard let pending = prefetches[key], pending.id == id,
+                  pending.sessionID == transcript.sessionID else { return }
+            TranscriptCache.save(key, gateway: gateway, sessionID: transcript.sessionID,
+                                 messages: transcript.messages, hasEarlier: transcript.hasEarlier)
+        }
+
+        isolated deinit {
+            if isCurrent { prefetches[key] = nil }
+        }
+    }
+
     /// Saves a chat's newest rows. A private widget's payload is never written here: it goes to
     /// the sealed widget cache of `gateway`, and the rows keep only a pointer to it
     /// (`docs/widgets.md` §8).
-    static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
+    @MainActor static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
         guard let url = file(key), !messages.isEmpty else { return }
+        prefetches[key] = nil
         let kept = messages.suffix(maxRows)
         writes.async {
             let (rows, payloads) = WidgetPrivacy.atRest(Array(kept))
@@ -58,13 +92,23 @@ nonisolated enum TranscriptCache {
         }
     }
 
-    static func remove(_ key: String) {
+    /// A Bot's key can already hold a different session when an empty transcript arrives.
+    @MainActor static func remove(_ key: String, sessionID: String? = nil) {
+        if sessionID == nil || prefetches[key]?.sessionID == sessionID { prefetches[key] = nil }
         guard let url = file(key) else { return }
-        writes.async { try? FileManager.default.removeItem(at: url) }
+        writes.async {
+            if let sessionID {
+                guard let data = try? Data(contentsOf: url),
+                      let entry = try? JSONDecoder().decode(Entry.self, from: data),
+                      entry.sessionID == sessionID else { return }
+            }
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// Every chat of one gateway (its keys start with the gateway's id, Bot Chats with `bot-` and it).
-    static func removeAll(gateway id: UUID) {
+    @MainActor static func removeAll(gateway id: UUID) {
+        prefetches = prefetches.filter { !$0.key.hasPrefix(id.uuidString) && !$0.key.hasPrefix("bot-\(id.uuidString)") }
         guard let root else { return }
         writes.async {
             let names = (try? FileManager.default.contentsOfDirectory(atPath: root.path)) ?? []

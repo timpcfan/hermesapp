@@ -264,11 +264,22 @@ final class AppModel {
     func windowClosed(_ window: UUID) {
         #if os(macOS)
         closeInspectorWindow(for: window)
+        monitoringRouters[window]?.value?.transcriptWarmStore.tearDown()
         #endif
         updateWindows { $0.close(window) }
         monitoringReading.setCovered(false, window: window)
         monitoringRouters[window] = nil
     }
+
+    #if os(macOS)
+    func invalidateWarmTranscript(workspaceID: UUID, conversationKey: String) {
+        TranscriptWarmStore.revoke(workspaceID: workspaceID, conversationKey: conversationKey)
+    }
+
+    func invalidateWarmTranscript(workspaceID: UUID) {
+        TranscriptWarmStore.revoke(workspaceID: workspaceID)
+    }
+    #endif
 
     func windowBecameActive(_ window: UUID) {
         updateWindows { $0.activate(window) }
@@ -636,6 +647,9 @@ final class AppModel {
         // cleanup after the request.
         bots = updated
         workspaces[botID] = nil
+        #if os(macOS)
+        invalidateWarmTranscript(workspaceID: botID)
+        #endif
         #if os(iOS)
         share.writeSnapshot()
         #endif

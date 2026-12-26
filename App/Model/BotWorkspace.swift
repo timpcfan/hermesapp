@@ -29,8 +29,69 @@ final class BotWorkspace: Identifiable {
     private(set) var client: HermesClient?
     let imageStore: SentImageStore
 
+    // Ignore replies from a previous sign-in, including failures delivered after reconnect.
+    @ObservationIgnored private var prefetchTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var sessionsAccess = UUID() {
+        didSet {
+            for task in prefetchTasks.values { task.cancel() }
+            prefetchTasks.removeAll()
+            prefetched.removeAll()
+        }
+    }
+
+    #if os(macOS)
+    /// All windows share this generation, even when a sign-in keeps the same chat mounted.
+    var transcriptAccessGeneration: UUID { sessionsAccess }
+
+    @ObservationIgnored private var projectingSessionsRoute = false
+    @ObservationIgnored private var transcriptRefusal: TranscriptRefusal?
+
+    // A failed first roster read or replacement handshake can leave the old socket open.
+    // In that state isConnected is false until the same socket answers profiles.list.
+    private enum TranscriptSocketState { case disconnected, online, interrupted }
+    @ObservationIgnored private var transcriptSocket = TranscriptSocketState.disconnected
+
+    private var transcriptMayHaveSocket: Bool {
+        hasBackendSession || (roster != nil && transcriptSocket == .interrupted)
+    }
+
+    // An authenticated replacement can keep the same state and version throughout.
+    // An ordinary roster refresh on the old socket cannot lift a denial.
+    func transcriptSocketInstalled() {
+        sessionsAccess = UUID()
+        transcriptRefusal?.end()
+        transcriptRefusal = nil
+    }
+
+    func noteTranscriptRefusal(_ error: HermesError) {
+        switch error {
+        case .unauthorized, .accessRefused, .missingAPIKey, .server(401, _, _), .server(403, _, _):
+            // Quiet retries keep the failed state. Even an identical refusal supersedes
+            // a capabilities request already in flight.
+            sessionsAccess = UUID()
+            let alreadyBlocked = transcriptRefusal != nil
+            transcriptRefusal = TranscriptRefusal(workspace: id, connected: transcriptMayHaveSocket)
+            if !alreadyBlocked { TranscriptWarmStore.revoke(workspaceID: id) }
+        default: break
+        }
+    }
+    #endif
+
     private(set) var connection: Connection = .idle {
         didSet {
+            #if os(macOS)
+            // A busy refresh can already have set online(nil). Only a connected roster
+            // after the refusal confirms backend access, even if the version didn't change.
+            if let refusal = transcriptRefusal {
+                if !transcriptMayHaveSocket {
+                    refusal.sawDisconnect = true
+                } else if connection.isOnline, refusal.sawDisconnect, hasBackendSession, roster?.isPaused == false {
+                    refusal.end()
+                    transcriptRefusal = nil
+                }
+            }
+            if !projectingSessionsRoute, case .failed(let error) = connection { noteTranscriptRefusal(error) }
+            #endif
             guard connection != oldValue else { return }
             ConnectionLog.logger.notice("gateway \(self.bot.name, privacy: .private): \(String(describing: self.connection), privacy: .private)")
             // What another version's deliveries showed doesn't hold for this one.
@@ -940,17 +1001,36 @@ final class BotWorkspace: Identifiable {
             profileChanged: profileChanged,
             stopped: botModeStop
         )
+        let resetsChats = bot.primaryURL != previous.primaryURL || profileChanged || (bot.backend == nil && legacyEndpointChanged)
+        // A new sign-in can keep the chats and drafts, but not the previous account's render state.
+        // A backend-only save reports keyChanged even when there was no legacy key to clear.
+        let legacyChanged = legacyEndpointChanged && (previous.baseURL != nil || bot.baseURL != nil)
+        if resetsChats || backendChanged || accessChanged || legacyChanged {
+            sessionsAccess = UUID()
+        }
+        #if os(macOS)
+        // A capabilities reply already in flight belongs to the previous access settings.
+        if transcriptRefusal != nil, legacyChanged || accessChanged || backendChanged {
+            transcriptRefusal = TranscriptRefusal(workspace: id, connected: transcriptMayHaveSocket)
+        }
+        if !resetsChats && (backendChanged || accessChanged || legacyChanged) {
+            TranscriptWarmStore.revoke(workspaceID: id)
+        }
+        #endif
         guard legacyEndpointChanged || backendChanged else {
             // Same gateway: a sign-in or a token fixed in Edit Gateway wakes the replies that
             // waited for it, the same as the chat's Sign In… (§11.10).
             if accessChanged { signedIn() }
             return
         }
-        if bot.primaryURL != previous.primaryURL || profileChanged || (bot.backend == nil && legacyEndpointChanged) {
+        if resetsChats {
             conversations.values.forEach { $0.cancelAll() }
             conversations = [:]
             conversationAskedAt = [:]
             releasedConversationKeys = []
+            #if os(macOS)
+            TranscriptWarmStore.revoke(workspaceID: id)
+            #endif
             closeSelection()
             // Another gateway's chats: what each profile showed there means nothing here.
             profileSessions = ProfileSessionMemory()
@@ -1207,7 +1287,14 @@ final class BotWorkspace: Identifiable {
 
     /// Holds a chat under its key. The one held last is the last let go.
     private func hold(_ conversation: ConversationModel, forKey key: String) {
+        #if os(macOS)
+        // Publish the new owner before removing pages can notify observers.
+        if let previous = conversations.updateValue(conversation, forKey: key), previous !== conversation {
+            app?.invalidateWarmTranscript(workspaceID: id, conversationKey: key)
+        }
+        #else
         conversations[key] = conversation
+        #endif
         conversationAskedAt[key] = .now
         releasedConversationKeys.remove(key)
         // The check that follows reads every other chat's rows and state. Whoever asked for this
@@ -1275,6 +1362,9 @@ final class BotWorkspace: Identifiable {
             conversations[key] = nil
             conversationAskedAt[key] = nil
             releasedConversationKeys.insert(key)
+            #if os(macOS)
+            app?.invalidateWarmTranscript(workspaceID: id, conversationKey: key)
+            #endif
         }
     }
 
@@ -1935,8 +2025,16 @@ final class BotWorkspace: Identifiable {
         if case .session(let key)? = selection, key != session.stableID, WaitingChat.isKey(key), conversations[key] === conversation {
             reselect(.session(session.stableID))
         }
+        #if os(macOS)
+        let promotedWaitingKeys = conversations.keys.filter { WaitingChat.isKey($0) && conversations[$0] === conversation }
+        #endif
         conversations = conversations.filter { !WaitingChat.isKey($0.key) || $0.value !== conversation }
         conversationAskedAt = conversationAskedAt.filter { conversations[$0.key] != nil }
+        #if os(macOS)
+        for waitingKey in promotedWaitingKeys {
+            app?.invalidateWarmTranscript(workspaceID: id, conversationKey: waitingKey)
+        }
+        #endif
         hold(conversation, forKey: session.stableID)
         // Filed under its session now: the background list no longer needs to hold it.
         backgroundChats.removeAll { $0 === conversation }
@@ -2063,6 +2161,9 @@ final class BotWorkspace: Identifiable {
         conversations[chat.rowKey]?.discardWaiting()
         conversations[chat.rowKey] = nil
         conversationAskedAt[chat.rowKey] = nil
+        #if os(macOS)
+        app?.invalidateWarmTranscript(workspaceID: id, conversationKey: chat.rowKey)
+        #endif
         forgetWaiting(chat)
         if selection == .session(chat.rowKey) { closeSelection() }
         if let sessionID = chat.sessionID {
@@ -2226,17 +2327,31 @@ final class BotWorkspace: Identifiable {
             return
         }
         if !connection.isOnline, !(quietly && connection.isFailed) { connection = .connecting }
+        #if os(macOS)
+        let refusalID = transcriptRefusal?.id
+        #endif
+        let requestAccess = sessionsAccess
         do {
             let (status, features) = try await watchingForBusy {
                 async let health = client.health()
                 async let capabilities = client.capabilities()
                 return try await (health, capabilities)
             }
+            guard requestAccess == sessionsAccess else { return }
             self.capabilities = features
             guard features.supportsNativeClient else {
                 connection = .failed(.unsupportedServer)
                 return
             }
+            #if os(macOS)
+            // Unlike health alone, the capabilities request used the gateway key.
+            if let refusalID, transcriptRefusal?.id == refusalID, bot.baseURL == endpoint, bot.backend == nil {
+                // Ignore pages and prefetches started while this sign-in was refused.
+                sessionsAccess = UUID()
+                transcriptRefusal?.end()
+                transcriptRefusal = nil
+            }
+            #endif
             connection = .online(version: status.version)
             LaunchTrace.mark("gateway answered")
             // Side by side: the model list and widget answers don't wait behind a chat list that a
@@ -2250,6 +2365,7 @@ final class BotWorkspace: Identifiable {
             _ = await (sessions, models)
         } catch is CancellationError {
         } catch is TooSlow {
+            guard requestAccess == sessionsAccess, bot.baseURL == endpoint else { return }
             // Alive but too slow to finish connecting: keep at it (the keeper connects again in a
             // few seconds), rather than calling it offline.
             connection = .connecting
@@ -2257,7 +2373,7 @@ final class BotWorkspace: Identifiable {
             let failure = error as? HermesError ?? .invalidResponse(error.localizedDescription)
             let explained = await explained(failure, endpoint: endpoint)
             // The gateway's address changed meanwhile (`update(bot:)`): this failure is the old one's.
-            guard bot.baseURL == endpoint else { return }
+            guard requestAccess == sessionsAccess, bot.baseURL == endpoint else { return }
             updateBusy { $0.reset() }
             connection = .failed(explained)
         }
@@ -2267,6 +2383,23 @@ final class BotWorkspace: Identifiable {
     /// initial session/model/widget fetches once the backend comes online.
     func rosterStateChanged(_ state: BotRoster.State) {
         guard bot.backend != nil else { return }
+        #if os(macOS)
+        // A reconnect may keep the workspace's online label throughout. Observe the
+        // socket boundary even when the switch below won't assign connection.
+        switch state {
+        case .idle, .connecting:
+            transcriptSocket = .disconnected
+            transcriptRefusal?.sawDisconnect = true
+        case .failed, .signInRequired:
+            if transcriptSocket == .online { transcriptSocket = .interrupted }
+        case .online:
+            if hasBackendSession {
+                transcriptSocket = .online
+                // pause() released the socket. Wait for an unpaused session to lift the refusal.
+                if roster?.isPaused == true { transcriptRefusal?.sawDisconnect = true }
+            }
+        }
+        #endif
         switch state {
         case .idle:
             promptHistory.clear()
@@ -2392,6 +2525,7 @@ final class BotWorkspace: Identifiable {
 
     func refreshSessions() async {
         let limit = min(200, max(50, nextSessionOffset))
+        let requestAccess = sessionsAccess
         let generation = listPaging.beginRefresh()
         switch route(.sessions) {
         case .backend:
@@ -2408,11 +2542,13 @@ final class BotWorkspace: Identifiable {
                         let merged = try await watchingForBusy(checkLegacyLiveness: false) {
                             try await roster.boardClient.profileSessions(archived: .exclude, limit: limit, offset: 0)
                         }
+                        guard requestAccess == sessionsAccess else { return }
                         let rows = ProfileRows.tagged(merged.sessions, home: bot.profileName)
                         page = SessionPage(sessions: rows, hasMore: merged.hasMore(offset: 0, limit: limit))
                         fetchedLimit = limit
                         listsEveryProfile = true
                     } catch {
+                        guard requestAccess == sessionsAccess else { return }
                         guard BackendClient.isMissingRoute(error) else { throw error }
                         profilesRouteMissing = ObjectIdentifier(roster)
                         if listsEveryProfile {
@@ -2434,13 +2570,16 @@ final class BotWorkspace: Identifiable {
                     }
                     fetchedLimit = min(100, limit)
                 }
+                guard requestAccess == sessionsAccess else { return }
                 recordBackendSuccess(for: .sessions)
                 applyRefreshedSessions(page, fetchedLimit: fetchedLimit, generation: generation)
             } catch is CancellationError {
             } catch is TooSlow {
+                guard requestAccess == sessionsAccess else { return }
                 if !connection.isOnline { connection = .online(version: nil) }
                 retrySessionsWhileBusy()
             } catch {
+                guard requestAccess == sessionsAccess else { return }
                 switch recordBackendFailure(error, for: .sessions) {
                 case .legacy where hasLegacyAPIKey:
                     if let client {
@@ -2472,20 +2611,24 @@ final class BotWorkspace: Identifiable {
             connection = .failed(sessionsRouteError(.missing))
         case .needsSignIn:
             updateBusy { $0.reset() }
-            connection = .failed(roster != nil ? sessionsRouteError(.needsSignIn) : store.missingKey(for: bot))
+            showUnavailableSessionsRoute()
         }
     }
 
     private func refreshSessionsFromLegacy(_ client: HermesClient, limit: Int, generation: Int) async {
+        let requestAccess = sessionsAccess
         do {
             let page = try await watchingForBusy { try await client.sessions(limit: limit) }
+            guard requestAccess == sessionsAccess else { return }
             applyRefreshedSessions(page, fetchedLimit: limit, generation: generation)
         } catch is CancellationError {
         } catch is TooSlow {
+            guard requestAccess == sessionsAccess else { return }
             // Too slow, but alive: a busy Mac, not an offline one. Try again shortly.
             if !connection.isOnline { connection = .online(version: nil) }
             retrySessionsWhileBusy()
         } catch {
+            guard requestAccess == sessionsAccess else { return }
             let failure = error as? HermesError ?? .invalidResponse(error.localizedDescription)
             failSessionsRefresh(with: failure, rawError: error)
         }
@@ -2552,7 +2695,20 @@ final class BotWorkspace: Identifiable {
         // It answered (an error, not a timeout or a proxy giving up): not busy. Kept rows don't
         // hide a first read that failed.
         if !BackendClient.isSlowAnswer(rawError) { updateBusy { $0.reset() } }
+        #if os(macOS)
+        // After the first list, refresh failures leave the connection label unchanged.
+        if hasFetchedSessions { noteTranscriptRefusal(failure) }
+        #endif
         if !hasFetchedSessions { connection = .failed(failure) }
+    }
+
+    private func showUnavailableSessionsRoute() {
+        // No request was made. Keep the normal connection label while the socket reconnects.
+        #if os(macOS)
+        projectingSessionsRoute = roster != nil && roster?.isSignInRequired != true
+        defer { projectingSessionsRoute = false }
+        #endif
+        connection = .failed(roster != nil ? sessionsRouteError(.needsSignIn) : store.missingKey(for: bot))
     }
 
     private func sessionsRouteError(_ decision: BackendRouteDecision) -> HermesError {
@@ -2692,56 +2848,113 @@ final class BotWorkspace: Identifiable {
             .filter { !prefetched.contains($0.stableID) && conversations[$0.stableID]?.isEmpty != false }
         guard !recent.isEmpty else { return }
         prefetched.formUnion(recent.map(\.stableID))
-        let botID = bot.id.uuidString
         let gateway = bot.id
         let profile = backendProfile ?? "default"
-        Task(priority: .utility) { [weak self] in
+        // A chat may open or disappear even during the initial pause.
+        let requests = recent.map { session in
+            (session, TranscriptCache.Prefetch("\(gateway.uuidString)-\(session.stableID)", sessionID: session.id))
+        }
+        let requestAccess = sessionsAccess
+        let job = UUID()
+        prefetchTasks[job] = Task(priority: .utility) { [weak self] in
+            defer { self?.prefetchTasks[job] = nil }
             try? await Task.sleep(for: .seconds(2))
-            guard let self, !Task.isCancelled else { return }
-            for session in recent {
-                guard !Task.isCancelled else { return }
+
+            @MainActor func handleFailure(_ error: any Error) {
+                #if os(macOS)
+                guard !Task.isCancelled, let self, self.sessionsAccess == requestAccess else { return }
+                let failure = self.sessionsError(from: error)
+                // An individual chat can be forbidden even with a valid sign-in.
+                if case .server(403, _, _) = failure { return }
+                self.noteTranscriptRefusal(failure)
+                #endif
+            }
+            @MainActor func legacyTranscript(_ client: HermesClient, id: String) async -> SessionTranscript? {
+                do {
+                    return try await client.transcript(sessionID: id)
+                } catch HermesError.unauthorized {
+                    #if os(macOS)
+                    // The legacy client folds 401 and 403 together. Confirm with a keyed
+                    // gateway request before revoking every chat on this connection.
+                    guard !Task.isCancelled, self?.sessionsAccess == requestAccess else { return nil }
+                    do { _ = try await client.capabilities() }
+                    catch {
+                        guard !Task.isCancelled, let self, self.sessionsAccess == requestAccess else { return nil }
+                        self.noteTranscriptRefusal(self.sessionsError(from: error))
+                    }
+                    #endif
+                } catch {
+                    handleFailure(error)
+                }
+                return nil
+            }
+            for (session, request) in requests {
+                guard !Task.isCancelled, self?.sessionsAccess == requestAccess,
+                      let route = self?.route(.sessions) else { return }
+                guard request.isCurrent else { continue }
                 let transcript: SessionTranscript?
-                if let keyProfile = session.keyProfile, let roster = self.roster {
+                if let keyProfile = session.keyProfile, let roster = self?.roster {
                     // Another profile's chat reads over the dashboard, under its profile.
-                    transcript = try? await roster.boardClient.transcript(storedSessionID: session.id, profile: keyProfile)
+                    do {
+                        transcript = try await roster.boardClient.transcript(storedSessionID: session.id, profile: keyProfile)
+                    } catch {
+                        handleFailure(error)
+                        continue
+                    }
                 } else {
-                    switch self.route(.sessions) {
+                    switch route {
                     case .backend:
-                        guard let roster = self.roster else { continue }
+                        guard let roster = self?.roster else { continue }
                         do {
                             transcript = try await roster.transcript(
                                 storedSessionID: session.id,
                                 profile: profile,
                                 limit: SessionTranscript.firstPage
                             )
-                            self.recordBackendSuccess(for: .sessions)
+                            guard !Task.isCancelled, self?.sessionsAccess == requestAccess else { return }
+                            self?.recordBackendSuccess(for: .sessions)
                         } catch is CancellationError {
                             return
                         } catch {
-                            if case .legacy = self.recordBackendFailure(error, for: .sessions),
-                               self.hasLegacyAPIKey, let client = self.client {
-                                transcript = try? await client.transcript(sessionID: session.id)
-                            } else {
-                                transcript = nil
-                            }
+                            handleFailure(error)
+                            guard !Task.isCancelled, self?.sessionsAccess == requestAccess else { return }
+                            guard case .legacy = self?.recordBackendFailure(error, for: .sessions),
+                                  self?.hasLegacyAPIKey == true, let client = self?.client else { continue }
+                            transcript = await legacyTranscript(client, id: session.id)
                         }
                     case .legacy:
-                        transcript = try? await self.client?.transcript(sessionID: session.id)
+                        guard let client = self?.client else { continue }
+                        transcript = await legacyTranscript(client, id: session.id)
                     case .missing, .needsSignIn:
                         return
                     }
                 }
-                guard let transcript else { continue }
-                TranscriptCache.save("\(botID)-\(session.stableID)", gateway: gateway, sessionID: transcript.sessionID,
-                                     messages: transcript.messages, hasEarlier: transcript.hasEarlier)
+                guard let self, !Task.isCancelled, self.sessionsAccess == requestAccess else { return }
+                // A foreground read can confirm the kept rows without saving them again.
+                guard let transcript, self.sessionsByKey[session.stableID]?.id == session.id,
+                      self.conversations[session.stableID]?.isEmpty != false else { continue }
+                request.save(transcript, gateway: gateway)
             }
         }
     }
 
     func loadMoreSessions() async {
         guard hasMoreSessions, !isLoadingSessions else { return }
+        let requestAccess = sessionsAccess
         let generation = listPaging.generation
         let offset = listPaging.nextOffset
+        func loadLegacyPage(_ client: HermesClient) async {
+            do {
+                let page = try await client.sessions(limit: 50, offset: offset)
+                guard !Task.isCancelled, requestAccess == sessionsAccess else { return }
+                appendSessionsPage(page, pageSize: 50, generation: generation, offset: offset)
+            } catch {
+                #if os(macOS)
+                guard !Task.isCancelled, requestAccess == sessionsAccess else { return }
+                noteTranscriptRefusal(sessionsError(from: error))
+                #endif
+            }
+        }
         switch route(.sessions) {
         case .backend:
             guard let roster, let backend = Optional(roster.backendClient) else { return }
@@ -2758,15 +2971,24 @@ final class BotWorkspace: Identifiable {
                 } else {
                     page = try await backend.sessionPage(limit: 50, offset: offset, profile: backendProfile)
                 }
+                guard !Task.isCancelled, requestAccess == sessionsAccess else { return }
                 recordBackendSuccess(for: .sessions)
                 appendSessionsPage(page, pageSize: 50, generation: generation, offset: offset)
             } catch is CancellationError {
             } catch {
-                switch recordBackendFailure(error, for: .sessions) {
+                guard !Task.isCancelled, requestAccess == sessionsAccess else { return }
+                let decision = recordBackendFailure(error, for: .sessions)
+                #if os(macOS)
+                // A disconnected socket can project needsSignIn even for a 503. Only
+                // an actual authentication failure should reach the 401 branch below.
+                if BackendCapabilities.classifyProbe(from: error) != .unauthorized {
+                    noteTranscriptRefusal(sessionsError(from: error))
+                    guard requestAccess == sessionsAccess, decision != .needsSignIn else { return }
+                }
+                #endif
+                switch decision {
                 case .legacy where hasLegacyAPIKey:
-                    if let client, let page = try? await client.sessions(limit: 50, offset: offset) {
-                        appendSessionsPage(page, pageSize: 50, generation: generation, offset: offset)
-                    }
+                    if let client { await loadLegacyPage(client) }
                 case .missing:
                     connection = .failed(sessionsRouteError(.missing))
                 case .needsSignIn:
@@ -2779,13 +3001,11 @@ final class BotWorkspace: Identifiable {
             guard let client else { return }
             isLoadingSessions = true
             defer { isLoadingSessions = false }
-            if let page = try? await client.sessions(limit: 50, offset: offset) {
-                appendSessionsPage(page, pageSize: 50, generation: generation, offset: offset)
-            }
+            await loadLegacyPage(client)
         case .missing:
             connection = .failed(sessionsRouteError(.missing))
         case .needsSignIn:
-            connection = .failed(roster != nil ? sessionsRouteError(.needsSignIn) : store.missingKey(for: bot))
+            showUnavailableSessionsRoute()
         }
     }
 
@@ -3406,6 +3626,9 @@ final class BotWorkspace: Identifiable {
         conversations[session.stableID]?.cancelAll()
         conversations[session.stableID] = nil
         conversationAskedAt[session.stableID] = nil
+        #if os(macOS)
+        app?.invalidateWarmTranscript(workspaceID: id, conversationKey: session.stableID)
+        #endif
         TranscriptCache.remove("\(bot.id.uuidString)-\(session.stableID)")
         KeptTurns().set(KeptTurn(), for: "\(bot.id.uuidString)-\(session.stableID)")
         // What waited to go in it goes with it.
@@ -3773,6 +3996,7 @@ final class BotWorkspace: Identifiable {
     }
 
     func tearDown() {
+        sessionsAccess = UUID()
         stopKeepingConnected()
         appPluginsModel?.tearDown()
         networkRoute?.cancel()
@@ -3781,6 +4005,9 @@ final class BotWorkspace: Identifiable {
         for conversation in conversations.values {
             conversation.cancelAll()
         }
+        #if os(macOS)
+        TranscriptWarmStore.revoke(workspaceID: id)
+        #endif
         if let memoryWarningObserver { NotificationCenter.default.removeObserver(memoryWarningObserver) }
         memoryWarningObserver = nil
         memoryPressureSource?.cancel()

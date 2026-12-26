@@ -1,6 +1,122 @@
 #if os(macOS)
 import AppKit
+import Combine
 import SwiftUI
+
+/// A drag needn't scroll. Tell SwiftUI to release the bottom anchor before the next line arrives.
+@Observable final class TranscriptSelection: NSObject {
+    @ObservationIgnored private weak var scroll: NSScrollView?
+    @ObservationIgnored private weak var owner: NSTextView?
+    @ObservationIgnored private var focus: NSKeyValueObservation?
+    @ObservationIgnored private var followed: FollowedSelection?
+    @ObservationIgnored private var handTop: CGFloat?
+    @ObservationIgnored var cancelJump: (() -> Void)?
+    private var reading = false
+
+    /// Reinstalling observers on the same resident page doesn't create a new selection.
+    private struct FollowedSelection {
+        weak var window: NSWindow?
+        weak var scroll: NSScrollView?
+        weak var text: NSTextView?
+        let range: NSRange
+
+        func matches(_ view: NSTextView, in page: NSScrollView?, range current: NSRange) -> Bool {
+            text === view && scroll === page && window === view.window && range == current
+        }
+    }
+
+    var isHolding: Bool { heldText != nil }
+
+    var heldText: NSTextView? {
+        guard reading, let owner, activeText === owner, owner.selectedRange().length > 0 else { return nil }
+        return owner
+    }
+
+    private var activeText: NSTextView? {
+        guard let scroll, let window = scroll.window, let text = window.firstResponder as? NSTextView,
+              text.window === window, text.enclosingScrollView === scroll,
+              text.isSelectable, !text.isEditable, !text.isFieldEditor else { return nil }
+        return text
+    }
+
+    func watch(_ view: NSScrollView?) {
+        if view !== scroll {
+            handTop = nil
+            cancelJump = nil
+        }
+        focus = nil
+        scroll = view
+        focus = view?.window?.observe(\.firstResponder) { [weak self] _, _ in
+            MainActor.assumeIsolated { self?.focusChanged() }
+        }
+        focusChanged()
+    }
+
+    private func focusChanged() {
+        let center = NotificationCenter.default
+        center.removeObserver(self, name: NSTextView.didChangeSelectionNotification, object: owner)
+        owner = activeText
+        if let owner {
+            center.addObserver(self, selector: #selector(readSelection),
+                               name: NSTextView.didChangeSelectionNotification, object: owner)
+        }
+        readSelection()
+    }
+
+    @objc private func readSelection() {
+        let range = owner === activeText ? owner?.selectedRange() : nil
+        // Clearing this reply ends the exemption even if the next drag selects the
+        // same range. Merely focusing another reply with no selection doesn't.
+        if let followed, let owner, let range, range.length > 0 || followed.text === owner,
+           !followed.matches(owner, in: scroll, range: range) {
+            self.followed = nil
+        }
+        let selected = followed == nil && (range?.length ?? 0) > 0
+        if reading != selected { reading = selected }
+        if selected { cancelPendingJump() }
+    }
+
+    private func cancelPendingJump() {
+        guard let cancelJump else { return }
+        self.cancelJump = nil
+        cancelJump()
+    }
+
+    func jumpToEnd() {
+        // Only motion after this click can supersede it, even during momentum.
+        if handTop != nil, let clip = scroll?.contentView {
+            handTop = clip.constrainBoundsRect(clip.bounds).minY
+        }
+        guard let text = heldText else { return }
+        followed = FollowedSelection(window: text.window, scroll: scroll, text: text, range: text.selectedRange())
+        reading = false
+    }
+
+    /// A tick at the end might not move the clip. Check again during the same gesture
+    /// so reversing direction takes over before idle, even within the follow threshold.
+    func scrollPhaseChanged(to phase: ScrollPhase) {
+        if phase == .interacting || phase == .tracking || phase == .decelerating {
+            if handTop == nil, let clip = scroll?.contentView {
+                handTop = clip.constrainBoundsRect(clip.bounds).minY
+            }
+        } else if phase == .idle {
+            scrolledByHand()
+            handTop = nil
+        }
+    }
+
+    func scrolledByHand() {
+        guard followed != nil || cancelJump != nil, let handTop, let clip = scroll?.contentView else { return }
+        let top = clip.constrainBoundsRect(clip.bounds).minY
+        if top < handTop {
+            followed = nil
+            readSelection()
+            cancelPendingJump()
+        } else {
+            self.handTop = top
+        }
+    }
+}
 
 struct TranscriptPlacement {
     var keys: [String] = []
@@ -52,6 +168,7 @@ struct TranscriptCollection: NSViewRepresentable {
     let phase: (ScrollPhase) -> Void
     let changed: (TranscriptPlacement, CGFloat, CGSize) -> Void
     var onSelectionHold: (() -> Void)?
+    var isFrontPage = true
 
     func makeNSView(context: Context) -> TranscriptCollectionScroll {
         let scroll = TranscriptCollectionScroll(frame: .zero)
@@ -97,17 +214,24 @@ extension View {
     }
 }
 
+/// The mounted rows live in separate hosting trees. Publish the paused environment
+/// once on suspension without replacing their content or measurement callbacks.
+private final class TranscriptHostSuspension: ObservableObject {
+    @Published var environment: EnvironmentValues?
+}
+
 /// Supply the very same environment (including quote actions and disclosure storage) to each
 /// new hosting tree. Measure at the reading width, unconstrained by the previous item height.
 private struct TranscriptHostRoot: View {
     let content: AnyView
     let inherited: EnvironmentValues
+    @ObservedObject var suspension: TranscriptHostSuspension
     let width: CGFloat
     let resized: (CGSize) -> Void
 
     var body: some View {
         let row = content
-            .environment(\.self, inherited)
+            .environment(\.self, suspension.environment ?? inherited)
             .frame(width: width, alignment: .leading)
             .fixedSize(horizontal: false, vertical: true)
             .onGeometryChange(for: CGSize.self, of: { $0.size }, action: resized)
@@ -144,7 +268,8 @@ final class TranscriptCollectionScroll: NSScrollView {
     private var placement = TranscriptPlacement()
     private var viewport: CGSize = .zero
     private var rebuild = false
-    private var remeasure = false
+    private let suspension = TranscriptHostSuspension()
+    private var resizedHosts: Set<ID> = []
     private var queued = false
     private var adjusting = false
     private var pending: TranscriptCollection.Destination?
@@ -156,6 +281,14 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
     private var wheelEnd: Task<Void, Never>?
     private var idleRefreshUntil: ContinuousClock.Instant?
+    private var suspendedTop: CGFloat?
+    private var hostRevision: UInt = 0
+    var selection = TranscriptSelection()
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        selection.watch(input == nil ? nil : self)
+    }
 
     fileprivate func install() {
         drawsBackground = false
@@ -176,6 +309,10 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
 
     fileprivate func stop() {
+        selection.watch(nil)
+        queued = false
+        pending = nil
+        suspendedTop = nil
         cancelWheelMotion()
         NotificationCenter.default.removeObserver(self, name: NSView.boundsDidChangeNotification, object: contentView)
         NotificationCenter.default.removeObserver(self, name: NSScrollView.willStartLiveScrollNotification, object: self)
@@ -200,6 +337,28 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
 
     fileprivate func update(_ input: TranscriptCollection, environment: EnvironmentValues) {
+        if !input.isFrontPage {
+            // Keep the mounted rows, but ignore the hidden clip and any jumps from the old page.
+            if suspendedTop == nil {
+                selection.watch(nil)
+                suspendedTop = contentView.bounds.minY
+            }
+            cancelWheelMotion()
+            wheelEnd?.cancel()
+            wheelEnd = nil
+            pending = nil
+            deferredRow = nil
+            jump = nil
+            queued = false
+            self.input = nil
+            idleRefreshUntil = nil
+            stopRefresh()
+            order.removeAll()
+            distant.removeAll()
+            if suspension.environment == nil { suspension.environment = environment }
+            return
+        }
+        if self.input == nil { selection.watch(self) }
         self.input = input
         if let row = deferredRow {
             deferredRow = nil
@@ -217,6 +376,16 @@ final class TranscriptCollectionScroll: NSScrollView {
 
     func move(to destination: TranscriptCollection.Destination) {
         jump = nil
+        guard suspendedTop == nil || input != nil else { return }
+        // This container consumes pending destinations itself, outside ScrollPosition.
+        selection.cancelJump = nil
+        if case .bottom = destination {
+            selection.jumpToEnd()
+            selection.cancelJump = { [weak self] in
+                self?.pending = nil
+                self?.input?.onSelectionHold?()
+            }
+        }
         cancelWheelMotion()
         idleRefreshUntil = nil
         deferredRow = nil
@@ -305,6 +474,8 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
 
     @objc private func startScrolling() {
+        guard input != nil else { return }
+        suspendedTop = nil
         wheelEnd?.cancel()
         wheelEnd = nil
         idleRefreshUntil = nil
@@ -317,6 +488,8 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
 
     @objc private func endScrolling() {
+        guard input != nil else { return }
+        queued = false
         let endedWheel = wheelEnd != nil
         wheelEnd?.cancel()
         applyChanges()
@@ -333,8 +506,9 @@ final class TranscriptCollectionScroll: NSScrollView {
         guard !queued, input != nil else { return }
         queued = true
         DispatchQueue.main.async { [weak self] in
-            self?.queued = false
-            self?.applyChanges()
+            guard let self, self.queued else { return }
+            self.queued = false
+            self.applyChanges()
         }
     }
 
@@ -398,6 +572,8 @@ final class TranscriptCollectionScroll: NSScrollView {
     }
 
     private func updateHosts(_ entries: [TranscriptCollection.Entry], width: CGFloat) {
+        hostRevision &+= 1
+        if suspension.environment != nil { suspension.environment = nil }
         let keep = Set(entries.map(\.id))
         for (id, host) in hosts where !keep.contains(id) { host.removeFromSuperview() }
         hosts = hosts.filter { keep.contains($0.key) }
@@ -411,11 +587,19 @@ final class TranscriptCollectionScroll: NSScrollView {
             && !NSWorkspace.shared.isVoiceOverEnabled && viewport == readableSize
         for entry in entries {
             let id = entry.id
-            let root = TranscriptHostRoot(content: entry.content, inherited: inherited, width: width) { [weak self] size in
-                guard let self, let host = self.hosts[id], host.rootView.width == size.width,
+            let root = TranscriptHostRoot(
+                content: entry.content, inherited: inherited, suspension: suspension, width: width
+            ) { [weak self, hostRevision] size in
+                // An older root can report after a replacement with the same ID and width.
+                guard let self, self.hostRevision == hostRevision, let host = self.hosts[id], host.rootView.width == size.width,
                       size.height.isFinite, size.height >= 0, self.heights[id] != size.height else { return }
+                if self.suspendedTop != nil {
+                    // Measure this row against the current content when the page returns.
+                    self.heights[id] = nil
+                    return
+                }
                 self.heights[id] = size.height
-                self.remeasure = true
+                self.resizedHosts.insert(id)
                 self.schedule()
             }
             let host: Host
@@ -459,14 +643,6 @@ final class TranscriptCollectionScroll: NSScrollView {
         if !ids.contains(.tail) { hosts[.tail]?.removeFromSuperview() }
     }
 
-    // A native text drag can finish without entering a live scroll phase. Only the active
-    // selection in this transcript should keep a growing reply from moving the reader.
-    private var hasReadingSelection: Bool {
-        guard let text = window?.firstResponder as? NSTextView,
-              !text.isEditable, text.isDescendant(of: page) else { return false }
-        return text.selectedRange().length > 0
-    }
-
     private func setTop(_ top: CGFloat) {
         contentView.scroll(to: NSPoint(x: 0, y: top))
         reflectScrolledClipView(contentView)
@@ -486,7 +662,7 @@ final class TranscriptCollectionScroll: NSScrollView {
             var previous = 0.0
             while !Task.isCancelled, let self, self.input != nil {
                 // A queued layout can still change the destination on the last frame.
-                if self.rebuild || self.remeasure || self.readableSize != self.viewport { self.applyChanges() }
+                if self.rebuild || !self.resizedHosts.isEmpty || self.readableSize != self.viewport { self.applyChanges() }
                 guard !Task.isCancelled, let target = self.rowTop(key, anchor: anchor) else { return }
                 let t = min(1, (CACurrentMediaTime() - start) / 0.35)
                 let progress = t * t * (3 - 2 * t)
@@ -511,15 +687,28 @@ final class TranscriptCollectionScroll: NSScrollView {
         adjusting = true
         defer { adjusting = false }
         let old = placement
-        let top = contentView.bounds.minY
+        let resuming = suspendedTop != nil
+        let top = suspendedTop ?? contentView.bounds.minY
+        suspendedTop = nil
+        if case .bottom = pending {
+            selection.scrolledByHand()
+            selection.cancelJump = nil
+            if selection.isHolding {
+                pending = nil
+                input.onSelectionHold?()
+            }
+        }
         var target: CGFloat?
-        if rebuild || remeasure || size != viewport {
+        if rebuild || !resizedHosts.isEmpty || size != viewport {
             let width = min(size.width - 40, input.column)
             if rebuild || size.width != viewport.width {
                 rebuild = false
+                // A size can arrive between queuing a new root and installing it.
+                // Remeasure only those unplaced changes against their replacements.
+                for id in resizedHosts { heights[id] = nil }
                 updateHosts(input.entries, width: width)
             }
-            remeasure = false
+            resizedHosts.removeAll(keepingCapacity: true)
             var next = TranscriptPlacement()
             var nextIDs: [ID] = []
             var frames: [CGRect] = []
@@ -539,10 +728,10 @@ final class TranscriptCollectionScroll: NSScrollView {
             }
             next.height = ceil(y + input.runway + input.bottomPadding)
             let contentSize = CGSize(width: size.width, height: max(next.height, size.height))
-            if nextIDs != ids || frames != placedFrames || placedSize != contentSize || size != viewport {
+            if resuming || nextIDs != ids || frames != placedFrames || placedSize != contentSize || size != viewport {
                 if let jump, next.frames[jump.key] == nil { self.jump = nil }
                 let follows = jump == nil && input.following()
-                let holding = follows && pending == nil && hasReadingSelection
+                let holding = follows && pending == nil && selection.isHolding
                 target = next.offset(from: old, top: top, viewport: size.height, following: follows && !holding)
                 if holding, let target, next.height - size.height > target + 0.5 {
                     input.onSelectionHold?()
@@ -584,6 +773,10 @@ final class TranscriptCollectionScroll: NSScrollView {
         refreshNearClip()
         paceRefresh()
         input.changed(placement, contentView.bounds.minY, size)
+        if resuming, interacting {
+            interacting = false
+            input.phase(.idle)
+        }
     }
 }
 #endif

@@ -1396,6 +1396,8 @@ final class ConversationModel: Identifiable {
     /// in place; as new rows they were laid out from scratch, which on long chats with heavy
     /// replies showed blank frames before the content came back.
     @ObservationIgnored private var rowAliases: [String: String] = [:]
+    // Aliases are append-only. Recheck cached row indexes after a stored handoff.
+    var rowAliasVersion: Int { rowAliases.count }
     /// A turn whose stored rows weren't written yet when it ended: what was on screen, kept in its
     /// stored rows' place (`TurnPlacement`) until a later load brings them whole, then handing its
     /// identities over.

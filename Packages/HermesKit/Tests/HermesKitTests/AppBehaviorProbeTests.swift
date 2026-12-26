@@ -1167,11 +1167,17 @@ struct AppBehaviorProbeTests {
                 case failed(String)
             }
             var isConnected = false
+            var isPaused = false
         }
         struct BusySignal { mutating func reset() {} }
         enum LaunchTrace { static func mark(_ title: String) {} }
 
         final class WorkspaceProbe {
+            enum TranscriptSocketState { case disconnected, online, interrupted }
+            struct Refusal { var sawDisconnect = false }
+            var transcriptSocket = TranscriptSocketState.disconnected
+            var transcriptRefusal: Refusal?
+            var hasBackendSession: Bool { roster?.isConnected == true }
             struct History { func clear() {} }
             let promptHistory = History()
             enum Connection: Equatable {
@@ -1551,7 +1557,9 @@ struct AppBehaviorProbeTests {
             init(wrappedValue: T) { self.wrappedValue = wrappedValue }
         }
         @MainActor struct Transcript {
-            final class TranscriptCollectionScroll {}
+            struct TranscriptWarmRestore {}
+            enum TranscriptCollection { enum Destination {} }
+            final class TranscriptCollectionScroll { func move(to destination: TranscriptCollection.Destination) {} }
             \#(try AppProbe.declaration(in: AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/Transcript.swift"),
                                         signature: "public struct TranscriptDisclosureFollow"))
             \#(try AppProbe.declaration(in: source, signature: "final class EdgeTracker"))
@@ -2037,6 +2045,7 @@ struct AppBehaviorProbeTests {
             var currentConversation: ConversationModel?
 
             func gatewayAnswers() async -> Bool { false }
+            func transcriptSocketInstalled() {}
             func refreshSessions() async {}
             func connect(quietly: Bool) async {}
         }
@@ -4453,6 +4462,15 @@ struct AppBehaviorProbeTests {
             var isPrepending = false
             var isFillDue = false
             var landedOn: TranscriptItem? = nil
+            struct Restore { let isFollowing: Bool }
+            struct Edge {
+                var searchID: UUID?, warmRestored: Restore?
+                var skippedWarmFill = false
+            }
+            var edge = Edge()
+            var isFollowing = true, isCurrentWarmSession = true
+            func pageCheck() -> @MainActor () -> Bool { { !Task.isCancelled } }
+            \#(try AppProbe.declaration(in: transcriptView, signature: "private func rowScrollCheck()"))
 
             init(_ conversation: ConversationStub) { self.conversation = conversation }
             func land(on target: TranscriptItem) async { landedOn = target }
@@ -4617,6 +4635,25 @@ struct AppBehaviorProbeTests {
                 precondition(networkCompleted, "R4 Finding 5 cancel: cancelling search killed the underlying network fetch!")
             }
 
+            // A skipped warm fill must not bypass a real prepend or a cold opening.
+            for restored in [false, true] {
+                let conv = ConversationStub()
+                conv.items = [TranscriptItem(id: "cached", text: "match")]
+                conv.searchFocus = SearchFocus(needle: "match")
+                let view = ViewProbe(conv)
+                view.pageDue = false
+                if restored {
+                    view.edge.warmRestored = .init(isFollowing: false)
+                    view.isFollowing = false
+                    view.isPrepending = true
+                }
+                let search = Task { @MainActor in await view.invokeLandOnSearchMatch() }
+                try? await Task.sleep(for: .milliseconds(80))
+                precondition(view.landedOn == nil)
+                if restored { view.isPrepending = false } else { view.pageDue = true }
+                await search.value
+                precondition(view.landedOn?.id == "cached" && conv.fetchCalls == 0)
+            }
             print("r3-2 search focus probe passed")
             exit(0)
         }

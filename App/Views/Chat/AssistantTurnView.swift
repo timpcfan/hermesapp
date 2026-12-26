@@ -961,6 +961,9 @@ final class DisclosureState {
     /// one dictionary for every fold, opening one redrew every reply in the chat, inside the
     /// tap's animation.
     @ObservationIgnored private var folds: [String: Fold] = [:]
+    /// Monotonic counter bumped on user fold toggles so warm-switch caches detect layout shifts
+    /// without observing individual folds.
+    @ObservationIgnored private(set) var revision: UInt64 = 0
 
     @MainActor @Observable
     final class Fold {
@@ -980,11 +983,19 @@ final class DisclosureState {
     /// The person's choice for a turn, if they made one.
     func turn(_ key: String) -> Bool? { fold(key).turn }
 
-    func setTurn(_ key: String, open isOpen: Bool) { fold(key).turn = isOpen }
+    func setTurn(_ key: String, open isOpen: Bool) {
+        let entry = fold(key)
+        guard entry.turn != isOpen else { return }
+        entry.turn = isOpen
+        revision &+= 1
+    }
 
     func isOpen(_ key: String) -> Bool { fold(key).isOpen }
 
-    func toggle(_ key: String) { fold(key).isOpen.toggle() }
+    func toggle(_ key: String) {
+        fold(key).isOpen.toggle()
+        revision &+= 1
+    }
 }
 
 /// A chevron that turns rather than swaps: right when closed, down when open.

@@ -1045,8 +1045,39 @@ final class UnreadStore {
         }
     }
 
+    /// Whether `key` can warm-open synchronously without needing a New Messages divider or
+    /// waiting for initial gateway read marks. Never consumes `openings[key]`.
+    func canWarmOpenWithoutUnread(_ key: String, in rows: [TranscriptItem]) -> Bool {
+        if let noted = openings[key] {
+            return NewMessagesMarker.find(in: rows, since: noted.since, seenThrough: noted.seenThrough) == nil
+        }
+        if key.hasPrefix("bot:") {
+            let name = String(key.dropFirst(4))
+            guard let roster = workspace?.roster, roster.unread.contains(name), !roster.markedUnread.contains(name) else {
+                return true
+            }
+            return NewMessagesMarker.find(in: rows, since: roster.readPoint(name), seenThrough: cache.seen[key]) == nil
+        }
+        guard let workspace else { return false }
+        if (workspace.bot.backend != nil && !hasGatewayMarks) || workspace.sessions.isEmpty {
+            return false
+        }
+        guard let session = workspace.session(forKey: key), let mark = readMark(for: key) else { return true }
+        switch mark {
+        case .readUntil(let read) where mark.isUnread(lastActive: session.lastActive):
+            return NewMessagesMarker.find(in: rows, since: read, seenThrough: cache.seen[key]) == nil
+        case .markedUnread where cache.seen[key] != nil:
+            return NewMessagesMarker.find(in: rows, since: nil, seenThrough: cache.seen[key]) == nil
+        default:
+            return true
+        }
+    }
+
     /// The opening noted for a chat, once: the transcript places its New Messages line by it.
-    func takeOpening(_ key: String) -> Opening? {
+    func takeOpening(_ key: String, rechecking: Bool = false) -> Opening? {
+        // Another window may have consumed the note. A resident page already has
+        // rows, so check the current marks synchronously before reporting visibility.
+        if rechecking, openings[key] == nil { noteOpening(key) }
         defer { openings[key] = nil }
         return openings[key]
     }

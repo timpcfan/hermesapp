@@ -33,6 +33,9 @@ struct ChatScreen: View {
     #if os(macOS)
     @State private var titleBarHeight: CGFloat = 52
     @State private var isScrolledUnderTitleBar = false
+    /// Reading column width inside the chat pane (capped at `Theme.readableWidth + 40`),
+    /// so warm-switch lookup detects window/inspector resizes before frame 1.
+    @State private var transcriptColumnWidth: CGFloat = 0
     #endif
     @State private var composerHeight: CGFloat = 0
     @State private var chipsHeight: CGFloat = 0
@@ -215,10 +218,16 @@ struct ChatScreen: View {
         ZStack {
             Theme.canvas.ignoresSafeArea()
             CeilingMarker(ceiling: $ceiling)
-            // The screen stays as chats change (switching is a data change, not a rebuild of
-            // the toolbar and composer); the chat's own content starts fresh for each one.
-            content
-                .id(ObjectIdentifier(conversation))
+            // The input, toolbar and sheets always belong to the selected chat.
+            #if os(macOS)
+            if let router {
+                residentContent(router).id(workspace.id)
+            } else {
+                content(for: conversation).id(ObjectIdentifier(conversation))
+            }
+            #else
+            content(for: conversation).id(ObjectIdentifier(conversation))
+            #endif
             #if os(macOS)
             // The Mac's title bar is a solid 52 pt canvas bar aligned with the sidebar's top title
             // row, with a hairline that fades in once content scrolls beneath it (`docs/chat.md` §4).
@@ -228,6 +237,9 @@ struct ChatScreen: View {
             #endif
         }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0; refitLift() }
+        #if os(macOS)
+        .onGeometryChange(for: CGFloat.self) { min($0.size.width, Theme.readableWidth + 40) } action: { transcriptColumnWidth = $0 }
+        #endif
         // The collapsed buttons float over the chat, not in a bar: a `safeAreaBar` draws its own
         // glass across the whole bottom edge, which hid the messages it was supposed to uncover.
         .overlay(alignment: .bottom) {
@@ -408,7 +420,17 @@ struct ChatScreen: View {
             collapsedUnreadCount = 0
             chipsHeight = 0
             #if os(macOS)
-            isScrolledUnderTitleBar = false
+            if let restored = TranscriptView.warmRestore(
+                for: conversation,
+                workspace: workspace,
+                warmStore: router?.transcriptWarmStore,
+                windowID: router?.windowID,
+                columnWidth: transcriptColumnWidth
+            ) {
+                isScrolledUnderTitleBar = restored.isScrolledPastTop
+            } else {
+                isScrolledUnderTitleBar = false
+            }
             #endif
         }
         .onChange(of: isComposerInteracting) { _, active in
@@ -658,8 +680,90 @@ struct ChatScreen: View {
 
     // MARK: Content
 
+    #if os(macOS)
+    private func residentContent(_ router: WindowRouter) -> some View {
+        let deck = router.transcriptWarmStore.pages
+        let models = deck.visible(conversation, workspace: workspace.id)
+        let selected = conversation.id
+        return ZStack {
+            ForEach(models, id: \.id) { model in
+                let active = model === conversation
+                ResidentPage(screen: self, model: model, active: active)
+                    .equatable()
+                    .environment(\.inspectorModel, model.inspector)
+                    .transformEnvironment(\.pausesDecorativeMotion) { $0 = $0 || !active }
+                    .opacity(active ? 1 : 0)
+                    .allowsHitTesting(active)
+                    .accessibilityHidden(!active)
+                    .disabled(!active)
+                    .transaction { if !active { $0.disablesAnimations = true } }
+            }
+        }
+        .onChange(of: selected, initial: true) {
+            deck.select(conversation, workspace: workspace.id, window: router.windowID)
+        }
+        .onChange(of: models.map(\.id)) { deck.discardInvalid() }
+        .onDisappear { deck.clear(workspace: workspace.id) }
+    }
+
+    /// Keep the mounted subtree while the front chat changes. A parked page must neither
+    /// observe the front chat's Listen context nor keep that chat alive after eviction.
+    private struct ResidentPage: View, Equatable {
+        let screen: ChatScreen
+        let owner: ObjectIdentifier
+        /// Only parked inputs compare equal across updates. The ForEach owns view identity.
+        let frontUpdate: UUID?
+
+        init(screen: ChatScreen, model: ConversationModel, active: Bool) {
+            var page = screen
+            if !active { page.conversation = model }
+            self.screen = page
+            self.owner = ObjectIdentifier(model)
+            self.frontUpdate = active ? UUID() : nil
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.owner == rhs.owner && lhs.frontUpdate == rhs.frontUpdate
+        }
+
+        var body: some View {
+            screen.content(for: screen.conversation, isFrontPage: frontUpdate != nil)
+        }
+    }
+
+    /// Keep the last check with this mounted page. A connection change while parked is
+    /// picked up on return, without checking again on every switch.
+    private struct VoiceCheck: ViewModifier {
+        let workspace: BotWorkspace
+        let profile: String?
+        let isFrontPage: Bool
+
+        private struct Request: Equatable {
+            let workspace: UUID
+            let profile: String?
+            let connected: Bool?
+        }
+        private let checked = State<Request?>()
+
+        func body(content: Content) -> some View {
+            let request = Request(workspace: workspace.id, profile: profile, connected: workspace.roster?.isConnected)
+            content
+                .onChange(of: request) {
+                    // A disconnect and reconnect can end on the same value.
+                    if !isFrontPage { checked.wrappedValue = nil }
+                }
+                .task(id: isFrontPage ? request : nil) {
+                    guard isFrontPage, !Task.isCancelled, checked.wrappedValue != request,
+                          request.connected == workspace.roster?.isConnected else { return }
+                    checked.wrappedValue = request
+                    await VoiceSetup.of(workspace).checkIfStale(profile: request.profile)
+                }
+        }
+    }
+    #endif
+
     @ViewBuilder
-    private var content: some View {
+    private func content(for conversation: ConversationModel, isFrontPage: Bool = true) -> some View {
         switch conversation.loadState {
         case .idle where conversation.isEmpty && !conversation.isKnownEmpty,
              .loading where conversation.isEmpty:
@@ -710,10 +814,18 @@ struct ChatScreen: View {
                         onReachedBottom: { collapseExpansion.reachedBottom() }
                     )
                     #else
+                    let activeConversationID = conversation.id
                     TranscriptView(
                         conversation: conversation,
                         workspace: workspace,
-                        onTopScrolledChange: { isScrolledUnderTitleBar = $0 }
+                        onTopScrolledChange: { scrolled in
+                            guard workspace.currentConversation.id == activeConversationID else { return }
+                            isScrolledUnderTitleBar = scrolled
+                        },
+                        warmStore: router?.transcriptWarmStore,
+                        windowID: router?.windowID,
+                        initialColumnWidth: transcriptColumnWidth,
+                        isFrontPage: isFrontPage
                     )
                     #endif
                 }
@@ -722,9 +834,13 @@ struct ChatScreen: View {
                 .environment(\.clipBackend, conversation.audioBackend?.client)
                 .environment(\.clipGateway, Optional(workspace.id))
                 .environment(\.listenContext, listenContext)
+                #if os(macOS)
+                .modifier(VoiceCheck(workspace: workspace, profile: conversation.botName, isFrontPage: isFrontPage))
+                #else
                 .task(id: workspace.roster?.isConnected) {
                     await VoiceSetup.of(workspace).checkIfStale(profile: conversation.botName)
                 }
+                #endif
             }
         }
     }

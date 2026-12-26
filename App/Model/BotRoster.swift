@@ -591,6 +591,9 @@ final class BotRoster {
                 Task { await previous.close() }
             }
             self.socket = socket
+            #if os(macOS)
+            workspace?.transcriptSocketInstalled()
+            #endif
             promptHistoryEpoch &+= 1
             // Quiet for minutes while the gateway on the same machine answers: the dashboard is
             // frozen, not gone. A new socket would wait on the same loop, so this one is kept, and
@@ -854,6 +857,10 @@ final class BotRoster {
     /// The access gateway wants a sign-in: no retry until it's done, and no Bot chat says it's
     /// reconnecting meanwhile (`docs/connecting-and-voice.md` §11.10).
     private func waitForAccess(_ refusal: HermesError) {
+        #if os(macOS)
+        // Keep the typed refusal before projecting it into an offline message.
+        workspace?.noteTranscriptRefusal(refusal)
+        #endif
         state = .failed(Self.describe(refusal))
         for conversation in allConversations {
             conversation.botChatWaitsForSignIn()
