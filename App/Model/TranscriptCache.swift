@@ -77,7 +77,13 @@ nonisolated enum TranscriptCache {
     /// the sealed widget cache of `gateway`, and the rows keep only a pointer to it
     /// (`docs/widgets.md` §8).
     @MainActor static func save(_ key: String, gateway: UUID, sessionID: String, messages: [SessionMessage], hasEarlier: Bool) {
-        guard let url = file(key), !messages.isEmpty else { return }
+        guard !messages.isEmpty else {
+            // Only a complete empty transcript invalidates the matching offline copy and
+            // outstanding prefetch. A Bot's key may already belong to its next session.
+            if !hasEarlier, !sessionID.isEmpty { remove(key, sessionID: sessionID) }
+            return
+        }
+        guard let url = file(key) else { return }
         prefetches[key] = nil
         let kept = messages.suffix(maxRows)
         writes.async {

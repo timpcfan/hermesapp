@@ -152,6 +152,42 @@ final class Workspace {
             if !ok { failures += 1 }
             print(ok ? "PASS" : "FAIL", label, "blocked", w.transcriptRefusal != nil, "checks", w.transport.checks)
         }
+        // Begin with an actual offline snapshot. Reopen through the write queue after both
+        // completions so a late prefetch cannot quietly resurrect a cleared conversation.
+        for label in ["empty-foreground", "empty-prefetch", "partial-empty", "other-session", "other-pending", "newer-prefetch"] {
+            let gateway = UUID(), key = "\(gateway.uuidString)-test"
+            let initial = label == "other-session" ? "B" : "A"
+            TranscriptCache.save(key, gateway: gateway, sessionID: initial, messages: ["kept"], hasEarlier: false)
+            let disk = await TranscriptCache.load(key)
+            precondition(disk?.messages == ["kept"])
+            let old = TranscriptCache.Prefetch(key, sessionID: "A")
+            switch label {
+            case "empty-prefetch", "other-session":
+                old.save(SessionTranscript(sessionID: "A", messages: []), gateway: gateway)
+            case "other-pending":
+                let other = TranscriptCache.Prefetch(key, sessionID: "B")
+                TranscriptCache.save(key, gateway: gateway, sessionID: "A", messages: [], hasEarlier: false)
+                other.save(SessionTranscript(sessionID: "B", messages: ["later"]), gateway: gateway)
+            case "partial-empty":
+                TranscriptCache.save(key, gateway: gateway, sessionID: "A", messages: [], hasEarlier: true)
+            case "newer-prefetch":
+                let newer = TranscriptCache.Prefetch(key, sessionID: "A")
+                newer.save(SessionTranscript(sessionID: "A", messages: ["newer"]), gateway: gateway)
+                old.save(SessionTranscript(sessionID: "A", messages: ["old"]), gateway: gateway)
+            default:
+                TranscriptCache.save(key, gateway: gateway, sessionID: "A", messages: [], hasEarlier: false)
+                old.save(SessionTranscript(sessionID: "A", messages: ["old"]), gateway: gateway)
+            }
+            let reopened = await TranscriptCache.load(key)
+            let ok: Bool = switch label {
+            case "partial-empty", "other-session": reopened?.sessionID == initial && reopened?.messages == ["kept"]
+            case "other-pending": reopened?.sessionID == "B" && reopened?.messages == ["later"]
+            case "newer-prefetch": reopened?.messages == ["newer"]
+            default: reopened == nil
+            }
+            if !ok { failures += 1 }
+            print(ok ? "PASS" : "FAIL", label, reopened?.messages ?? [])
+        }
         print("prefetch failures", failures)
         if failures != 0 { exit(1) }
     }
