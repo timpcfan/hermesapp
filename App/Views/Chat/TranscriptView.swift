@@ -1775,11 +1775,120 @@ struct TranscriptView: View {
         #endif
     }
 
+    #if os(macOS)
+    /// Only database-backed row IDs (`m123`, `tm123`, and their `-p` compaction prefixes)
+    /// keep the same identity across earlier-page prepends. Positional (`i*`/`ti*`) and
+    /// local (`local-*`) IDs shift or only exist in the current window.
+    private static func isStableQuoteRowID(_ rowID: String) -> Bool {
+        var key = Substring(rowID)
+        if key.hasSuffix("-p") { key = key.dropLast(2) }
+        if key.hasPrefix("t") { key = key.dropFirst() }
+        guard key.hasPrefix("m") else { return false }
+        let digits = key.dropFirst()
+        guard let id = Int(digits), id > 0, digits == "\(id)" else { return false }
+        return true
+    }
+
+    private func jumpToQuote(_ rowID: String) {
+        guard pageIsVisible else { return }
+        if let item = conversation.rows.first(where: { $0.id == rowID }) {
+            requestLanding(on: item)
+            return
+        }
+        guard Self.isStableQuoteRowID(rowID) else { return }
+        cancelRowScroll()
+        let visit = rowScrollCheck()
+        let hadSession = isCurrentWarmSession
+        let warmKeyAtTap = warmKey
+        let warmGenerationAtTap = edge.warmGeneration
+        let accessAtTap = workspace.transcriptAccessGeneration
+        let chatAtTap = conversation.inboxKey
+        let stableAtTap = conversation.stableKey
+        let conversationID = conversation.id
+        final class SessionPin {
+            var id: String?
+            init(_ id: String?) { self.id = id }
+        }
+        let pinnedSession = SessionPin(conversation.sessionID)
+        let current: @MainActor () -> Bool = {
+            guard visit(),
+                  warmKey == warmKeyAtTap,
+                  edge.warmGeneration == warmGenerationAtTap,
+                  workspace.transcriptAccessGeneration == accessAtTap,
+                  conversation.id == conversationID,
+                  conversation.inboxKey == chatAtTap,
+                  conversation.stableKey == stableAtTap else { return false }
+            if let expected = pinnedSession.id {
+                guard conversation.sessionID == expected else { return false }
+            } else if let resolved = conversation.sessionID {
+                pinnedSession.id = resolved
+            }
+            if hadSession { return isCurrentWarmSession }
+            return warmStore?.pages.isClosed == false && !TranscriptRefusal.blocks(workspace.id)
+                && workspace.loadedConversation(id: conversation.id) === conversation
+        }
+        guard current() else { return }
+        guard conversation.hasEarlierMessages || conversation.isFetchingTranscript || conversation.isLoadingEarlier else { return }
+        edge.rowScroll = Task {
+            await landOnQuotedRow(rowID, whileCurrent: current)
+        }
+    }
+
+    private func landOnQuotedRow(_ rowID: String, whileCurrent current: @escaping @MainActor () -> Bool) async {
+        guard current() else { return }
+        var target = conversation.rows.first(where: { $0.id == rowID })
+        var fetchHops = 0
+        while target == nil, conversation.isFetchingTranscript, fetchHops < 4, current() {
+            await conversation.waitForCurrentFetch()
+            fetchHops += 1
+            guard current() else { return }
+            target = conversation.rows.first(where: { $0.id == rowID })
+        }
+        var pages = 0
+        var readinessWaits = 0
+        while target == nil, pages < 5, current() {
+            if conversation.isFetchingTranscript {
+                guard fetchHops < 4 else { break }
+                await conversation.waitForCurrentFetch()
+                fetchHops += 1
+                guard current() else { return }
+                target = conversation.rows.first(where: { $0.id == rowID })
+                continue
+            }
+            if conversation.isLoadingEarlier {
+                guard readinessWaits < 300 else { break }
+                readinessWaits += 1
+                guard (try? await Task.sleep(for: .milliseconds(20))) != nil, current() else { return }
+                target = conversation.rows.first(where: { $0.id == rowID })
+                continue
+            }
+            guard conversation.hasEarlierMessages else { break }
+            if conversation.sessionID == nil {
+                guard readinessWaits < 300 else { break }
+                readinessWaits += 1
+                guard (try? await Task.sleep(for: .milliseconds(20))) != nil, current() else { return }
+                target = conversation.rows.first(where: { $0.id == rowID })
+                continue
+            }
+            let progressed = await conversation.loadEarlier()
+            pages += 1
+            guard current() else { return }
+            target = conversation.rows.first(where: { $0.id == rowID })
+            if !progressed { break }
+        }
+        guard current(), let target else { return }
+        await land(on: target, whileCurrent: {
+            current() && conversation.rows.contains(where: { $0.id == rowID })
+        })
+    }
+    #endif
+
     /// Brings a row into the window, scrolls it to the middle and flashes it once. A passage just
     /// quoted, or a row already on screen, only flashes.
-    private func land(on target: TranscriptItem, scrolls: Bool = true) async {
+    private func land(on target: TranscriptItem, scrolls: Bool = true, whileCurrent: (@MainActor () -> Bool)? = nil) async {
         #if os(macOS)
-        let current = rowScrollCheck()
+        let base = rowScrollCheck()
+        let current: @MainActor () -> Bool = { base() && (whileCurrent?() ?? true) }
         #else
         let current = pageCheck()
         #endif
@@ -3372,8 +3481,12 @@ extension TranscriptView {
             }, select: { author, text in
                 selectingText = SelectTextChoice(author: author, text: text)
             }, jump: { rowID in
+                #if os(macOS)
+                jumpToQuote(rowID)
+                #else
                 guard let item = conversation.rows.first(where: { $0.id == rowID }) else { return }
                 requestLanding(on: item)
+                #endif
             }, assistantName: botTitle ?? "Hermes", chat: conversation.inboxKey))
             #if os(macOS)
             .environment(\.selectedReplyWords, conversation.selectedWords)

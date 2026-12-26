@@ -211,6 +211,8 @@ struct TranscriptPageSleepTests {
         let source = try String(contentsOf: Self.chat.appending(path: "TranscriptView.swift"), encoding: .utf8)
         let renderer = try String(contentsOf: Self.chat.appending(path: "TranscriptCollection.swift"), encoding: .utf8)
         let root = Self.chat.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let quoteJumpStart = try #require(source.range(of: "}, jump: { rowID in\n")).upperBound
+        let quoteJumpEnd = try #require(source[quoteJumpStart...].range(of: "\n            }, assistantName:")).lowerBound
         let counter = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Inbox/UnreadCounter.swift"), encoding: .utf8)
         let collapse = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Transcript/ComposerCollapse.swift"), encoding: .utf8)
         let folding = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Voice/CallFolding.swift"), encoding: .utf8)
@@ -249,7 +251,7 @@ struct TranscriptPageSleepTests {
             \#(try declaration("public struct Folds:", in: folding))
             static func folds(_ items: [TranscriptItem], spans: [Span]) -> Folds {
                 guard let call = spans.first?.id else { return Folds() }
-                let keys = items.map(\.id).filter { ["hidden", "last"].contains($0) }
+                let keys = items.map(\.id).filter { ["hidden", "last", "tm23"].contains($0) }
                 return Folds(rows: Dictionary(uniqueKeysWithValues: keys.map { ($0, call) }),
                              cardAfter: keys.last.map { [$0: call] } ?? [:])
             }
@@ -299,11 +301,18 @@ struct TranscriptPageSleepTests {
             var hasEarlierMessages = false, loads = 0
             var moves: [String] = [], visible: [String] = []
             var firstLoad: CheckedContinuation<Void, Never>?
-            let isLoadingEarlier = false, isFetchingTranscript = false
-            let sessionID: String? = "fixture"
-            func waitForCurrentFetch() async {}
+            var isLoadingEarlier = false, isFetchingTranscript = false
+            var sessionID: String? = "fixture"
+            var fetchWaits = 0
+            var onWaitForFetch: (() async -> Void)?
+            var onLoadEarlier: (() async -> Bool)?
+            func waitForCurrentFetch() async {
+                fetchWaits += 1
+                if let onWaitForFetch { await onWaitForFetch() }
+            }
             func loadEarlier() async -> Bool {
                 loads += 1
+                if let onLoadEarlier { return await onLoadEarlier() }
                 if loads == 1 { await withCheckedContinuation { firstLoad = $0 } }
                 return true
             }
@@ -372,6 +381,9 @@ struct TranscriptPageSleepTests {
             \#(try declaration("private func cancelRowScroll("))
             \#(try declaration("private func rowScrollCheck()"))
             \#(try declaration("private func requestLanding("))
+            \#(try declaration("private static func isStableQuoteRowID("))
+            \#(try declaration("private func jumpToQuote("))
+            \#(try declaration("private func landOnQuotedRow("))
             \#(try declaration("private func scrollPhaseChanged("))
             \#(try declaration("private func land(on target:"))
             \#(try declaration("fileprivate func reveal("))
@@ -489,6 +501,275 @@ struct TranscriptPageSleepTests {
             func hide() { stopPageTasks() }
             func show() { edge.warmGeneration += 1; edge.isDisappeared = false }
             var wantsFocus: Bool { voiceOverStillOnLoading }
+            func tapQuote(_ rowID: String) {
+                \#(source[quoteJumpStart..<quoteJumpEnd])
+            }
+            func runQuoteJumps() async {
+                func make(_ ids: [String], hasEarlier: Bool = true) -> Screen {
+                    let s = Screen()
+                    s.conversation.rows = ids.map(TranscriptItem.init(id:))
+                    s.conversation.hasEarlierMessages = hasEarlier
+                    s.edge.opened = true
+                    s.pageDue = true
+                    return s
+                }
+                func waitForMove(_ s: Screen, count: Int = 1) async {
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.moves.count < count, .now < deadline {
+                        try? await Task.sleep(for: .milliseconds(10))
+                    }
+                }
+                // Already-loaded control (m501 and positional i0).
+                do {
+                    let s = make(["m500", "m501"])
+                    s.tapQuote("m501")
+                    await waitForMove(s)
+                    print("probe quote loaded", s.conversation.loads, s.conversation.moves, s.isFollowing)
+                    s.cancelRowScroll()
+                }
+                do {
+                    let s = make(["i0", "i1"])
+                    s.tapQuote("i0")
+                    await waitForMove(s)
+                    print("probe quote loaded-pos", s.conversation.loads, s.conversation.moves, s.isFollowing)
+                    s.cancelRowScroll()
+                }
+                // Cross-page success (m23 on earlier page 1).
+                do {
+                    let s = make(["m500", "m501"])
+                    s.conversation.onLoadEarlier = {
+                        s.conversation.rows.insert(contentsOf: ["m23", "m24"].map(TranscriptItem.init(id:)), at: 0)
+                        s.conversation.hasEarlierMessages = false
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    await waitForMove(s)
+                    print("probe quote earlier", s.conversation.loads, s.conversation.moves, s.isFollowing)
+                    s.cancelRowScroll()
+                }
+                // Multi-page cross-page success into a folded call (tm23 on page 3).
+                do {
+                    let s = make(["m500", "m501"])
+                    let unrelated = UUID()
+                    s.openCalls.insert(unrelated)
+                    let pages = [["m400"], ["m300"], ["tm23", "m24"]]
+                    s.conversation.onLoadEarlier = {
+                        let page = pages[s.conversation.loads - 1]
+                        s.conversation.rows.insert(contentsOf: page.map(TranscriptItem.init(id:)), at: 0)
+                        return true
+                    }
+                    s.tapQuote("tm23")
+                    await waitForMove(s)
+                    print("probe quote folded", s.conversation.loads, s.conversation.moves,
+                          s.openCalls.contains(TalkCenter.call), s.openCalls.contains(unrelated))
+                    s.cancelRowScroll()
+                }
+                // Coexist with active transcript fetch (cached rows had hasEarlierMessages == false).
+                do {
+                    let s = make(["m500"], hasEarlier: false)
+                    s.conversation.isFetchingTranscript = true
+                    s.conversation.onWaitForFetch = {
+                        try? await Task.sleep(for: .milliseconds(20))
+                        s.conversation.isFetchingTranscript = false
+                        s.conversation.hasEarlierMessages = true
+                    }
+                    s.conversation.onLoadEarlier = {
+                        s.conversation.rows.insert(TranscriptItem(id: "m300"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m300")
+                    await waitForMove(s)
+                    print("probe quote fetch", s.conversation.fetchWaits, s.conversation.moves, s.conversation.loads)
+                    s.cancelRowScroll()
+                }
+                // Coexist with already-running loadEarlier() that brings in the target and reaches start.
+                do {
+                    let s = make(["m500"], hasEarlier: true)
+                    s.conversation.isLoadingEarlier = true
+                    let inflight = Task {
+                        try? await Task.sleep(for: .milliseconds(30))
+                        s.conversation.rows.insert(TranscriptItem(id: "m25"), at: 0)
+                        s.conversation.hasEarlierMessages = false
+                        s.conversation.isLoadingEarlier = false
+                    }
+                    s.tapQuote("m25")
+                    await waitForMove(s)
+                    await inflight.value
+                    print("probe quote loading", s.conversation.loads, s.conversation.moves)
+                    s.cancelRowScroll()
+                }
+                // Bounded 5-page stop; must not match similar IDs (m230, m23-p) or text.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        let n = s.conversation.loads
+                        let id = n == 1 ? "m230" : (n == 2 ? "m23-p" : "m\(400 - n)")
+                        s.conversation.rows.insert(TranscriptItem(id: id), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    await s.edge.rowScroll?.value
+                    print("probe quote cap", s.conversation.loads, s.conversation.moves, s.flashKey == nil, s.isFollowing)
+                }
+                // Deleted/missing quote stops when history ends.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        s.conversation.rows.insert(TranscriptItem(id: "m200"), at: 0)
+                        s.conversation.hasEarlierMessages = false
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    await s.edge.rowScroll?.value
+                    print("probe quote exhausted", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // Unloaded non-stable IDs never page history.
+                do {
+                    let s = make(["m500"])
+                    for id in ["i23", "ti23", "local-abc", "m0", "m-1", "m023", ""] {
+                        s.tapQuote(id)
+                        await s.edge.rowScroll?.value
+                    }
+                    print("probe quote unstable", s.conversation.loads, s.conversation.moves)
+                }
+                // Hidden page ignores quote clicks.
+                do {
+                    let s = make(["m500"])
+                    s.hide()
+                    s.tapQuote("m23")
+                    await s.edge.rowScroll?.value
+                    print("probe quote hidden", s.conversation.loads, s.conversation.moves)
+                }
+                // Parked / switched page mid-load cannot late-land even after reactivating.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let pending = s.edge.rowScroll
+                    s.hide()
+                    s.show()
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await pending?.value
+                    print("probe quote park", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // User drag mid-load cancels quote jump even if loadEarlier finishes late.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let pending = s.edge.rowScroll
+                    s.scrollPhaseChanged(to: .interacting)
+                    s.scrollPhaseChanged(to: .idle)
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await pending?.value
+                    print("probe quote drag", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // A newer jump supersedes an in-flight cross-page quote jump.
+                do {
+                    let s = make(["m500", "m501"])
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let oldPending = s.edge.rowScroll
+                    s.tapQuote("m501")
+                    await waitForMove(s)
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await oldPending?.value
+                    try? await Task.sleep(for: .milliseconds(200))
+                    print("probe quote supersede", s.conversation.loads, s.conversation.moves)
+                    s.cancelRowScroll()
+                }
+                // Target deleted during land settle must not scroll or flash.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.isFollowing, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    s.conversation.rows.removeAll { $0.id == "m23" }
+                    await s.edge.rowScroll?.value
+                    print("probe quote deleted", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // Session switch mid-load must not cross sessions.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let pending = s.edge.rowScroll
+                    s.conversation.sessionID = "other-session"
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await pending?.value
+                    print("probe quote session", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // Chat key switch mid-load must not cross chats.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let pending = s.edge.rowScroll
+                    s.conversation.inboxKey = "other-chat"
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await pending?.value
+                    print("probe quote chat", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+                // Revoked access mid-load must not land.
+                do {
+                    let s = make(["m500"])
+                    s.conversation.registered = true
+                    s.edge.warmGeneration = s.conversation.activate("test")
+                    s.conversation.onLoadEarlier = {
+                        await withCheckedContinuation { s.conversation.firstLoad = $0 }
+                        s.conversation.rows.insert(TranscriptItem(id: "m23"), at: 0)
+                        return true
+                    }
+                    s.tapQuote("m23")
+                    let deadline = ContinuousClock.now + .seconds(1)
+                    while s.conversation.firstLoad == nil, .now < deadline { try? await Task.sleep(for: .milliseconds(5)) }
+                    let pending = s.edge.rowScroll
+                    s.conversation.transcriptAccessGeneration = UUID()
+                    s.conversation.firstLoad?.resume()
+                    s.conversation.firstLoad = nil
+                    await pending?.value
+                    print("probe quote revoked", s.conversation.loads, s.conversation.moves, s.flashKey == nil)
+                }
+            }
             func runFoldedLanding(_ id: String, search: Bool) async {
                 let unrelated = UUID()
                 openCalls.insert(unrelated)
@@ -972,6 +1253,7 @@ struct TranscriptPageSleepTests {
         await Screen().runFoldedLanding("hidden", search: true)
         await Screen().runFoldedLanding("last", search: false)
         await Screen().runFoldedLanding("outside", search: false)
+        await Screen().runQuoteJumps()
         await Screen().runRestoredSearch()
         await Screen().runSignIn()
         await Screen().runInterruptedFill()
@@ -1000,6 +1282,23 @@ struct TranscriptPageSleepTests {
                           "probe folded hidden [\"hidden\"] true true",
                           "probe folded last [\"last\"] true true",
                           "probe folded outside [\"outside\"] false true",
+                          "probe quote loaded 0 [\"m501\"] false",
+                          "probe quote loaded-pos 0 [\"i0\"] false",
+                          "probe quote earlier 1 [\"m23\"] false",
+                          "probe quote folded 3 [\"tm23\"] true true",
+                          "probe quote fetch 1 [\"m300\"] 1",
+                          "probe quote loading 0 [\"m25\"]",
+                          "probe quote cap 5 [] true true",
+                          "probe quote exhausted 1 [] true",
+                          "probe quote unstable 0 []",
+                          "probe quote hidden 0 []",
+                          "probe quote park 1 [] true",
+                          "probe quote drag 1 [] true",
+                          "probe quote supersede 1 [\"m501\"]",
+                          "probe quote deleted 1 [] true",
+                          "probe quote session 1 [] true",
+                          "probe quote chat 1 [] true",
+                          "probe quote revoked 1 [] true",
                           "probe restored search [\"row\"] false",
                           "probe sign-in [\"Y\"] 2 false false",
                           "probe interrupted fill [\"end\", \"row\"] false",
