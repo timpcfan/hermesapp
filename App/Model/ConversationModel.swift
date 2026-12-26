@@ -24,7 +24,10 @@ final class ConversationModel: Identifiable {
     /// moves the composer's cursor).
     var isReadingBack = false
     /// The live session id used for API calls; compression can change it.
-    private(set) var sessionID: String?
+    private(set) var sessionID: String? {
+        didSet { if oldValue != sessionID { checkpointGeneration &+= 1 } }
+    }
+    @ObservationIgnored private var checkpointGeneration = 0
 
     private(set) var items: [TranscriptItem] = [] {
         didSet {
@@ -1248,15 +1251,43 @@ final class ConversationModel: Identifiable {
 
     /// The runtime session checkpoint calls are scoped to, attaching the chat when it isn't yet.
     func runtimeForCheckpoints() async -> String? {
+        guard let visit = checkpointVisit, !isSwitchingBotSession else { return nil }
         if let runtimeSessionID { return runtimeSessionID }
-        guard usesGateway, sessionID != nil else { return nil }
+        guard usesGateway else { return nil }
         _ = await attachGatewayChat()
+        guard checkpointVisit == visit, !isSwitchingBotSession else { return nil }
         return runtimeSessionID
+    }
+
+    var checkpointRowsGeneration: Int { rowsGeneration }
+
+    /// A restore started on A must not edit B, or a later visit to A with the same row IDs.
+    var checkpointVisit: Int? {
+        guard !isTornDown, let sessionID, rowsSessionID == nil || rowsSessionID == sessionID else { return nil }
+        return checkpointGeneration
     }
 
     /// The gateway dropped turns from `userID` on (an undo or restore): take them out here, say
     /// what happened where they were, and load the stored chat again.
     func applyUndo(from userID: String?, note: RestoredNote, returning message: String?) {
+        if let userID {
+            // An already-started read must not bring back the confirmed rewind. The refresh
+            // below may fail offline, so update the source rows and the cache immediately.
+            acceptedHistoryRead = historyRead
+            loadEarlierTask?.cancel()
+            if let id = SessionMutation.storedMessageID(rowID: userID),
+               let index = rawMessages.firstIndex(where: { $0.id == id && $0.role == "user" }) {
+                rawMessages.removeSubrange(index...)
+                rowsGeneration += 1
+                refreshLocalPromptHistory()
+                if rawMessages.isEmpty, hasEarlierMessages, let cacheKey, let sessionID {
+                    // The entire visible page was undone. Older rows still exist on the server.
+                    TranscriptCache.remove(cacheKey, sessionID: sessionID)
+                } else {
+                    saveCache()
+                }
+            }
+        }
         animateRows {
             if let userID, let index = items.firstIndex(where: { $0.id == userID }) {
                 let gone = Set(items[index...].map(\.id))
@@ -1268,7 +1299,8 @@ final class ConversationModel: Identifiable {
             appendLocal(.notice(notice))
         }
         if let message {
-            draftBeforeUndo = hasDraftText ? (draft, draftReferences) : nil
+            draftBeforeUndo = hasDraftText || !draftReferences.isEmpty ? (draft, draftReferences) : nil
+            draftReferences = []
             draft = message
             hasUndoneMessage = true
         }

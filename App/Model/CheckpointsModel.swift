@@ -304,7 +304,7 @@ final class CheckpointsModel {
 
     /// Undo or Restore All: the folder back to `target`, and the chat back to before its turn.
     func restoreAll(_ target: Target) async {
-        guard let conversation else { return }
+        guard let conversation, let visit = conversation.checkpointVisit else { return }
         guard isOnline, let client else {
             alert = String(localized: "\(gatewayName) is offline. Undo when it's back.")
             return
@@ -317,12 +317,27 @@ final class CheckpointsModel {
         working.insert(key)
         defer { working.remove(key) }
         let removed = turnsRemoved(restoring: target.checkpoint)
+        let rows = conversation.checkpointRowsGeneration
         guard let runtime = await conversation.runtimeForCheckpoints() else { return }
+        func stillHere() -> Bool {
+            guard conversation.checkpointVisit == visit, conversation.runtimeSessionID == runtime,
+                  !conversation.isWorking, !conversation.isFinishing else { return false }
+            // Another device may have appended a turn. Re-read before deciding what was removed.
+            guard conversation.checkpointRowsGeneration == rows else {
+                conversation.reload()
+                return false
+            }
+            return true
+        }
+        guard stillHere() else { return }
         do {
             let hash = try await currentHash(of: target.checkpoint, runtime: runtime)
+            guard stillHere() else { return }
             if diff(for: target.checkpoint) == nil { await loadDiff(target.checkpoint) }
+            guard stillHere() else { return }
             let before = diff(for: target.checkpoint)
             let result = try await client.restore(sessionID: runtime, hash: hash)
+            guard stillHere() else { return }
             guard result.success else {
                 if let error = result.error { refusal = error }
                 alert = result.error ?? String(localized: "Hermes couldn't put the files back.")
@@ -330,16 +345,18 @@ final class CheckpointsModel {
             }
             // The gateway dropped the newest turn; the rest go one by one, or in one rewind on a
             // gateway with the session authority, which has no `session.undo` (§2).
-            var dropped = removed.isEmpty ? 0 : 1
-            if removed.count > 1, let mutation = try? await conversation.gatewayRosterForCheckpoints?
+            var dropped = removed.isEmpty || result.historyRemoved == 0 ? 0 : 1
+            if dropped > 0, removed.count > 1, let mutation = try? await conversation.gatewayRosterForCheckpoints?
                 .sessionMutation(profile: conversation.gatewayProfileForCheckpoints) {
+                guard stillHere() else { return }
                 if let oldest = removed.first.flatMap({ SessionMutation.storedMessageID(rowID: $0.userID) }),
                    (try? await mutation.apply(sessionID: runtime, operation: "rewind",
                                               payload: ["target_message_id": .number(Double(oldest))])) != nil {
                     dropped = removed.count
                 }
-            } else {
+            } else if dropped > 0 {
                 for _ in removed.dropFirst() {
+                    guard stillHere() else { return }
                     do {
                         try await client.dropLastTurn(sessionID: runtime)
                         dropped += 1
@@ -348,6 +365,7 @@ final class CheckpointsModel {
                     }
                 }
             }
+            guard stillHere() else { return }
             let first = removed.count - dropped
             let note = Self.note(result: result, diff: before, at: target.checkpoint.date, turns: dropped, planned: removed.count)
             sheet = nil
@@ -360,6 +378,7 @@ final class CheckpointsModel {
             diffFailures = [:]
             await refresh(force: true)
         } catch {
+            guard stillHere() else { return }
             if let failure = CheckpointFailure(error: error) {
                 if case .refused(let reason) = failure { refusal = reason }
                 alert = Self.sentence(failure)
