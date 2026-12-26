@@ -1428,7 +1428,7 @@ final class ConversationModel: Identifiable {
         /// The stored chat holds the whole turn: by its reply's row when Hermes said which, else
         /// a reply stored after the turn's message.
         func isStored(in messages: [SessionMessage]) -> Bool {
-            persisted?.isStored(in: messages) ?? TranscriptBuilder.holdsTurn(messages, after: after)
+            TranscriptBuilder.holdsTurn(messages, after: after, persisted: persisted)
         }
     }
     /// Reading the chat again for a turn kept as still working (`awaitStoredReply`).
@@ -2138,7 +2138,7 @@ final class ConversationModel: Identifiable {
         applyOverlays()
         if let stored = heldOver, held == nil {
             heldOver = nil
-            handOverIdentity(shown: stored.shown, existing: existing, before: stored.before)
+            handOverIdentity(shown: stored.shown, existing: existing, before: stored.before, persisted: stored.persisted)
             if let reply = stored.reply { carryOverExtras(from: reply, heldAs: reply.id) }
             LoadTrace.mark(stableKey ?? "?", "held turn: \(stored.shown.filter { id in items.contains { displayID(for: $0) == id.id } }.count)/\(stored.shown.count) rows kept their identity")
         }
@@ -2681,8 +2681,25 @@ final class ConversationModel: Identifiable {
     ///   - existing: the rows on screen before these stored rows came.
     ///   - before: the rows on screen when the turn started. Unknown, every row in `existing`
     ///     counts as older than the turn.
-    private func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?) {
-        let matches = IdentityHandOver.matches(shown: shown, in: items, existing: existing, before: before ?? existing)
+    private func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?,
+                                  persisted: PersistedTurn? = nil) {
+        // Matching works backwards. A later turn may already follow the reply we're handing over.
+        var candidates = items
+        if let persisted {
+            if let user = persisted.userRowID,
+               let start = items.firstIndex(where: { $0.id == "m\(user)" }) {
+                let end = items[(start + 1)...].firstIndex(where: { item in
+                    guard case .user(let entry) = item, entry.isFromPerson, !entry.isSteer else { return false }
+                    if let id = SessionMutation.storedMessageID(rowID: entry.id), persisted.rowIDs.contains(id) { return false }
+                    return true
+                }) ?? items.endIndex
+                candidates = Array(items[start..<end])
+            } else if let final = persisted.finalAssistantRowID,
+                      let finalIndex = items.firstIndex(where: { $0.id == "tm\(final)" }) {
+                candidates = Array(items[...finalIndex])
+            }
+        }
+        let matches = IdentityHandOver.matches(shown: shown, in: candidates, existing: existing, before: before ?? existing)
         // Handed over once, it stays: a later turn never takes a row's identity away.
         for (stored, live) in matches where rowAliases[stored] == nil { rowAliases[stored] = live }
     }
@@ -5834,8 +5851,8 @@ final class ConversationModel: Identifiable {
                 found = .partway
                 newestRows = fetched.messages
                 // By the rows Hermes said it stored the turn in, when it said; else a reply after its message.
-                guard finished.persisted?.isStored(in: fetched.messages)
-                        ?? TranscriptBuilder.holdsTurn(fetched.messages, after: newestBefore, stopped: stoppedByUser) else { continue }
+                guard TranscriptBuilder.holdsTurn(fetched.messages, after: newestBefore, persisted: finished.persisted,
+                                                  stopped: stoppedByUser) else { continue }
                 transcript = fetched
                 let initialPage = fold(fetched)
                 if stillOwnsTurn(), initialPage.changed {
@@ -5900,7 +5917,7 @@ final class ConversationModel: Identifiable {
                 } else {
                     commitPage(transcript, fold(transcript))
                 }
-                handOverIdentity(shown: shownRows, existing: existing, before: rowsBefore)
+                handOverIdentity(shown: shownRows, existing: existing, before: rowsBefore, persisted: finished.persisted)
                 needsReconcile = false
                 // As it is now: what came after its end (Hermes's self-review) goes along.
                 carryOverExtras(from: ending.turn)

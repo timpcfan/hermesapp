@@ -5834,7 +5834,9 @@ struct AppBehaviorProbeTests {
             static func look(after _: any Error) -> Look { .unreachable }
         }
         enum TranscriptBuilder {
-            static func holdsTurn(_ messages: [SessionMessage], after: Int?, stopped: Bool) -> Bool { !messages.isEmpty }
+            static func holdsTurn(_ messages: [SessionMessage], after: Int?, persisted: PersistedTurn? = nil, stopped: Bool = false) -> Bool {
+                persisted?.isStored(in: messages) ?? !messages.isEmpty
+            }
         }
         enum TurnPlacement {
             static func place(_ held: [TranscriptItem], userRowID: Int?, after: Int?, in items: [TranscriptItem], messages: [SessionMessage]) -> [TranscriptItem] { items + held }
@@ -5977,7 +5979,7 @@ struct AppBehaviorProbeTests {
             func applyRunQuestion(_ action: RunQuestionAction) {}
             func releaseNextTurn() { releaseNextTurnCalls += 1 }
             func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
-            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?) {}
+            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?, persisted: PersistedTurn? = nil) {}
             func carryOverExtras(from turn: AssistantTurn) {}
             func markLastTurnStopped() {}
             func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}
@@ -6370,7 +6372,9 @@ struct AppBehaviorProbeTests {
             static func look(after _: any Error) -> Look { .unreachable }
         }
         enum TranscriptBuilder {
-            static func holdsTurn(_ messages: [SessionMessage], after: Int?, stopped: Bool) -> Bool { !messages.isEmpty }
+            static func holdsTurn(_ messages: [SessionMessage], after: Int?, persisted: PersistedTurn? = nil, stopped: Bool = false) -> Bool {
+                persisted?.isStored(in: messages) ?? !messages.isEmpty
+            }
         }
         enum TurnPlacement {
             static func place(_ held: [TranscriptItem], userRowID: Int?, after: Int?, in items: [TranscriptItem], messages: [SessionMessage]) -> [TranscriptItem] { items + held }
@@ -6464,7 +6468,7 @@ struct AppBehaviorProbeTests {
             func applyRunQuestion(_ action: RunQuestionAction) {}
             func releaseNextTurn() { releaseNextTurnCalls += 1 }
             func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
-            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?) {}
+            func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?, persisted: PersistedTurn? = nil) {}
             func carryOverExtras(from turn: AssistantTurn) {}
             func markLastTurnStopped() {}
             func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}

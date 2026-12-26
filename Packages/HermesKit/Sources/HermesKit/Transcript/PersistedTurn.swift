@@ -41,3 +41,23 @@ public struct PersistedTurn: Sendable, Equatable {
         return messages.contains { $0.id == final }
     }
 }
+
+public extension TranscriptBuilder {
+    /// A partial receipt still names the opening row. Only that turn can take over the live
+    /// reply, even when the next prompt and its answer have already reached this device.
+    static func holdsTurn(_ messages: [SessionMessage], after: Int?, persisted: PersistedTurn?, stopped: Bool = false) -> Bool {
+        if let stored = persisted?.isStored(in: messages) { return stored }
+        guard let persisted, let user = persisted.userRowID else {
+            return holdsTurn(messages, after: after, stopped: stopped)
+        }
+        guard let start = messages.firstIndex(where: { $0.id == user && $0.role == "user" }) else { return false }
+        let end = messages[(start + 1)...].firstIndex { message in
+            guard message.role == "user", message.displayKind != "hidden", message.displayKind != "steer",
+                  message.displayKind != "failed_turn" else { return false }
+            // A redirect may be another prompt committed by this same turn.
+            if let id = message.id, persisted.rowIDs.contains(id) { return false }
+            return true
+        } ?? messages.endIndex
+        return holdsTurn(Array(messages[start..<end]), after: nil, stopped: stopped)
+    }
+}
