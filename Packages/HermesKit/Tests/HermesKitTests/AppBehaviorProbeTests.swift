@@ -5995,8 +5995,7 @@ struct AppBehaviorProbeTests {
             func releaseNextTurn() { releaseNextTurnCalls += 1 }
             func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
             func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?, persisted: PersistedTurn? = nil) {}
-            func carryOverExtras(from turn: AssistantTurn) {}
-            func markLastTurnStopped() {}
+            func carryOverExtras(from turn: AssistantTurn, persisted: PersistedTurn?, stopped: Bool) {}
             func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}
             func keepStoppedMark(_ state: TurnState, rows: [SessionMessage]) {}
             func announceSettledTurn() {}
@@ -6487,8 +6486,7 @@ struct AppBehaviorProbeTests {
             func releaseNextTurn() { releaseNextTurnCalls += 1 }
             func beginPendingRemoteTurn() { beginPendingRemoteTurnCalls += 1 }
             func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?, persisted: PersistedTurn? = nil) {}
-            func carryOverExtras(from turn: AssistantTurn) {}
-            func markLastTurnStopped() {}
+            func carryOverExtras(from turn: AssistantTurn, persisted: PersistedTurn?, stopped: Bool) {}
             func settleSteers(stopped: Bool, after: Int?, readLive: [SteerNote]) {}
             func keepStoppedMark(_ state: TurnState, rows: [SessionMessage]) {}
             func announceSettledTurn() {}

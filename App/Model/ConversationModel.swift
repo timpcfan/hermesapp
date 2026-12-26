@@ -2166,7 +2166,7 @@ final class ConversationModel: Identifiable {
         if let stored = heldOver, held == nil {
             heldOver = nil
             handOverIdentity(shown: stored.shown, existing: existing, before: stored.before, persisted: stored.persisted)
-            if let reply = stored.reply { carryOverExtras(from: reply, heldAs: reply.id) }
+            if let reply = stored.reply { carryOverExtras(from: reply, persisted: stored.persisted, heldAs: reply.id) }
             LoadTrace.mark(stableKey ?? "?", "held turn: \(stored.shown.filter { id in items.contains { displayID(for: $0) == id.id } }.count)/\(stored.shown.count) rows kept their identity")
         }
         matchCaptions()
@@ -2710,6 +2710,29 @@ final class ConversationModel: Identifiable {
         }
     }
 
+    /// A tool turn's display id comes from its first row. The final reply can have a different
+    /// id, and may still be visible after the opening user row has paged out.
+    private func storedTurnRange(_ receipt: PersistedTurn?) -> Range<Int> {
+        guard let receipt else { return items.indices }
+        let start = receipt.userRowID.flatMap { user in items.lastIndex { $0.id == "m\(user)" } }
+        if let final = receipt.finalAssistantRowID {
+            guard let last = items.lastIndex(where: { item in
+                guard case .assistant(let turn) = item else { return false }
+                return turn.replyMessageID == final || (turn.replyMessageID == nil && turn.id == "tm\(final)")
+            }) else { return 0..<0 }
+            guard let start, start < last else { return last..<(last + 1) }
+            return start..<(last + 1)
+        }
+        guard receipt.userRowID != nil else { return items.indices }
+        guard let start else { return 0..<0 }
+        let end = items[(start + 1)...].firstIndex { item in
+            guard case .user(let entry) = item, entry.isFromPerson, !entry.isSteer else { return false }
+            if let id = SessionMutation.storedMessageID(rowID: entry.id), receipt.rowIDs.contains(id) { return false }
+            return true
+        } ?? items.endIndex
+        return start..<end
+    }
+
     /// The stored rows that replace the ones shown while the turn ran keep their on-screen
     /// identities (`IdentityHandOver`).
     /// - Parameters:
@@ -2718,22 +2741,8 @@ final class ConversationModel: Identifiable {
     ///     counts as older than the turn.
     private func handOverIdentity(shown: [TranscriptItem], existing: Set<String>, before: Set<String>?,
                                   persisted: PersistedTurn? = nil) {
-        // Matching works backwards. A later turn may already follow the reply we're handing over.
-        var candidates = items
-        if let persisted {
-            if let user = persisted.userRowID,
-               let start = items.firstIndex(where: { $0.id == "m\(user)" }) {
-                let end = items[(start + 1)...].firstIndex(where: { item in
-                    guard case .user(let entry) = item, entry.isFromPerson, !entry.isSteer else { return false }
-                    if let id = SessionMutation.storedMessageID(rowID: entry.id), persisted.rowIDs.contains(id) { return false }
-                    return true
-                }) ?? items.endIndex
-                candidates = Array(items[start..<end])
-            } else if let final = persisted.finalAssistantRowID,
-                      let finalIndex = items.firstIndex(where: { $0.id == "tm\(final)" }) {
-                candidates = Array(items[...finalIndex])
-            }
-        }
+        let range = storedTurnRange(persisted)
+        let candidates = range == items.indices ? items : Array(items[range])
         let matches = IdentityHandOver.matches(shown: shown, in: candidates, existing: existing, before: before ?? existing)
         // Handed over once, it stays: a later turn never takes a row's identity away.
         for (stored, live) in matches where rowAliases[stored] == nil { rowAliases[stored] = live }
@@ -5956,10 +5965,7 @@ final class ConversationModel: Identifiable {
                 handOverIdentity(shown: shownRows, existing: existing, before: rowsBefore, persisted: finished.persisted)
                 needsReconcile = false
                 // As it is now: what came after its end (Hermes's self-review) goes along.
-                carryOverExtras(from: ending.turn)
-                if finished.turn.state == .stopped {
-                    markLastTurnStopped()
-                }
+                carryOverExtras(from: ending.turn, persisted: finished.persisted, stopped: finished.turn.state == .stopped)
             } else if !shouldReloadCanonical {
                 // Couldn't reach the server, or it hasn't written the turn yet: keep what streamed
                 // in, in its stored rows' place (`TurnPlacement`), and read the chat again until
@@ -6041,20 +6047,14 @@ final class ConversationModel: Identifiable {
 
     /// The stored transcript keeps no inline diffs, full outputs, plan updates, usage or
     /// warnings; carry them over from the live turn that just finished.
-    /// The first reply after your last message (steers don't count): where a split turn starts.
-    private func firstPartOfLastTurn() -> Int? {
-        guard let sent = items.lastIndex(where: {
-            if case .user(let entry) = $0 { !entry.isSteer && entry.isFromPerson } else { false }
-        }) else { return nil }
-        return items[(sent + 1)...].firstIndex { if case .assistant = $0 { true } else { false } }
-    }
-
     /// - Parameter heldID: the turn was held on screen under this id (`heldOver`): its stored copy
     ///   is the row that took its identity, and what it gathered meanwhile (a review) goes along.
-    private func carryOverExtras(from live: AssistantTurn, heldAs heldID: String? = nil) {
-        let handedOver = heldID.flatMap { id in items.lastIndex { rowAliases[$0.id] == id } }
-        guard let index = handedOver ?? items.lastIndex(where: { if case .assistant = $0 { true } else { false } }),
-              case .assistant(let turn) = items[index]
+    private func carryOverExtras(from live: AssistantTurn, persisted: PersistedTurn?,
+                                 heldAs heldID: String? = nil, stopped: Bool = false) {
+        let rows = items[storedTurnRange(persisted)]
+        let handedOver = heldID.flatMap { id in rows.lastIndex { rowAliases[$0.id] == id } }
+        guard let index = handedOver ?? rows.lastIndex(where: { if case .assistant = $0 { true } else { false } }),
+              case .assistant(let turn) = rows[index]
         else { return }
         var overlay = turnOverlays[turn.id] ?? TurnOverlay()
         if let heldID, let gathered = turnOverlays.removeValue(forKey: heldID) {
@@ -6064,9 +6064,14 @@ final class ConversationModel: Identifiable {
         if overlay.plan.isEmpty { overlay.plan = live.plan }
         overlay.usage = overlay.usage ?? live.usage
         overlay.models = overlay.models ?? live.models
-        // A warning comes as the agent starts: it goes on the turn's first part when a steer split it.
-        if let warning = live.warning, let first = firstPartOfLastTurn(), first != index,
-           case .assistant(let opening) = items[first] {
+        if (stopped || live.state == .stopped), !rows[index...].contains(where: { if case .user = $0 { true } else { false } }) {
+            overlay.stopped = true
+        }
+        // A warning belongs on the opening part of a split reply, even when the next turn is visible.
+        if let warning = live.warning, let sent = rows[..<index].lastIndex(where: {
+            if case .user(let entry) = $0 { !entry.isSteer && entry.isFromPerson } else { false }
+        }), let first = rows[(sent + 1)..<index].first(where: { if case .assistant = $0 { true } else { false } }),
+           case .assistant(let opening) = first {
             turnOverlays[opening.id, default: TurnOverlay()].warning = warning
         } else {
             overlay.warning = overlay.warning ?? live.warning
@@ -6128,17 +6133,6 @@ final class ConversationModel: Identifiable {
             }
         }
         if changed { items = updated }
-    }
-
-    /// The stored transcript can't say a turn was stopped; carry that over from the live turn,
-    /// along with which tool call was cut off.
-    private func markLastTurnStopped() {
-        guard let index = items.lastIndex(where: { if case .assistant = $0 { true } else { false } }),
-              case .assistant(let turn) = items[index],
-              !items[index...].contains(where: { if case .user = $0 { true } else { false } })
-        else { return }
-        turnOverlays[turn.id, default: TurnOverlay()].stopped = true
-        applyOverlays()
     }
 
     // MARK: Delivery (docs/chat.md §4)
