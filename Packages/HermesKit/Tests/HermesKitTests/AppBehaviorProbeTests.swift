@@ -810,6 +810,17 @@ struct AppBehaviorProbeTests {
         let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
         let result = try AppProbe.run(#"""
         \#(renderer)
+        // These declarations share one probe file. Observe the actual pending request so
+        // an overloaded run loop cannot spend its 500 ms lifetime waiting for three ticks.
+        extension TranscriptCollectionScroll {
+            func waitForDeferredRow(_ key: String) {
+                let limit = ContinuousClock.now + .seconds(2)
+                while deferredRow?.key != key, ContinuousClock.now < limit {
+                    _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005))
+                }
+                print("deferred", key, deferredRow?.key == key)
+            }
+        }
         _ = NSApplication.shared
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
         let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
@@ -832,22 +843,25 @@ struct AppBehaviorProbeTests {
         show("original")
         let center = 640 - scroll.contentView.bounds.height / 2
         scroll.move(to: .row("quoted", 0.5))
-        settle()
+        scroll.waitForDeferredRow("quoted")
         show("quoted")
         print("delayed", abs(scroll.contentView.bounds.minY - center) < 1)
         scroll.move(to: .row("gone", 0.5))
-        settle()
+        scroll.waitForDeferredRow("gone")
         scroll.move(to: .point(50))
         settle()
         show("gone")
         print("replaced", abs(scroll.contentView.bounds.minY - 50) < 1)
         scroll.move(to: .row("later", 0.5))
-        settle()
+        scroll.waitForDeferredRow("later")
         show("unrelated")
         show("later")
         print("expired", abs(scroll.contentView.bounds.minY - 50) < 1)
         scroll.stop()
         """#)
+        #expect(result.contains("deferred quoted true"))
+        #expect(result.contains("deferred gone true"))
+        #expect(result.contains("deferred later true"))
         #expect(result.contains("delayed true"))
         #expect(result.contains("replaced true"))
         #expect(result.contains("expired true"))
