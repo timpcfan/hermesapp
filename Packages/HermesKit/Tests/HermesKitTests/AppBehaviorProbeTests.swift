@@ -2621,6 +2621,8 @@ struct AppBehaviorProbeTests {
             var quietRetries = 0
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var items: [String] = []
             var isWorking = false
             var isFinishing = false
@@ -2649,8 +2651,8 @@ struct AppBehaviorProbeTests {
                 try await onFetchLatest!(id)
             }
             func latest(_ p: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { p }
-            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
-            func applyLoaded(_ t: SessionTranscript, startedAt: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
+            func showHistoryUnderTurn(_ t: SessionTranscript, read: Int) async {}
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int, read: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
                 guard canCommit?() ?? true else { return false }
                 items = t.messages
                 return true
@@ -2775,7 +2777,7 @@ struct AppBehaviorProbeTests {
         let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
         let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
-        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage,")
         let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
         let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
         let botRosterChanged = try AppProbe.declaration(in: model, signature: "func botRosterChanged(_ bot: BotProfile, previous: BotProfile?)")
@@ -2936,6 +2938,8 @@ struct AppBehaviorProbeTests {
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var keptFromBefore: [KeptOutboxItem] = []
@@ -2968,7 +2972,7 @@ struct AppBehaviorProbeTests {
                 rowsGeneration += 1
             }
             func saveCache() { saveCacheCalls += 1 }
-            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func showHistoryUnderTurn(_ t: SessionTranscript, read: Int) async {}
             func send() {}
             func settleLostTurn() {}
             func settleUncertainTurn() {}
@@ -2997,7 +3001,7 @@ struct AppBehaviorProbeTests {
             func invokeLoadAllEarlier() async -> Bool { await loadAllEarlier() }
             func invokeFetchLatest(_ id: String) async throws -> SessionTranscript { try await fetchLatest(id) }
             func invokeApplyLoaded(_ transcript: SessionTranscript, startedAt fetchGeneration: Int? = nil) async {
-                _ = await applyLoaded(transcript, startedAt: fetchGeneration)
+                _ = await applyLoaded(transcript, startedAt: fetchGeneration, read: beginHistoryRead())
             }
         }
 
@@ -3901,6 +3905,8 @@ struct AppBehaviorProbeTests {
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var quietRetries = 0
@@ -3932,8 +3938,8 @@ struct AppBehaviorProbeTests {
                 try await onFetchLatest!(id)
             }
             func latest(_ page: SessionTranscript, overKept: KeptCopy?, id: String) async throws -> SessionTranscript { page }
-            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
-            func applyLoaded(_ t: SessionTranscript, startedAt: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
+            func showHistoryUnderTurn(_ t: SessionTranscript, read: Int) async {}
+            func applyLoaded(_ t: SessionTranscript, startedAt: Int, read: Int, canCommit: (() -> Bool)? = nil) async -> Bool {
                 guard canCommit?() ?? true else { return false }
                 items = t.messages
                 return true
@@ -4689,7 +4695,7 @@ struct AppBehaviorProbeTests {
         let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
         let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
-        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage,")
         let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
         let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
         let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
@@ -4834,6 +4840,7 @@ struct AppBehaviorProbeTests {
             var isFinishing = false
             var live: String? = nil
             var pendingUser: String? = nil
+            var inFlightTurnKey: String? { pendingUser ?? live }
             var turnInFlight: Bool { pendingUser != nil || live != nil }
             var loadState: LoadState = .idle
             var banner: HermesError? = nil
@@ -4857,6 +4864,8 @@ struct AppBehaviorProbeTests {
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var keptFromBefore: [KeptOutboxItem] = []
@@ -4887,7 +4896,7 @@ struct AppBehaviorProbeTests {
                 rowsGeneration += 1
             }
             func saveCache() {}
-            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func showHistoryUnderTurn(_ t: SessionTranscript, read: Int) async {}
             func send() {}
             func apply(_ event: TurnEvent) {}
             func settleLostTurn() {}
@@ -5213,7 +5222,7 @@ struct AppBehaviorProbeTests {
         let isQuietlyRetryable = try AppProbe.declaration(in: model, signature: "private func isQuietlyRetryable(_ error: any Error) -> Bool")
         let retriesQuietly = try AppProbe.declaration(in: model, signature: "private func retriesQuietly(after error: any Error, attaching: Bool = true) -> Bool")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
-        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage,")
         let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
         let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
         let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
@@ -5359,6 +5368,7 @@ struct AppBehaviorProbeTests {
             var isFinishing = false
             var live: String? = nil
             var pendingUser: String? = nil
+            var inFlightTurnKey: String? { pendingUser ?? live }
             var turnInFlight: Bool { pendingUser != nil || live != nil }
             var loadState: LoadState = .idle
             var banner: HermesError? = nil
@@ -5382,6 +5392,8 @@ struct AppBehaviorProbeTests {
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var keptFromBefore: [KeptOutboxItem] = []
@@ -5411,7 +5423,7 @@ struct AppBehaviorProbeTests {
                 items = built ?? messages.map(\.content.text)
                 rowsGeneration += 1
             }
-            func showHistoryUnderTurn(_ t: SessionTranscript) async {}
+            func showHistoryUnderTurn(_ t: SessionTranscript, read: Int) async {}
             func send() {}
             func apply(_ event: TurnEvent) {}
             func settleLostTurn() {}
@@ -5693,11 +5705,11 @@ struct AppBehaviorProbeTests {
         let fetchLatest = try AppProbe.declaration(in: model, signature: "private func fetchLatest(_ id: String, holding kept: [SessionMessage]? = nil) async throws -> SessionTranscript")
         let reloadBotChat = try AppProbe.declaration(in: model, signature: "fileprivate func reloadBotChat(attaching: Bool = true)")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
-        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage,")
         let merge = try AppProbe.declaration(in: model, signature: "private func merge(_ transcript: SessionTranscript) -> [SessionMessage]?")
         let applyLoaded = try AppProbe.declaration(in: model, signature: "private func applyLoaded(")
         let showKept = try AppProbe.declaration(in: model, signature: "private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool")
-        let showHistoryUnderTurn = try AppProbe.declaration(in: model, signature: "private func showHistoryUnderTurn(_ transcript: SessionTranscript) async")
+        let showHistoryUnderTurn = try AppProbe.declaration(in: model, signature: "private func showHistoryUnderTurn(_ transcript: SessionTranscript,")
         let saveCache = try AppProbe.declaration(in: model, signature: "private func saveCache()")
         let ensureRuntime = try AppProbe.declaration(in: model, signature: "private func ensureRuntime() async throws -> String")
         let resolveFinishedTurnSession = try AppProbe.declaration(in: model, signature: "private func resolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool)")
@@ -5900,6 +5912,7 @@ struct AppBehaviorProbeTests {
             var isRemoteTurn = false
             var live: LiveTurn? = nil
             var pendingUser: UserEntry? = nil
+            var inFlightTurnKey: String? { pendingUser?.id ?? live?.turn.id }
             var shownPendingUser: UserEntry? { pendingUser }
             var redirectedParts: [TranscriptItem] = []
             var turnInFlight: Bool { pendingUser != nil || live != nil }
@@ -5940,6 +5953,8 @@ struct AppBehaviorProbeTests {
             var fetchAgain = false
             var reconnectGeneration = 0
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
             var keptFromBefore: [String] = []
@@ -6034,7 +6049,7 @@ struct AppBehaviorProbeTests {
                 isBotRuntimeStillValid(runtime, boundSessionID: boundSessionID)
             }
             func invokeEnsureRuntime() async throws -> String { try await ensureRuntime() }
-            func invokeShowHistoryUnderTurn(_ t: SessionTranscript) async { await showHistoryUnderTurn(t) }
+            func invokeShowHistoryUnderTurn(_ t: SessionTranscript) async { await showHistoryUnderTurn(t, read: beginHistoryRead()) }
             func invokeFinishTurn(fetch: @escaping (String) async throws -> SessionTranscript) async {
                 await finishTurn(fetch: fetch)
             }
@@ -6263,7 +6278,7 @@ struct AppBehaviorProbeTests {
         let nextTurnHold = try AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/NextTurnHold.swift")
         let sessionTranscriptDecl = try AppProbe.declaration(in: sessionModels, signature: "public struct SessionTranscript: Sendable")
         let fold = try AppProbe.declaration(in: model, signature: "private func fold(_ transcript: SessionTranscript) -> FoldedPage")
-        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage)")
+        let commitPage = try AppProbe.declaration(in: model, signature: "private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage,")
         let saveCache = try AppProbe.declaration(in: model, signature: "private func saveCache()")
         let resolveFinishedTurnSession = try AppProbe.declaration(in: model, signature: "private func resolveFinishedTurnSession(_ finished: LiveTurn) -> (fetchID: String?, reloadCanonical: Bool)")
         let isFinishedTurnSuperseded = try AppProbe.declaration(in: model, signature: "private func isFinishedTurnSuperseded(_ finished: LiveTurn, fetchID: String) -> Bool")
@@ -6422,6 +6437,7 @@ struct AppBehaviorProbeTests {
             var isRemoteTurn = false
             var live: LiveTurn? = nil
             var pendingUser: UserEntry? = nil
+            var inFlightTurnKey: String? { pendingUser?.id ?? live?.turn.id }
             var shownPendingUser: UserEntry? { pendingUser }
             var redirectedParts: [TranscriptItem] = []
             var turnQuote: (text: String, passages: [String])? = nil
@@ -6447,6 +6463,8 @@ struct AppBehaviorProbeTests {
             var lastFetchedAt: Date? = nil
             var needsReconcile = false
             var rowsGeneration = 0
+            var historyRead = 0, acceptedHistoryRead = 0
+            func beginHistoryRead() -> Int { historyRead += 1; return historyRead }
             var seenActivity: Date? = nil
             var seenChat: BotChatMark? = nil
 

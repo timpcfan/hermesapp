@@ -1436,6 +1436,15 @@ final class ConversationModel: Identifiable {
     /// Bumped by every `rebuild`: work that awaited before applying rows checks nobody rebuilt in
     /// between with newer ones.
     @ObservationIgnored private var rowsGeneration = 0
+    // Page preparation can suspend even when no new rows arrive. Remember the newest
+    // *accepted* read so a failed or cancelled one never disqualifies a useful response.
+    @ObservationIgnored private var historyRead = 0
+    @ObservationIgnored private var acceptedHistoryRead = 0
+
+    private func beginHistoryRead() -> Int {
+        historyRead += 1
+        return historyRead
+    }
     /// What only a live turn knew, which Hermes doesn't store: its plan, usage, models, warning and
     /// that it was stopped (by stored turn id), and each call's diff, output and risk (by call id).
     /// Put back on every rebuild (`applyOverlays`): written into the rows once, the next reload (a
@@ -1795,10 +1804,12 @@ final class ConversationModel: Identifiable {
             }
             // What this device saw last shows at once; the gateway's copy is asked for meanwhile,
             // not once the kept one is on screen.
+            var read = beginHistoryRead()
             let kept = opening ? await keptTranscript() : nil
             async let shown: Bool = opening ? showKept(kept) : false
             for attempt in 0..<maxAttempts {
                 do {
+                    if attempt > 0 { read = beginHistoryRead() }
                     var fetchGeneration = rowsGeneration
                     let page = try await fetchLatest(requestedSessionID, holding: kept?.messages)
                     if await shown { fetchGeneration += 1 }
@@ -1806,16 +1817,25 @@ final class ConversationModel: Identifiable {
                     LoadTrace.mark(stableKey, "fetched \(transcript.messages.count) rows")
                     guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
                     guard !isWorking, !isFinishing else {
-                        await showHistoryUnderTurn(transcript)
+                        await showHistoryUnderTurn(transcript, read: read)
                         return
                     }
-                    let applied = await applyLoaded(transcript, startedAt: fetchGeneration)
-                    guard fetchToken == token, !Task.isCancelled, !isTornDown, applied else { return }
+                    let applied = await applyLoaded(transcript, startedAt: fetchGeneration, read: read)
+                    guard fetchToken == token, !Task.isCancelled, !isTornDown else { return }
+                    if !applied {
+                        guard attaching, !isWorking, !isFinishing, live == nil else { return }
+                        if self.sessionID != requestedSessionID {
+                            reload(attaching: true)
+                            return
+                        }
+                        // Recovery already supplied the page. The opener still owns the attachment.
+                        guard read < acceptedHistoryRead else { return }
+                    }
                     latestFetchedSessionID = self.sessionID
                     LoadTrace.mark(stableKey, "applied \(items.count) items")
                     loadState = .loaded
                     settleOutbox()
-                    needsReconcile = !transcript.reachedHeld || !keptFromBefore.isEmpty
+                    if applied { needsReconcile = !transcript.reachedHeld || !keptFromBefore.isEmpty }
                     quietRetries = 0
                     if attaching, let text = sendOnLoad {
                         sendOnLoad = nil
@@ -1915,6 +1935,7 @@ final class ConversationModel: Identifiable {
     /// Adopts the session's latest live id (after a compression rotation elsewhere).
     func adoptSessionID(_ id: String) {
         guard !isWorking, !isFinishing, id != sessionID else { return }
+        acceptedHistoryRead = historyRead
         resetReadingContinuity()
         sessionID = id
         rowsSessionID = id
@@ -1924,11 +1945,12 @@ final class ConversationModel: Identifiable {
     /// meet; otherwise the page alone, with earlier rows still to fetch). A page that changes
     /// nothing leaves the transcript as it is: no rebuild, no redraw. Returns false when the
     /// task was cancelled before the page was adopted.
-    private func apply(_ transcript: SessionTranscript) async -> Bool {
-        guard !Task.isCancelled else { return false }
+    private func apply(_ transcript: SessionTranscript, read: Int? = nil) async -> Bool {
+        let order = read ?? beginHistoryRead()
+        guard order > acceptedHistoryRead, !isTornDown, !Task.isCancelled else { return false }
         var page = fold(transcript)
         guard page.changed else {
-            commitPage(transcript, page)
+            commitPage(transcript, page, read: order)
             return true
         }
         var built: [TranscriptItem] = []
@@ -1936,17 +1958,17 @@ final class ConversationModel: Identifiable {
             let generation = rowsGeneration
             built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
             await preloadImages(for: built)
-            guard !Task.isCancelled else { return false }
+            guard order > acceptedHistoryRead, !isTornDown, !Task.isCancelled else { return false }
             if generation == rowsGeneration { break }
             // A page came, or a turn settled, while these rows were folded: fold the page onto
             // what's held now rather than put the older rows back.
             page = fold(transcript)
             guard page.changed else {
-                commitPage(transcript, page)
+                commitPage(transcript, page, read: order)
                 return true
             }
         }
-        commitPage(transcript, page)
+        commitPage(transcript, page, read: order)
         rebuild(from: page.messages, built: built)
         saveCache()
         return true
@@ -1969,7 +1991,9 @@ final class ConversationModel: Identifiable {
     }
 
     /// Adopts a page's metadata once its rows are the ones kept.
-    private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage) {
+    private func commitPage(_ transcript: SessionTranscript, _ page: FoldedPage, read: Int? = nil) {
+        // The end of a live turn supersedes all reads already in flight.
+        acceptedHistoryRead = read ?? historyRead
         lastFetchedAt = .now
         if !transcript.sessionID.isEmpty {
             if transcript.sessionID != sessionID {
@@ -1999,9 +2023,14 @@ final class ConversationModel: Identifiable {
     private func applyLoaded(
         _ transcript: SessionTranscript,
         startedAt fetchGeneration: Int? = nil,
+        read: Int,
         canCommit: (() -> Bool)? = nil
     ) async -> Bool {
-        guard canCommit?() ?? true else { return false }
+        func isCurrent() -> Bool {
+            read > acceptedHistoryRead && !Task.isCancelled && !isTornDown && !isWorking && !isFinishing
+                && live == nil && (canCommit?() ?? true)
+        }
+        guard isCurrent() else { return false }
         if let fetchGeneration,
            transcript.isStale(rowsChangedSinceFetch: fetchGeneration != rowsGeneration, held: rawMessages, heldSessionID: sessionID) {
             ConnectionLog.logger.notice("chat: dropped stale transcript page before merge (inRows=\(transcript.messages.count, privacy: .public), heldRows=\(self.rawMessages.count, privacy: .public))")
@@ -2009,8 +2038,7 @@ final class ConversationModel: Identifiable {
         }
         var page = fold(transcript)
         guard page.changed else {
-            guard canCommit?() ?? true else { return false }
-            commitPage(transcript, page)
+            commitPage(transcript, page, read: read)
             return true
         }
         var generation = rowsGeneration
@@ -2019,7 +2047,7 @@ final class ConversationModel: Identifiable {
         // Nor under a turn still on screen: one whose reply is in but that hasn't handed over to
         // its stored rows yet showed twice, live and stored, and the turn's end then took its own
         // rows for history and kept the live copy too. The turn's end fetches the chat itself.
-        guard !Task.isCancelled, !isTornDown, !isWorking, !isFinishing, live == nil, canCommit?() ?? true else { return false }
+        guard isCurrent() else { return false }
         // Rebuilt meanwhile (a turn ended, a page came): those rows are at least as new, but this
         // page's newest rows still belong after them rather than waiting for the next load. A
         // page behind the rows now held is stale and must not roll them back.
@@ -2030,16 +2058,15 @@ final class ConversationModel: Identifiable {
             }
             page = fold(transcript)
             guard page.changed else {
-                guard canCommit?() ?? true else { return false }
-                commitPage(transcript, page)
+                commitPage(transcript, page, read: read)
                 return true
             }
             generation = rowsGeneration
             built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
             await preloadImages(for: built)
-            guard !Task.isCancelled, !isTornDown, !isWorking, !isFinishing, live == nil, generation == rowsGeneration, canCommit?() ?? true else { return false }
+            guard generation == rowsGeneration, isCurrent() else { return false }
         }
-        commitPage(transcript, page)
+        commitPage(transcript, page, read: read)
         rebuild(from: page.messages, built: built)
         saveCache()
         return true
@@ -2227,10 +2254,11 @@ final class ConversationModel: Identifiable {
     private func lookAtStoredMidTurn(within limit: TimeInterval) async -> TurnRecovery.Look {
         guard let sessionID else { return .gone }
         do {
+            let read = beginHistoryRead()
             let fetchGeneration = rowsGeneration
             let page = try await fetchLatest(sessionID, within: limit)
             guard live == nil else { return .running }
-            await applyLoaded(page, startedAt: fetchGeneration)
+            await applyLoaded(page, startedAt: fetchGeneration, read: read)
         } catch {
             return TurnRecovery.look(after: error)
         }
@@ -2407,12 +2435,15 @@ final class ConversationModel: Identifiable {
     /// rebuilt `items`.
     @discardableResult
     private func showKept(_ cached: TranscriptCache.Entry?) async -> Bool {
-        guard let cached else { return false }
+        guard let cached, lastFetchedAt == nil, rawMessages.isEmpty else { return false }
+        let initialTurn = inFlightTurnKey
+        let accepted = acceptedHistoryRead
         let messages = turnInFlight ? historyUnderTurn(cached.messages) : cached.messages
         guard !messages.isEmpty else { return false }
         let built = await Self.prepare(messages, hasEarlier: cached.hasEarlier, hidesSilence: botName != nil)
         await preloadImages(for: built)
-        guard items.isEmpty, !isFinishing, !Task.isCancelled else { return false }
+        guard items.isEmpty, rawMessages.isEmpty, !isFinishing, !Task.isCancelled, !isTornDown,
+              initialTurn == inFlightTurnKey, accepted == acceptedHistoryRead else { return false }
         hasEarlierMessages = cached.hasEarlier
         rowsSessionID = cached.sessionID.isEmpty ? sessionID : cached.sessionID
         rebuild(from: messages, built: built)
@@ -2423,6 +2454,9 @@ final class ConversationModel: Identifiable {
 
     /// A message of yours is on its way or being answered.
     private var turnInFlight: Bool { pendingUser != nil || live != nil }
+    private var inFlightTurnKey: String? {
+        pendingUser?.id ?? live?.turn.id
+    }
 
     /// The stored rows from before the turn in flight (`TranscriptBuilder.history`).
     private func historyUnderTurn(_ messages: [SessionMessage]) -> [SessionMessage] {
@@ -2433,8 +2467,8 @@ final class ConversationModel: Identifiable {
     /// sending doesn't wait for it): it goes in above that message rather than being dropped, which
     /// left the chat showing nothing but the message. Only while nothing is shown; the turn's end
     /// brings its stored copy as it always does.
-    private func showHistoryUnderTurn(_ transcript: SessionTranscript) async {
-        guard items.isEmpty, turnInFlight, !isFinishing else { return }
+    private func showHistoryUnderTurn(_ transcript: SessionTranscript, read: Int) async {
+        guard read > acceptedHistoryRead, items.isEmpty, let turn = inFlightTurnKey, !isFinishing else { return }
         if !transcript.sessionID.isEmpty,
            let current = live?.sessionID ?? sessionID,
            current != transcript.sessionID {
@@ -2447,13 +2481,14 @@ final class ConversationModel: Identifiable {
         guard page.changed else { return }
         let built = await Self.prepare(page.messages, hasEarlier: page.hasEarlier, hidesSilence: botName != nil)
         await preloadImages(for: built)
-        guard !Task.isCancelled, items.isEmpty, turnInFlight, !isFinishing else { return }
+        guard !Task.isCancelled, !isTornDown, items.isEmpty, turn == inFlightTurnKey, !isFinishing,
+              read > acceptedHistoryRead else { return }
         if !transcript.sessionID.isEmpty,
            let current = live?.sessionID ?? sessionID,
            current != transcript.sessionID {
             return
         }
-        commitPage(historyTranscript, page)
+        commitPage(historyTranscript, page, read: read)
         rebuild(from: page.messages, built: built)
         loadState = .loaded
         LoadTrace.mark(stableKey, "history under a turn (\(page.messages.count) rows)")
@@ -5559,10 +5594,11 @@ final class ConversationModel: Identifiable {
     private func lookAtHeldTurn(within limit: TimeInterval) async -> TurnRecovery.Look {
         guard let sessionID else { return .gone }
         do {
+            let read = beginHistoryRead()
             let fetchGeneration = rowsGeneration
             let page = try await fetchLatest(sessionID, within: limit)
             guard heldOver != nil, live == nil else { return live == nil ? .stored : .running }
-            await applyLoaded(page, startedAt: fetchGeneration)
+            await applyLoaded(page, startedAt: fetchGeneration, read: read)
         } catch {
             return TurnRecovery.look(after: error)
         }
@@ -6724,11 +6760,13 @@ extension ConversationModel {
                 }
             }
             // The kept copy goes up while the gateway's is asked for (`reload`).
+            var read = beginHistoryRead()
             let kept = opening ? await keptTranscript() : nil
             var fetchGeneration = rowsGeneration
             async let shown: Bool = opening ? showKept(kept) : false
             for attempt in 0..<maxAttempts {
                 do {
+                    if attempt > 0 { read = beginHistoryRead() }
                     let stored: String?
                     if !attaching {
                         // Background sync resolves only from local state: never call
@@ -6798,7 +6836,7 @@ extension ConversationModel {
                             return
                         }
                         guard !isWorking, !isFinishing, live == nil else {
-                            await showHistoryUnderTurn(transcript)
+                            await showHistoryUnderTurn(transcript, read: read)
                             return
                         }
                         let targetSessionID = transcript.sessionID.isEmpty ? stored : transcript.sessionID
@@ -6812,7 +6850,7 @@ extension ConversationModel {
                                 switchingToSessionID = targetSessionID
                             }
                         }
-                        let applied = await applyLoaded(transcript, startedAt: fetchGeneration, canCommit: isStillCanonical)
+                        let applied = await applyLoaded(transcript, startedAt: fetchGeneration, read: read, canCommit: isStillCanonical)
                         if switchingToSessionID == targetSessionID {
                             switchingToSessionID = nil
                         }
@@ -6831,11 +6869,13 @@ extension ConversationModel {
                             }
                             return
                         }
-                        guard applied else {
+                        if !applied {
                             if isWorking || isFinishing || live != nil {
-                                await showHistoryUnderTurn(transcript)
+                                await showHistoryUnderTurn(transcript, read: read)
+                                return
                             }
-                            return
+                            guard attaching, read < acceptedHistoryRead, sessionID == targetSessionID else { return }
+                            reachedHeld = !needsReconcile
                         }
                         if sessionID != targetSessionID {
                             sessionID = targetSessionID
@@ -7721,8 +7761,9 @@ extension ConversationModel {
         resetReadingContinuity()
         live = nil
         // Read like any catch-up, so messages scrolled to stay.
+        let read = beginHistoryRead()
         if botName != nil, let stored = sessionID, let transcript = try? await fetchLatest(stored) {
-            guard await apply(transcript) else { return }
+            guard await apply(transcript, read: read) else { return }
         }
         guard !Task.isCancelled else { return }
         let note = wasReset

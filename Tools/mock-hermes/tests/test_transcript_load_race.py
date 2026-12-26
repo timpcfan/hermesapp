@@ -32,10 +32,14 @@ class TranscriptLoadRaceTests(unittest.TestCase):
         models = (ROOT / "Packages/HermesKit/Sources/HermesKit/Models/SessionModels.swift").read_text()
         transcript = declaration(models, "public struct SessionTranscript: Sendable {")
         members = "\n".join(declaration(conversation, signature) for signature in [
-            "    private func applyLoaded(_ transcript: SessionTranscript) async {",
-            "    private func merge(_ transcript: SessionTranscript) -> [SessionMessage]? {",
+            "    private func applyLoaded(",
+            "    private struct FoldedPage {",
+            "    private func fold(_ transcript:",
+            "    private func commitPage(",
         ])
-        program = STUBS + "\n" + transcript + "\nfinal class Probe {\n" + FIELDS + members + "\n}\n" + RUN
+        members = "\n".join(line for line in members.splitlines() if 'ConnectionLog.logger' not in line)
+        stub = STUBS.replace('// SAME_MESSAGE', declaration(models, '    public func isSameMessage(as other:'))
+        program = stub + "\n" + transcript + "\nfinal class Probe {\n" + FIELDS + members + "\n}\n" + RUN
         with tempfile.TemporaryDirectory(prefix="transcript-race-", dir=os.environ.get("TMPDIR")) as temp:
             path = Path(temp) / "main.swift"
             path.write_text(program)
@@ -46,12 +50,17 @@ class TranscriptLoadRaceTests(unittest.TestCase):
 
 STUBS = r'''
 import Foundation
-public struct SessionMessage: Equatable {
+public struct SessionMessage: Equatable, Sendable {
     var id: Int?
     var role: String = "user"
     var content: String = ""
     var timestamp: Date?
+    struct Call: Equatable, Sendable { var id: String? }
+    var toolCalls: [Call] = []
+    var displayKind: String?, toolCallID: String?, toolName: String?
+    // SAME_MESSAGE
 }
+extension String { var text: String { self } }
 func row(_ id: Int, _ role: String) -> SessionMessage {
     SessionMessage(id: id, role: role, content: "m\(id)")
 }
@@ -64,7 +73,9 @@ FIELDS = r'''
     var sessionID: String? = "s1"
     var hasEarlierMessages = false
     var lastFetchedAt: Date?
-    var rowsGeneration = 0
+    var rowsGeneration = 0, historyRead = 0, acceptedHistoryRead = 0
+    var rowsSessionID: String? = "s1", runtimeSessionID: String?
+    var isTornDown = false
     var isWorking = false
     var isFinishing = false
     var live: String?
@@ -83,7 +94,10 @@ FIELDS = r'''
         rebuilt.append(messages)
     }
     func saveCache() { saved += 1 }
-    func applyPage(_ transcript: SessionTranscript) async { await applyLoaded(transcript) }
+    func applyPage(_ transcript: SessionTranscript) async {
+        historyRead += 1
+        _ = await applyLoaded(transcript, startedAt: rowsGeneration, read: historyRead)
+    }
 '''
 
 RUN = r'''
