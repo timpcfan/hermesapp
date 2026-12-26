@@ -1763,6 +1763,16 @@ struct TranscriptView: View {
         let focus = conversation.searchFocus?.id
         return { current() && self.conversation.searchFocus?.id == focus }
     }
+
+    private func collapsedCall(for item: TranscriptItem) -> UUID? {
+        let calls = TalkCenter.shared.records(for: conversation.sessionID)
+        guard !calls.isEmpty else { return nil }
+        let spans = calls.map { CallFolding.Span(id: $0.id, start: $0.startedAt, end: $0.endedAt) }
+        guard let call = CallFolding.folds([item], spans: spans).rows[item.id], !openCalls.contains(call) else {
+            return nil
+        }
+        return call
+    }
     #endif
 
     private func requestLanding(on item: TranscriptItem, scrolls: Bool = true) {
@@ -1900,12 +1910,8 @@ struct TranscriptView: View {
             #if os(macOS)
             // A collapsed call omits the target or shows only its card at the last turn.
             // Reveal the actual message before scrolling to its display ID.
-            if scrolls {
-                let calls = TalkCenter.shared.records(for: conversation.sessionID)
-                let spans = calls.map { CallFolding.Span(id: $0.id, start: $0.startedAt, end: $0.endedAt) }
-                if let call = CallFolding.folds([all[index]], spans: spans).rows[target.id], !openCalls.contains(call) {
-                    openCalls.insert(call)
-                }
+            if scrolls, let call = collapsedCall(for: all[index]) {
+                openCalls.insert(call)
             }
             #endif
         }
@@ -3720,8 +3726,14 @@ extension TranscriptView {
     }
 
     fileprivate func isRowVisible(_ rowID: String) -> Bool {
-        guard let item = conversation.rows.first(where: { $0.id == rowID }) else { return false }
-        return edge.visibleKeys.contains(conversation.displayID(for: item))
+        guard let item = conversation.rows.first(where: { $0.id == rowID }),
+              edge.visibleKeys.contains(conversation.displayID(for: item)) else { return false }
+        #if os(macOS)
+        // A collapsed call's card reuses its last row's display ID while the row itself is hidden.
+        return collapsedCall(for: item) == nil
+        #else
+        return true
+        #endif
     }
 
     /// Rows came on screen: the new ones above them count as seen, and this device remembers how

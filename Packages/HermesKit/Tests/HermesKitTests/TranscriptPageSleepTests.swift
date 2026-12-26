@@ -216,6 +216,7 @@ struct TranscriptPageSleepTests {
         let counter = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Inbox/UnreadCounter.swift"), encoding: .utf8)
         let collapse = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Transcript/ComposerCollapse.swift"), encoding: .utf8)
         let folding = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Voice/CallFolding.swift"), encoding: .utf8)
+        let quoted = try String(contentsOf: root.appending(path: "Packages/HermesKit/Sources/HermesKit/Inbox/QuotedReply.swift"), encoding: .utf8)
         let marker = try #require(counter.range(of: "public struct NewMessagesMarker:")).lowerBound
         let unread = try String(contentsOf: root.appending(path: "App/Model/UnreadStore.swift"), encoding: .utf8)
         func declaration(_ start: String, in file: String? = nil, indent: Int = 4) throws -> Substring {
@@ -237,14 +238,19 @@ struct TranscriptPageSleepTests {
             init(id: String) { self = .user(id) }
             var id: String { switch self { case .user(let id): id } }
         }
-        struct TalkCenter {
-            static let shared = Self()
+        final class TalkCenter {
+            static let shared = TalkCenter()
             static let call = UUID()
+            var lookups = 0
             struct Record { let id: UUID, startedAt: Date, endedAt: Date }
             func records(for session: String?) -> [Record] {
+                lookups += 1
                 guard session == "fixture" else { return [] }
                 return [Record(id: Self.call, startedAt: .distantPast, endedAt: .distantFuture)]
             }
+        }
+        enum QuotedReply {
+            \#(try declaration("public enum Flash: Sendable", in: quoted))
         }
         enum CallFolding {
             \#(try declaration("public struct Span:", in: folding))
@@ -293,9 +299,16 @@ struct TranscriptPageSleepTests {
             \#(try declaration("public static func isAtEnd(", in: collapse))
         }
         final class Model {
+            struct FlashRequest: Equatable {
+                var rowID: String
+                var count: Int
+                var why: QuotedReply.Flash
+            }
             var rows = [TranscriptItem(id: "row")]
             var inboxKey: String? = "test", stableKey: String? = "test"
             @Observed var searchFocus: SearchFocus? = nil
+            @Observed var flashRequest: FlashRequest? = nil
+            var displayIDs: [String: String] = [:]
             enum State { case loaded, loading }
             var loadState = State.loaded
             var hasEarlierMessages = false, loads = 0
@@ -354,7 +367,10 @@ struct TranscriptPageSleepTests {
             }
             \#(try declaration("func takeOpening(", in: unread))
             func opening(for key: String) async -> Opening? { openingCalls += 1; return takeOpening(key) }
-            func displayID(for row: TranscriptItem) -> String { row.id }
+            func displayID(for row: TranscriptItem) -> String { displayIDs[row.id] ?? row.id }
+            func flash(_ rowID: String, why: QuotedReply.Flash = .shown) {
+                flashRequest = FlashRequest(rowID: rowID, count: (flashRequest?.count ?? 0) + 1, why: why)
+            }
             func markRead(_ key: String) { reads += 1 }
             func seenThrough(_ key: String) -> String? { seenID }
             func setSeenThrough(_ key: String, rowID: String) {
@@ -380,6 +396,7 @@ struct TranscriptPageSleepTests {
             \#(try declaration("private func landOnSearchMatch()"))
             \#(try declaration("private func cancelRowScroll("))
             \#(try declaration("private func rowScrollCheck()"))
+            \#(try declaration("private func collapsedCall("))
             \#(try declaration("private func requestLanding("))
             \#(try declaration("private static func isStableQuoteRowID("))
             \#(try declaration("private func jumpToQuote("))
@@ -387,6 +404,7 @@ struct TranscriptPageSleepTests {
             \#(try declaration("private func scrollPhaseChanged("))
             \#(try declaration("private func land(on target:"))
             \#(try declaration("fileprivate func reveal("))
+            \#(try declaration("fileprivate func isRowVisible("))
             \#(try declaration("fileprivate func jumpToEnd()"))
             \#(try declaration("fileprivate func sawRows("))
             \#(try declaration("private func storedRevision("))
@@ -416,6 +434,7 @@ struct TranscriptPageSleepTests {
                     \#(try declaration(".task(id: checkpointTrigger)", indent: 8))
                     \#(try declaration(".task(id: readTrigger(", indent: 12))
                     \#(try declaration(".task(id: isFrontPage)", indent: 8))
+                    \#(try declaration(".onChange(of: conversation.flashRequest)", indent: 12))
             }
             var isReadingWindow: Bool { isFrontPage }
             \#(try declaration("private var isCurrentWarmSession:"))
@@ -499,6 +518,7 @@ struct TranscriptPageSleepTests {
             static func openingDetail(_ opening: UnreadStore.Opening?) -> String { "" }
             func start() async { await openTranscript() }
             func hide() { stopPageTasks() }
+            func resetLanding() { cancelRowScroll() }
             func show() { edge.warmGeneration += 1; edge.isDisappeared = false }
             var wantsFocus: Bool { voiceOverStillOnLoading }
             func tapQuote(_ rowID: String) {
@@ -1247,9 +1267,54 @@ struct TranscriptPageSleepTests {
             flush(0.25)
             print("probe withdrawn", model.moves, model.loads)
         }
+        func exerciseCardFlash() {
+            let page = Screen()
+            let model = page.conversation
+            let unrelated = UUID()
+            model.rows = ["hidden", "last", "outside"].map(TranscriptItem.init(id:))
+            model.displayIDs = ["last": "alias-last"]
+            page.edge.opened = true
+            page.pageDue = true
+            page.isFollowing = false
+            let host = NSHostingView(rootView: page)
+            host.frame = NSRect(x: 0, y: 0, width: 480, height: 300)
+            func flush(_ delay: TimeInterval = 0.04) {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(delay))
+                host.layoutSubtreeIfNeeded()
+            }
+            func wait(until done: () -> Bool) {
+                let limit = Date().addingTimeInterval(2)
+                while !done(), Date() < limit { flush(0.01) }
+            }
+            flush()
+            let lookupsBeforeScroll = TalkCenter.shared.lookups
+            page.sawRows(["alias-last"])
+            let scrollLookups = TalkCenter.shared.lookups - lookupsBeforeScroll
+            func run(_ label: String, rowID: String, why: QuotedReply.Flash, visibleKeys: [String], expanded: Bool) {
+                page.resetLanding()
+                model.moves = []
+                page.openCalls = expanded ? [unrelated, TalkCenter.call] : [unrelated]
+                page.edge.visibleKeys = visibleKeys
+                let visible = page.isRowVisible(rowID)
+                let expectedKey = model.displayID(for: model.rows.first { $0.id == rowID }!)
+                model.flash(rowID, why: why)
+                wait { page.flashKey == expectedKey }
+                print("probe card-flash", label, visible, model.moves,
+                      page.openCalls.contains(TalkCenter.call), page.openCalls.contains(unrelated),
+                      page.flashKey ?? "-")
+                page.resetLanding()
+            }
+            print("probe card-scroll-lookups", scrollLookups)
+            run("card-shown", rowID: "last", why: .shown, visibleKeys: ["alias-last"], expanded: false)
+            run("card-quoted", rowID: "last", why: .quoted, visibleKeys: ["alias-last"], expanded: false)
+            run("expanded-shown", rowID: "last", why: .shown, visibleKeys: ["alias-last"], expanded: true)
+            run("outside-shown", rowID: "outside", why: .shown, visibleKeys: ["outside"], expanded: false)
+        }
         exerciseHost()
         exerciseUnread()
         exerciseSearch()
+        exerciseCardFlash()
         await Screen().runFoldedLanding("hidden", search: true)
         await Screen().runFoldedLanding("last", search: false)
         await Screen().runFoldedLanding("outside", search: false)
@@ -1279,6 +1344,11 @@ struct TranscriptPageSleepTests {
                           "probe revoked unread [] B", "probe hidden search [] 0", "probe latest [\"Y\"] 1",
                           "probe once [\"Y\"] 1 true", "probe search-Y [\"Y\"] true", "probe hidden loads 1",
                           "probe replacement [\"X\"]", "probe interrupted [\"Y\"] 1", "probe withdrawn [] 1",
+                          "probe card-scroll-lookups 0",
+                          "probe card-flash card-shown false [\"alias-last\"] true true alias-last",
+                          "probe card-flash card-quoted false [] false true alias-last",
+                          "probe card-flash expanded-shown true [] true true alias-last",
+                          "probe card-flash outside-shown true [] false true outside",
                           "probe folded hidden [\"hidden\"] true true",
                           "probe folded last [\"last\"] true true",
                           "probe folded outside [\"outside\"] false true",
