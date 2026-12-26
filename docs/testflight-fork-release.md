@@ -144,6 +144,8 @@ xcrun altool --upload-app -f build/TestFlight-$BUILD/export/Hermes.ipa -t ios \
 
 ## 版本与验证记录
 
+- 2026-12-26: 版本 `1.0`，构建号 `2612261605`，commit `a05a39fd57e23da6b384145e9d8d08d1c27b44cf`，Delivery `0f4609dc-af5d-4ae7-bf76-965652fe6037`（修复撤销后旧消息重现、切换会话时草稿被覆盖和上翻历史时消息混入的问题。）
+
 - 2026-12-26: 版本 `1.0`，构建号 `2612261500`，commit `43737307e503bcbd620463e100bf59a909383bc5`，Delivery `8add5f85-eb2d-483f-b4d3-8cdb618819fa`（修复连续提问时回答归属错误和历史记录回退的问题。）
 
 - 2026-12-26: 版本 `1.0`，构建号 `2612261216`，commit `20237f0b6772f8defd3f2e7aa15960cb593225e2`，Delivery `3a314b18-262b-42fd-b456-686e346dd699`（改进会话切换和未读消息定位，修复访问权限变化时的缓存处理。）
