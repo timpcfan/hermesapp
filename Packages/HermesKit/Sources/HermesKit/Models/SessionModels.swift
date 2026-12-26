@@ -492,6 +492,18 @@ public struct ToolCall: Codable, Sendable, Hashable {
     }
 }
 
+extension KeyedDecodingContainer {
+    /// Skip individual bad rows, but only an empty array can confirm an empty history page.
+    func transcriptRows(forKey key: Key) throws -> [SessionMessage] {
+        let rows = try decode([LossyElement<SessionMessage>].self, forKey: key)
+        let messages = rows.compactMap(\.value)
+        guard rows.isEmpty || !messages.isEmpty else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self, debugDescription: "No readable messages in a nonempty page")
+        }
+        return messages
+    }
+}
+
 struct MessagesEnvelope: Decodable {
     var sessionID: String?
     var data: [SessionMessage]
@@ -504,7 +516,7 @@ struct MessagesEnvelope: Decodable {
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionID = try? c.decodeIfPresent(String.self, forKey: .sessionID)
-        data = try c.decode([LossyElement<SessionMessage>].self, forKey: .data).compactMap(\.value)
+        data = try c.transcriptRows(forKey: .data)
     }
 }
 

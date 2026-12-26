@@ -1626,6 +1626,6 @@ private struct BackendMessagesEnvelope: Decodable {
     init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         sessionID = try? c.decodeIfPresent(String.self, forKey: .sessionID)
-        messages = try c.decode([LossyElement<SessionMessage>].self, forKey: .messages).compactMap(\.value)
+        messages = try c.transcriptRows(forKey: .messages)
     }
 }
