@@ -263,13 +263,30 @@ struct AssistantTurnView: View, Equatable {
         return { listenReading }
     }
 
-    /// Whether this reply has words to read aloud, which is all Listen's button needs to know to
-    /// show. Prose has them by its text; a reply holding a widget is asked as before, because
-    /// only its words say whether it has any.
+    /// The menu can stay open across a widget revision. Ask again when Listen is chosen so
+    /// the text and its privacy flag come from the same current revision.
+    private var menuListen: (@MainActor () -> ListenPlayer.Reading?)? {
+        #if os(macOS)
+        return listen
+        #else
+        guard let reading = listenReading else { return nil }
+        return { reading }
+        #endif
+    }
+
+    /// Only a reply without definite prose needs a widget lookup to decide button visibility.
     private var canListen: Bool {
         guard listenContext != nil else { return false }
         let text = replyText(turn.answer)
         guard !text.isEmpty else { return false }
+        #if os(macOS)
+        // A directive or a fenced widget can consume the first line only if it begins with
+        // whitespace, a colon or a fence marker. Otherwise that line contributes spoken prose.
+        if let first = text.unicodeScalars.first,
+           !CharacterSet.whitespacesAndNewlines.contains(first), first != ":", first != "`", first != "~" {
+            return true
+        }
+        #endif
         // The markers `SpokenWidgets.words` splits on: only a reply with one can be all widgets.
         let holdsWidgets = text.contains("::widget{") || text.contains("```widget") || text.contains("::preview{")
         return !holdsWidgets || listenReading != nil
@@ -338,11 +355,13 @@ struct AssistantTurnView: View, Equatable {
             }
         }
         #endif
-        if let reading = listenReading {
+        if let menuListen {
             if ListenPlayer.shared.isReading(turn.id) {
                 Button("Stop Listening", systemImage: "stop.circle") { ListenPlayer.shared.stop() }
             } else {
-                Button("Listen", systemImage: "speaker.wave.2") { ListenPlayer.shared.play(reading) }
+                Button("Listen", systemImage: "speaker.wave.2") {
+                    if let reading = menuListen() { ListenPlayer.shared.play(reading) }
+                }
             }
         }
         ShareLink(item: turn.copyableText) { Label("Share…", systemImage: "square.and.arrow.up") }

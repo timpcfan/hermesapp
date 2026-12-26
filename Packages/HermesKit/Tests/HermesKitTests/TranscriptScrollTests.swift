@@ -4,6 +4,42 @@ import Testing
 /// Reading back through a long chat holds a few rows around the screen (`docs/chat.md` §4).
 @Suite("Reading back holds a few rows around the screen")
 struct TranscriptScrollTests {
+    @Test("A resident Mac page can retain older rows without changing other clients")
+    func residentPage() {
+        #expect(TranscriptWindow.lastAfterDropBelow(lastVisible: 50, end: 130, keeping: 76) == nil)
+        #expect(TranscriptWindow.lastAfterDropBelow(lastVisible: 50, end: 131, keeping: 76) == 126)
+        #expect(TranscriptWindow.firstAfterDropAbove(firstVisible: 80, first: 1, keeping: 76) == nil)
+        #expect(TranscriptWindow.firstAfterDropAbove(firstVisible: 80, first: 0, keeping: 76) == 4)
+        #expect(TranscriptWindow.lastAfterDropBelow(lastVisible: 50, end: 131) == 54)
+        #expect(TranscriptWindow.firstAfterDropAbove(firstVisible: 80, first: 0) == 76)
+    }
+
+    @Test("A fold only returns to an end the reader was already following")
+    func disclosureFollow() {
+        var follow = TranscriptDisclosureFollow()
+        func finish(distance: Double, canFollow: Bool) -> Bool {
+            follow.finish(distance: distance, canFollow: canFollow)
+        }
+        follow.begin(distance: 0, canFollow: true)
+        follow.begin(distance: 44, canFollow: true) // second tap during the hold
+        #expect(finish(distance: 88, canFollow: true))
+        #expect(!finish(distance: 88, canFollow: true))
+        for start in [3.0, 44, 120, -8] {
+            follow.begin(distance: start, canFollow: true)
+            #expect(!finish(distance: 80, canFollow: true))
+        }
+        follow.begin(distance: 0, canFollow: true)
+        follow.cancel() // a drag or a different chat takes over
+        follow.begin(distance: 44, canFollow: true)
+        #expect(!finish(distance: 80, canFollow: true))
+        follow.begin(distance: 0, canFollow: false)
+        #expect(!finish(distance: 44, canFollow: true))
+        follow.begin(distance: 0, canFollow: true)
+        #expect(!finish(distance: 44, canFollow: false))
+        follow.begin(distance: 0, canFollow: true)
+        #expect(!finish(distance: 0, canFollow: true))
+    }
+
     @Test("Rows below the screen stay until there are more than a few past it")
     func dropBelow() {
         // On screen through row 50: four rows past it stay, and up to three more may wait.

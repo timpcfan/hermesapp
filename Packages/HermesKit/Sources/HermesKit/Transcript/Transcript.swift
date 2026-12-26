@@ -1366,6 +1366,24 @@ public enum TranscriptBuilder {
     }
 }
 
+/// One intent for a run of taps. A second tap may already be above the new end.
+public struct TranscriptDisclosureFollow {
+    private var resumes = false
+
+    public init() {}
+
+    public mutating func begin(distance: Double, canFollow: Bool) {
+        resumes = canFollow && (resumes || abs(distance) <= 2)
+    }
+
+    public mutating func cancel() { resumes = false }
+
+    public mutating func finish(distance: Double, canFollow: Bool) -> Bool {
+        defer { cancel() }
+        return resumes && canFollow && distance > 0.5
+    }
+}
+
 /// How many rows a chat holds around the screen while the reader scrolls back through it
 /// (`docs/chat.md` §4, "Reading back"). Every row held costs every frame of a scroll, so the rows
 /// the reader is leaving go once they're a few past the screen, and rows come back a few screens
@@ -1389,15 +1407,15 @@ public enum TranscriptWindow {
 
     /// Reading back up: the row that becomes the window's last, or nil while the rows below the
     /// screen are still few. `end` is one past the window's last row.
-    public static func lastAfterDropBelow(lastVisible: Int, end: Int) -> Int? {
-        let target = lastVisible + keptBeyond
+    public static func lastAfterDropBelow(lastVisible: Int, end: Int, keeping: Int = keptBeyond) -> Int? {
+        let target = lastVisible + keeping
         return end - 1 - target >= dropSlack ? target : nil
     }
 
     /// Reading back down: the row that becomes the window's first, or nil while the rows above the
     /// screen are still few.
-    public static func firstAfterDropAbove(firstVisible: Int, first: Int) -> Int? {
-        let target = firstVisible - keptBeyond
+    public static func firstAfterDropAbove(firstVisible: Int, first: Int, keeping: Int = keptBeyond) -> Int? {
+        let target = firstVisible - keeping
         return target - first >= dropSlack ? target : nil
     }
 

@@ -39,7 +39,7 @@ private enum AppProbe {
         return String(source[start.lowerBound..<index])
     }
 
-    static func run(_ program: String) throws -> String {
+    static func run(_ program: String, debugEnvironment: [String: String]? = nil) throws -> String {
         let directory = FileManager.default.temporaryDirectory
             .appending(path: "hermes-app-probe-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -50,6 +50,10 @@ private enum AppProbe {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
         process.arguments = ["swift", file.path]
+        if let debugEnvironment {
+            process.arguments = ["swift", "-DDEBUG", file.path]
+            process.environment = ProcessInfo.processInfo.environment.merging(debugEnvironment) { _, value in value }
+        }
         let pipe = Pipe()
         process.standardOutput = pipe
         process.standardError = pipe
@@ -98,6 +102,816 @@ struct AppBehaviorProbeTests {
         """#
         let output = try AppProbe.run(program)
         #expect(output.contains("needs gateway\nunsupported\ntrue video.fill\nsynthetic\nover limit\nstaged true true\ncleaned true"))
+    }
+
+    #if os(macOS)
+    @Test func macResidentScrollYieldsToReversalAndJump() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        let entry = TranscriptCollection.Entry(id: .message("same"), content: AnyView(Text("body").frame(height: 1600)))
+        var phases: [ScrollPhase] = []
+        let data = TranscriptCollection(entries: [entry], column: 360, spacing: 8, topPadding: 4, bottomPadding: 4, runway: 0, following: { false }, attach: { _ in }, phase: { phases.append($0) }, changed: { _,_,_ in })
+        scroll.update(data, environment: EnvironmentValues())
+        scroll.move(to: .point(400))
+        for _ in 0..<3 {
+            scroll.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+        }
+        let layer = scroll.documentView!.layer!
+        let sentinel = CABasicAnimation(keyPath: "opacity")
+        sentinel.fromValue = 1
+        sentinel.toValue = 1
+        sentinel.duration = 4
+        layer.add(sentinel, forKey: "other")
+        func wheel(_ pixels: Int32) {
+            let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: pixels, wheel2: 0, wheel3: 0)!
+            scroll.scrollWheel(with: NSEvent(cgEvent: event)!)
+        }
+        func corrections() -> [CABasicAnimation] {
+            (layer.animationKeys() ?? []).compactMap { layer.animation(forKey: $0) as? CABasicAnimation }.filter { $0.keyPath == "position.y" }
+        }
+        let initialTop = scroll.contentView.bounds.minY
+        wheel(8)
+        let delta = scroll.contentView.bounds.minY - initialTop
+        let shifts = corrections()
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSWorkspace.shared.isVoiceOverEnabled
+        print("native", delta == -8, "shifts", shifts.count == (reduced ? 0 : 1))
+        if let shift = shifts.first {
+            print("bounded", shift.duration > 0 && shift.duration <= 2.5 / 60 && shift.isAdditive)
+        } else { print("bounded", reduced) }
+        let burstStart = scroll.contentView.bounds.minY
+        for _ in 0..<12 { wheel(8) }
+        let burstEnd = scroll.contentView.bounds.minY
+        let pending = corrections()
+        let bounded = pending.allSatisfy {
+            $0.isAdditive && $0.duration <= 2.5 / 60 && ($0.fromValue as? NSNumber)?.doubleValue == -8
+        }
+        print("burst", burstEnd == burstStart - 96, bounded, reduced || !pending.isEmpty)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        let time = layer.convertTime(CACurrentMediaTime(), from: nil)
+        let moving = corrections().contains { $0.beginTime + $0.duration > time }
+        print("settled", !moving, scroll.contentView.bounds.minY == burstEnd)
+        wheel(8)
+        wheel(-8)
+        let signs = corrections().compactMap { ($0.fromValue as? NSNumber)?.doubleValue }
+        print("direction", reduced ? signs.isEmpty : signs == [8])
+        scroll.move(to: .bottom)
+        print("jump", corrections().count, layer.animation(forKey: "other") != nil)
+        wheel(8)
+        scroll.stop()
+        print("stop", corrections().count, layer.animation(forKey: "other") != nil)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        print("balanced", phases.last == .idle, phases.filter { $0 == .idle }.count == phases.filter { $0 == .interacting }.count)
+        """#)
+        #expect(result.contains("native true shifts true"))
+        #expect(result.contains("bounded true"))
+        #expect(result.contains("burst true true true"))
+        #expect(result.contains("settled true true"))
+        #expect(result.contains("direction true"))
+        #expect(result.contains("jump 0 true"))
+        #expect(result.contains("stop 0 true"))
+        #expect(result.contains("balanced true true"))
+    }
+
+    @Test func macResidentListenReadsWidgetWordsOnlyWhenNeeded() throws {
+        let source = try AppProbe.source("App/Views/Chat/AssistantTurnView.swift")
+        let start = try #require(source.range(of: "private var listenReading:"))
+        let end = try #require(source.range(of: "private func replyText(", range: start.upperBound..<source.endIndex))
+        let menu = try #require(source.range(of: "private var replyMenu:"))
+        let beginActions = try #require(source.range(of: "#endif", range: menu.upperBound..<source.endIndex))
+        let endActions = try #require(source.range(of: "ShareLink(item:", range: beginActions.upperBound..<source.endIndex))
+        // Run both button builders with a counting store. Rendering a reply that starts with prose
+        // should not observe the whole store. At activation, even a newer private revision must win.
+        let program = #"""
+        import Foundation
+        enum WidgetSettings { static let rendersInlineBlocks = true }
+        struct Words { let text: String; let isPrivate: Bool }
+        final class Store {
+            var calls = 0
+            var value: Words?
+            func payload(_ id: String) -> Words? { calls += 1; return value }
+        }
+        struct Host { let store: Store }
+        enum SpokenWidgets {
+            static func words(of text: String, inlineWidgets: Bool, stored: (String) -> Words?) -> Words {
+                if text.hasPrefix("```") || text.hasPrefix("~~~") { return Words(text: "", isPrivate: true) }
+                if text.contains("::widget{") { return stored("w_probe01") ?? Words(text: "", isPrivate: true) }
+                return Words(text: text, isPrivate: false)
+            }
+        }
+        @MainActor final class ListenPlayer {
+            struct Reading { let id: String; let text: String; let context: String; let isPrivate: Bool }
+            static let shared = ListenPlayer()
+            var playing = false
+            func isReading(_ id: String) -> Bool { playing }
+            func stop() { print("stopped") }
+            func play(_ value: Reading) { print(value.text, value.isPrivate) }
+        }
+        @MainActor struct Actions {
+            final class Capture {
+                var activate: (() -> Void)?
+                var label = "-"
+            }
+            let capture = Capture()
+            func Button(_ label: String, systemImage: String, action: @escaping () -> Void) {
+                capture.label = label
+                capture.activate = action
+            }
+            var footerAction: (@MainActor () -> ListenPlayer.Reading?)? { listen }
+            struct Turn { let answer: String; let id = "t" }
+            let turn: Turn, widgetHost: Host?, listenContext: String?
+            init(_ text: String, _ store: Store, context: String? = "available") {
+                turn = Turn(answer: text); widgetHost = Host(store: store); listenContext = context
+            }
+            func replyText(_ text: String) -> String { text }
+            \#(source[start.lowerBound..<end.lowerBound])
+            func show() { \#(source[beginActions.upperBound..<endActions.lowerBound]) }
+            func check() {
+                show()
+                let footer = listen
+                print(capture.label, footer != nil, widgetHost!.store.calls)
+            }
+        }
+        @MainActor func run() {
+            let directive = "::widget{id=\"w_probe01\"}"
+            let text = "## 今日进展\n\n" + directive
+            let store = Store(); store.value = Words(text: "before", isPrivate: false)
+            let row = Actions(text, store)
+            row.show()
+            let footer = row.footerAction
+            print(row.capture.label, footer != nil, store.calls)
+            store.value = Words(text: "after", isPrivate: true)
+            row.capture.activate?()
+            if let latest = footer?() { print(latest.text, latest.isPrivate) }
+            Actions(directive, Store()).check()
+            Actions("  " + directive, Store()).check()
+            Actions("```widget\ninvalid\n```", Store()).check()
+            Actions("~~~widget\ninvalid\n~~~\n" + directive, Store()).check()
+            Actions("", Store()).check()
+            Actions(text, Store(), context: nil).check()
+            let card = Store(); card.value = Words(text: "widget words", isPrivate: true)
+            Actions(directive, card).check()
+            let stop = Actions(text, Store()); ListenPlayer.shared.playing = true
+            stop.show(); stop.capture.activate?()
+        }
+        await MainActor.run { run() }
+        """#
+        let output = try AppProbe.run(program)
+        let expected = ["Listen true 0", "after true", "after true", "- false 2", "- false 2", "- false 0",
+                        "- false 0", "- false 0", "- false 0", "Listen true 2", "stopped"]
+        #expect(output.split(separator: "\n").map(String.init) == expected)
+    }
+
+    @Test func macResidentHistoryMeasuresOnItsReadingPage() throws {
+        // Observe AppKit at the point the real renderer asks for a size. The first page and
+        // the zero-height tail keep their existing sizing paths.
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift").replacingOccurrences(
+            of: "private typealias Host = NSHostingView<TranscriptHostRoot>",
+            with: #"""
+            private final class Host: NSHostingView<TranscriptHostRoot> {
+                override var fittingSize: NSSize {
+                    let page = (window?.contentView as? NSScrollView)?.documentView
+                    print("measure", page != nil && page === superview)
+                    return super.fittingSize
+                }
+            }
+            """#)
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        var geometry = TranscriptPlacement()
+        func show(from first: Int) {
+            let rows = (first..<12).map { i in
+                TranscriptCollection.Entry(id: .message(String(i)), content: AnyView(Text(String(i)).frame(height: 64)))
+            }
+            let data = TranscriptCollection(entries: rows, column: 360, spacing: 8, topPadding: 4, bottomPadding: 4, runway: 0,
+                following: { false }, attach: { _ in }, phase: { _ in }, changed: { frames, _, _ in geometry = frames })
+            scroll.update(data, environment: EnvironmentValues())
+            for _ in 0..<4 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.015))
+            }
+        }
+        scroll.move(to: .point(180))
+        show(from: 4)
+        let original = scroll.documentView!.subviews
+        let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: 8, wheel2: 0, wheel3: 0)!
+        scroll.scrollWheel(with: NSEvent(cgEvent: event)!)
+        func anchor() -> CGFloat { geometry.frames["6"]!.minY - scroll.contentView.bounds.minY }
+        let old = anchor()
+        show(from: 0)
+        print("stable", abs(anchor() - old) < 0.5, original.allSatisfy { $0.superview === scroll.documentView }, scroll.documentView!.subviews.count)
+        scroll.stop()
+        """#)
+        let measurements = result.split(separator: "\n").filter { $0.hasPrefix("measure ") }
+        #expect(measurements.count == 12)
+        #expect(measurements.prefix(8).allSatisfy { $0 == "measure false" })
+        #expect(measurements.suffix(4).allSatisfy { $0 == "measure true" })
+        #expect(result.contains("stable true true 12"))
+    }
+
+    @Test func macResidentClipMovementLeavesDistantRowsAlone() throws {
+        // Observe layouts from AppKit without changing what a row measures or draws.
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift").replacingOccurrences(
+            of: "private typealias Host = NSHostingView<TranscriptHostRoot>",
+            with: #"""
+            private final class Host: NSHostingView<TranscriptHostRoot> {
+                override func layout() {
+                    if let clip = enclosingScrollView?.contentView.bounds,
+                       !frame.intersects(clip.insetBy(dx: 0, dy: -clip.height)) {
+                        Counter.distant += 1
+                    }
+                    super.layout()
+                }
+            }
+            """#)
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        @MainActor enum Counter { static var distant = 0 }
+        NSApplication.shared.setActivationPolicy(.prohibited)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        var geometry = TranscriptPlacement()
+        func settle() {
+            scroll.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.012))
+        }
+        func show(firstHeight: CGFloat) {
+            let entries = (0..<40).map { i in
+                TranscriptCollection.Entry(id: .message(String(i)), content: AnyView(Text(String(i)).frame(height: i == 0 ? firstHeight : 64)))
+            }
+            scroll.update(TranscriptCollection(entries: entries, column: 360, spacing: 8, topPadding: 4, bottomPadding: 4, runway: 0,
+                following: { false }, attach: { _ in }, phase: { _ in }, changed: { frames, _, _ in geometry = frames }), environment: EnvironmentValues())
+            for _ in 0..<8 { settle() }
+        }
+        scroll.move(to: .row("20", 0))
+        show(firstHeight: 64)
+        let clip = scroll.contentView
+        let top = clip.bounds.minY
+        let original = scroll.documentView!.subviews
+        print("measured", original.count, top > 1000, MainActor.assumeIsolated { Counter.distant > 0 })
+        MainActor.assumeIsolated { Counter.distant = 0 }
+        for _ in 0..<12 {
+            clip.scroll(to: NSPoint(x: 0, y: clip.bounds.minY - 8))
+            scroll.reflectScrolledClipView(clip)
+            settle()
+        }
+        // Allow a single queued layout sweep, never a sweep for each tick.
+        print("scrolled", top - clip.bounds.minY, "distant", MainActor.assumeIsolated { Counter.distant })
+        func anchor() -> CGFloat { geometry.frames["20"]!.minY - clip.bounds.minY }
+        let prior = anchor()
+        show(firstHeight: 108)
+        print("changed", geometry.frames["0"]!.height, abs(anchor() - prior) < 0.5, original.allSatisfy { $0.superview === scroll.documentView })
+        scroll.stop()
+        """#)
+        #expect(result.contains("measured 40 true true"))
+        #expect(result.contains("scrolled 96.0 distant "))
+        let count = try #require(result.split(separator: "\n").first { $0.hasPrefix("scrolled ") }?.split(separator: " ").last.flatMap { Int($0) })
+        #expect(count <= 40)
+        #expect(result.contains("changed 108.0 true true"))
+    }
+
+    @Test func macResidentHoldsSelectedTextAsTheTailGrows() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 520, height: 360), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        let text = NSTextView(frame: NSRect(x: 0, y: 0, width: 380, height: 640))
+        text.isEditable = false
+        text.isSelectable = true
+        text.isVerticallyResizable = false
+        text.string = String(repeating: "A selectable line of text\n", count: 36)
+        struct Answer: NSViewRepresentable {
+            func makeNSView(context: Context) -> NSTextView { text }
+            func updateNSView(_ view: NSTextView, context: Context) {}
+        }
+        func settle() {
+            for _ in 0..<4 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+        }
+        func render(_ h: CGFloat) {
+            let row = TranscriptCollection.Entry(id: .message("reply"), content: AnyView(Answer().frame(height: 640)))
+            let tail = TranscriptCollection.Entry(id: .tail, content: AnyView(Color.blue.frame(height: h)))
+            let data = TranscriptCollection(entries: [row, tail], column: 380, spacing: 8, topPadding: 4, bottomPadding: 4,
+                runway: 0, following: { true }, attach: { _ in }, phase: { _ in }, changed: { _, _, _ in })
+            scroll.update(data, environment: EnvironmentValues())
+            settle()
+        }
+        func atEnd() -> Bool { scroll.contentView.bounds.maxY == scroll.documentView!.frame.height }
+        render(16)
+        let ready = window.makeFirstResponder(text)
+        let selected = NSRange(location: 610, length: 14)
+        for tracking in [true, false] {
+            text.setSelectedRanges([NSValue(range: selected)], affinity: .downstream, stillSelecting: tracking)
+        }
+        settle()
+        let start = scroll.contentView.bounds.minY
+        print("selected", ready, window.firstResponder === text, atEnd(), start > 0)
+        var offsets: [CGFloat] = []
+        for height in [22, 28, 34, 40] {
+            render(CGFloat(height))
+            offsets.append(scroll.contentView.bounds.minY - start)
+        }
+        window.setContentSize(NSSize(width: 520, height: 315))
+        settle()
+        offsets.append(scroll.contentView.bounds.minY - start)
+        print("held", offsets.allSatisfy { abs($0) < 0.5 }, text.selectedRange() == selected, offsets)
+        scroll.move(to: .bottom)
+        settle()
+        let jumped = atEnd()
+        text.setSelectedRange(NSRange(location: 0, length: 0))
+        render(54)
+        print("resumed", jumped, atEnd())
+        scroll.stop()
+        """#)
+        #expect(result.contains("selected true true true true"))
+        #expect(result.contains("held true true"))
+        #expect(result.contains("resumed true true"))
+    }
+
+    @Test func macResidentDrawsUnderTheComposerAndKeepsTheEndReadable() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 800, height: 540), styleMask: [.borderless], backing: .buffered, defer: false)
+        var view: TranscriptCollectionScroll!
+        var logical = CGSize.zero
+        var doc: CGFloat = 0
+        var pt: CGFloat = 0
+        var following = false
+        var composerBox = CGRect.zero
+        var chipBox = CGRect.zero
+        var jumpBox = CGRect.zero
+        struct Surface: View {
+            let chip: Bool
+            let composer: CGFloat
+            var body: some View {
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                    ScrollView { Color.green.frame(height: 1800) }
+                        .nativeTranscript(uniqueIDs: true) {
+                            TranscriptCollection(entries: [.init(id: .message("body"), content: AnyView(Color.green.frame(height: 1800)))],
+                                column: 720, spacing: 30, topPadding: 20, bottomPadding: 42, runway: 0, following: { following },
+                                attach: { view = $0 }, phase: { _ in }, changed: { layout, top, size in
+                                    logical = size
+                                    doc = layout.height
+                                    pt = top
+                                 })
+                        }
+                        .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
+                        .overlay(alignment: .bottom) {
+                            Color.red.frame(width: 42, height: 42)
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { jumpBox = $0 }
+                                .padding(.bottom, 12)
+                        }
+                }
+                .safeAreaBar(edge: .bottom) {
+                    VStack(spacing: 10) {
+                        if chip {
+                            HStack { Spacer(); Color.orange.frame(width: 54, height: 35)
+                                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { chipBox = $0 } }
+                        }
+                        Color.gray.frame(height: composer)
+                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { composerBox = $0 }
+                    }.padding(.bottom, 6)
+                }
+                .safeAreaBar(edge: .top) { Color.gray.frame(height: 44) }
+            }
+        }
+        let root = NSHostingView(rootView: Surface(chip: true, composer: 100))
+        root.sizingOptions = []
+        window.contentView = root
+        func settle() {
+            for _ in 0..<6 {
+                root.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            }
+        }
+        func sample(_ chip: Bool, _ composer: CGFloat) {
+            root.rootView = Surface(chip: chip, composer: composer)
+            settle()
+            guard let scroll = view else { return }
+            let clip = scroll.contentView
+            let rect = clip.convert(clip.bounds, to: root)
+            let bottom = root.isFlipped ? rect.maxY : root.bounds.height - rect.minY
+            let bar = chip ? chipBox.minY : composerBox.minY
+            let extends = abs(bottom - root.bounds.height) < 0.5 && bottom - scroll.contentInsets.bottom == bar
+            let aligned = logical.height == bar - 44 && jumpBox.maxY == bar - 12
+            let atEnd = pt + logical.height == doc && clip.bounds.minY == pt
+            print("sample", extends, aligned, following ? atEnd : pt == 670, bottom, bar, pt)
+        }
+        settle()
+        view.move(to: .point(670))
+        settle()
+        sample(true, 100)
+        sample(false, 100)
+        sample(true, 150)
+        following = true
+        view.move(to: .bottom)
+        settle()
+        sample(true, 150)
+        sample(false, 100)
+        sample(true, 100)
+        view.stop()
+        """#)
+        let samples = result.split(separator: "\n").filter { $0.hasPrefix("sample ") }
+        #expect(samples.count == 6)
+        #expect(samples.allSatisfy { $0.hasPrefix("sample true true true ") })
+    }
+
+    @Test func macResidentRoutesVerticalWheelThroughWideTables() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 390), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        // A finished reply embeds wide Markdown blocks in a separate host in its NSTextView.
+        let reply = NSTextView(frame: NSRect(x: 0, y: 0, width: 500, height: 1600))
+        reply.isEditable = false
+        reply.isVerticallyResizable = false
+        reply.isHorizontallyResizable = false
+        struct Reply: NSViewRepresentable {
+            func makeNSView(context: Context) -> NSTextView { reply }
+            func updateNSView(_ view: NSTextView, context: Context) {}
+        }
+        let table = NSHostingView(rootView: ScrollView(.horizontal, showsIndicators: false) {
+            Text("Wide table").frame(width: 1200, height: 180)
+        }.textSelection(.enabled))
+        table.sizingOptions = []
+        table.frame = NSRect(x: 0, y: 500, width: 500, height: 180)
+        reply.addSubview(table)
+        let row = TranscriptCollection.Entry(id: .message("answer"), content: AnyView(Reply().frame(height: 1600)))
+        let data = TranscriptCollection(entries: [row], column: 500, spacing: 8, topPadding: 4, bottomPadding: 4,
+            runway: 0, following: { false }, attach: { _ in }, phase: { _ in }, changed: { _, _, _ in })
+        scroll.update(data, environment: EnvironmentValues())
+        scroll.move(to: .point(400))
+        func settle() {
+            scroll.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.15))
+        }
+        settle()
+        func wheel(at point: CGPoint, x: Int32, y: Int32) {
+            let target = scroll.hitTest(table.convert(point, to: nil))!
+            let inner = target.enclosingScrollView!
+            let before = scroll.contentView.bounds.minY
+            let left = inner.contentView.bounds.minX
+            let cg = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: y, wheel2: x, wheel3: 0)!
+            let pointOnScreen = window.convertPoint(toScreen: table.convert(point, to: nil))
+            cg.location = CGPoint(x: pointOnScreen.x, y: NSScreen.screens.first!.frame.height - pointOnScreen.y)
+            // Unphased mouse wheel vertically, a trackpad gesture horizontally.
+            for phase: Int64 in x == 0 ? [0] : [1, 2, 4] {
+                cg.setIntegerValueField(.scrollWheelEventScrollPhase, value: phase)
+                target.scrollWheel(with: NSEvent(cgEvent: cg)!)
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+            settle()
+            let dy = scroll.contentView.bounds.minY - before
+            let dx = inner.contentView.bounds.minX - left
+            let correct = x == 0 ? (dy == -CGFloat(y) && dx == 0) : (dy == 0 && dx > 0)
+            print("route", inner !== scroll, correct, dx, dy)
+        }
+        wheel(at: CGPoint(x: 70, y: 90), x: -22, y: 0)
+        wheel(at: CGPoint(x: 50, y: 14), x: 0, y: -18)
+        wheel(at: CGPoint(x: 60, y: 90), x: 0, y: 18)
+        wheel(at: CGPoint(x: 489, y: 170), x: 0, y: -18)
+        scroll.stop()
+        """#)
+        let routes = result.split(separator: "\n").filter { $0.hasPrefix("route ") }
+        #expect(routes.count == 4)
+        #expect(routes.allSatisfy { $0.hasPrefix("route true true ") })
+    }
+
+    @Test func macResidentKeepsStreamingTextAtTheRowTopDuringResize() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        struct FirstLine: NSViewRepresentable {
+            let marker: NSView
+            func makeNSView(context: Context) -> NSView { marker }
+            func updateNSView(_ view: NSView, context: Context) {}
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        let page = scroll.documentView!
+        let marker = NSView()
+        var previous: CGFloat = 0
+        var shifts: [CGFloat] = []
+        func show(_ lines: Int, following: Bool = false) {
+            let text = Text(Array(repeating: "stream", count: lines).joined(separator: "\n"))
+                .overlay(alignment: .topLeading) { FirstLine(marker: marker).frame(width: 1, height: 1) }
+            let entry = TranscriptCollection.Entry(id: .message("answer"), content: AnyView(text))
+            let data = TranscriptCollection(entries: [entry], column: 360, spacing: 8, topPadding: 4, bottomPadding: 4,
+                runway: 0, following: { following }, attach: { _ in }, phase: { _ in }, changed: { layout, _, _ in
+                    guard let frame = layout.frames["answer"], frame.height != previous else { return }
+                    // Sample the first placement, before another layout can hide a jump within the row.
+                    if previous > 0, marker.window === window {
+                        shifts.append(marker.convert(marker.bounds, to: page).minY - frame.minY)
+                    }
+                    previous = frame.height
+                })
+            scroll.update(data, environment: EnvironmentValues())
+            for _ in 0..<4 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+        }
+        show(2)
+        show(3)
+        show(4)
+        print("held", shifts.count == 2, scroll.contentView.bounds.minY == 0)
+        show(24, following: true)
+        show(25, following: true)
+        print("following", shifts.count == 4, scroll.contentView.bounds.minY > 0, scroll.contentView.bounds.maxY == page.frame.height)
+        show(3)
+        print("stable", shifts.count == 5 && shifts.allSatisfy { abs($0) <= 0.5 }, shifts)
+        scroll.stop()
+        """#)
+        #expect(result.contains("held true true"))
+        #expect(result.contains("following true true true"))
+        #expect(result.contains("stable true"))
+    }
+
+    @Test func macResidentTailCanReturnAfterItsHeightWasZero() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        func show(_ height: CGFloat) {
+            let message = TranscriptCollection.Entry(id: .message("same"), content: AnyView(Text("body").frame(height: 400)))
+            let tail = TranscriptCollection.Entry(id: .tail, content: AnyView(VStack {
+                if height > 0 { Text("follow up").frame(height: height) }
+            }))
+            let data = TranscriptCollection(entries: [message, tail], column: 360, spacing: 8, topPadding: 4, bottomPadding: 4, runway: 0, following: { true }, attach: { _ in }, phase: { _ in }, changed: { _,_,_ in })
+            scroll.update(data, environment: EnvironmentValues())
+            for _ in 0..<4 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+            let page = scroll.documentView!
+            print("tail", Int(height), page.subviews.count, Int(page.frame.height), Int(scroll.contentView.bounds.maxY))
+        }
+        show(0)
+        show(64)
+        show(0)
+        show(112)
+        scroll.stop()
+        """#)
+        #expect(result.components(separatedBy: "tail 0 1 408 408").count == 3)
+        #expect(result.contains("tail 64 2 480 480"))
+        #expect(result.contains("tail 112 2 528 528"))
+    }
+
+    @Test func macTranscriptReusesTheSelectionAndUpdatesStreamingText() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        struct SampleText: NSViewRepresentable {
+            var string: String
+            func makeNSView(context: Context) -> NSTextView {
+                let view = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 48))
+                view.isEditable = false
+                view.isSelectable = true
+                return view
+            }
+            func updateNSView(_ view: NSTextView, context: Context) {
+                guard view.string != string else { return }
+                let old = view.selectedRange()
+                view.string = string
+                if NSMaxRange(old) <= view.string.utf16.count { view.setSelectedRange(old) }
+            }
+        }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        func show(_ string: String, height: CGFloat = 48, column: CGFloat = 360) {
+            let message = SampleText(string: string).frame(maxWidth: .infinity).frame(height: height)
+            let entry = TranscriptCollection.Entry(id: .message("same"), content: AnyView(message))
+            let data = TranscriptCollection(entries: [entry], column: column, spacing: 8, topPadding: 4, bottomPadding: 4, runway: 0, following: {false}, attach: {_ in}, phase: {_ in}, changed: {_,_,_ in})
+            scroll.update(data, environment: EnvironmentValues())
+            for _ in 0..<4 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+        }
+        func label(_ view: NSView) -> NSTextView? {
+            if let text = view as? NSTextView { return text }
+            for subview in view.subviews { if let value = label(subview) { return value } }
+            return nil
+        }
+        show("one")
+        if let first = label(scroll.documentView!) {
+            print("initial", first.string)
+            first.setSelectedRange(NSRange(location: 0, length: 3))
+            show("one more")
+            print("stream", label(scroll.documentView!)?.string ?? "missing")
+            show("one more line", height: 88)
+            print("final", label(scroll.documentView!)?.string ?? "missing", label(scroll.documentView!) === first, first.selectedRange().length, Int(scroll.documentView!.subviews.first?.frame.height ?? 0))
+            show("one more line", height: 88, column: 284)
+            print("resize", label(scroll.documentView!) === first, Int(first.frame.width))
+        } else { print("missing first view") }
+        scroll.stop()
+        """#)
+        #expect(result.contains("initial one"))
+        #expect(result.contains("stream one more"))
+        #expect(result.contains("final one more line true 3 88"))
+        #expect(result.contains("resize true 284"))
+    }
+
+    @Test func macResidentJumpAnimatesAndYieldsToAnotherMove() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        func settle() {
+            for _ in 0..<3 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+        }
+        func show(_ keys: [String]) {
+            let rows: [TranscriptCollection.Entry] = keys.map { id in
+                .init(id: .message(id), content: AnyView(Text(id).frame(height: id == "before" || id == "after" ? 600 : 80)))
+            }
+            let data = TranscriptCollection(entries: rows, column: 360, spacing: 0, topPadding: 0, bottomPadding: 0, runway: 0, following: { false }, attach: { _ in }, phase: { _ in }, changed: { _,_,_ in })
+            scroll.update(data, environment: EnvironmentValues())
+            settle()
+        }
+        show(["before", "quoted", "after"])
+        let center = 640 - scroll.contentView.bounds.height / 2
+        let reduced = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion || NSWorkspace.shared.isVoiceOverEnabled
+        scroll.move(to: .row("quoted", 0.5, animated: true))
+        settle()
+        let mid = scroll.contentView.bounds.minY
+        print("moving", reduced ? abs(mid - center) < 1 : mid > 0 && mid < center)
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+        print("landed", abs(scroll.contentView.bounds.minY - center) < 1)
+        scroll.move(to: .row("after", 0.5, animated: true))
+        settle()
+        scroll.move(to: .point(90))
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+        print("override", abs(scroll.contentView.bounds.minY - 90) < 1)
+        scroll.move(to: .point(0))
+        settle()
+        scroll.move(to: .row("quoted", 0.5, animated: true))
+        let deadline = Date(timeIntervalSinceNow: 0.38)
+        while scroll.contentView.bounds.minY < 1, Date() < deadline {
+            _ = RunLoop.main.run(mode: .default, before: deadline)
+        }
+        let beforePrepend = scroll.contentView.bounds.minY
+        print("before prepend", reduced ? abs(beforePrepend - center) < 1 : beforePrepend > 0 && beforePrepend < center)
+        show(["history", "before", "quoted", "after"])
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.38))
+        print("prepended", abs(scroll.contentView.bounds.minY - center - 80) < 1)
+        scroll.stop()
+        """#)
+        #expect(result.contains("moving true"))
+        #expect(result.contains("landed true"))
+        #expect(result.contains("override true"))
+        #expect(result.contains("before prepend true"))
+        #expect(result.contains("prepended true"))
+    }
+
+    @Test func macResidentJumpWaitsForTheRequestedRowInTheNextUpdate() throws {
+        let renderer = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let result = try AppProbe.run(#"""
+        \#(renderer)
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 280), styleMask: [.borderless], backing: .buffered, defer: false)
+        let scroll = TranscriptCollectionScroll(frame: window.contentView!.bounds)
+        window.contentView = scroll
+        scroll.install()
+        func settle() {
+            for _ in 0..<3 {
+                scroll.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.025))
+            }
+        }
+        func show(_ key: String) {
+            let rows: [TranscriptCollection.Entry] = ["before", key, "after"].map { id in
+                .init(id: .message(id), content: AnyView(Text(id).frame(height: id == "before" || id == "after" ? 600 : 80)))
+            }
+            let data = TranscriptCollection(entries: rows, column: 360, spacing: 0, topPadding: 0, bottomPadding: 0, runway: 0, following: { false }, attach: { _ in }, phase: { _ in }, changed: { _,_,_ in })
+            scroll.update(data, environment: EnvironmentValues())
+            settle()
+        }
+        show("original")
+        let center = 640 - scroll.contentView.bounds.height / 2
+        scroll.move(to: .row("quoted", 0.5))
+        settle()
+        show("quoted")
+        print("delayed", abs(scroll.contentView.bounds.minY - center) < 1)
+        scroll.move(to: .row("gone", 0.5))
+        settle()
+        scroll.move(to: .point(50))
+        settle()
+        show("gone")
+        print("replaced", abs(scroll.contentView.bounds.minY - 50) < 1)
+        scroll.move(to: .row("later", 0.5))
+        settle()
+        show("unrelated")
+        show("later")
+        print("expired", abs(scroll.contentView.bounds.minY - 50) < 1)
+        scroll.stop()
+        """#)
+        #expect(result.contains("delayed true"))
+        #expect(result.contains("replaced true"))
+        #expect(result.contains("expired true"))
+    }
+    #endif
+
+    @Test func collectionTracksOversizedRepliesAndTheVisibilityThreshold() throws {
+        let source = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let placement = try AppProbe.declaration(in: source, signature: "struct TranscriptPlacement {")
+        let output = try AppProbe.run(#"""
+        import Foundation
+        import CoreGraphics
+        \#(placement)
+        let page = TranscriptPlacement(keys: ["long", "next"], frames: [
+            "long": CGRect(x: 0, y: 20, width: 400, height: 2000),
+            "next": CGRect(x: 0, y: 2050, width: 400, height: 100)
+        ], height: 2162)
+        for top in [300, 1789, 1790] {
+            print(page.visible(top: CGFloat(top), viewport: 300).joined(separator: ","))
+        }
+        """#)
+        #expect(output.split(separator: "\n") == ["long", "long", "long,next"])
+    }
+
+    @Test func collectionOnlyFollowsLiveGrowthAtTheEnd() throws {
+        let source = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let placement = try AppProbe.declaration(in: source, signature: "struct TranscriptPlacement {")
+        let output = try AppProbe.run(#"""
+        import Foundation
+        import CoreGraphics
+        \#(placement)
+        let old = TranscriptPlacement(keys: ["live"], frames: ["live": CGRect(x: 0, y: 20, width: 200, height: 580)], height: 612)
+        var growing = old
+        growing.height += 400
+        growing.frames["live"]?.size.height += 400
+        print(growing.offset(from: old, top: 312, viewport: 300, following: true))
+        print(growing.offset(from: old, top: 102, viewport: 300, following: false))
+        print(growing.offset(from: old, top: 312, viewport: 200, following: true))
+        print(old.offset(from: growing, top: 712, viewport: 800, following: false))
+        """#)
+        #expect(output.split(separator: "\n").compactMap { Double($0) } == [712, 102, 812, 0])
+    }
+
+    @Test func collectionKeepsTheReadingRowThroughAPrependAndReflow() throws {
+        let source = try AppProbe.source("App/Views/Chat/TranscriptCollection.swift")
+        let placement = try AppProbe.declaration(in: source, signature: "struct TranscriptPlacement {")
+        let output = try AppProbe.run(#"""
+        import Foundation
+        import CoreGraphics
+        \#(placement)
+        func rows(_ firstTop: CGFloat, _ secondTop: CGFloat, _ height: CGFloat) -> TranscriptPlacement {
+            .init(keys: ["above", "reading"], frames: [
+                "above": CGRect(x: 0, y: firstTop, width: 400, height: secondTop - firstTop - 30),
+                "reading": CGRect(x: 0, y: secondTop, width: 400, height: height - secondTop)
+            ], height: height)
+        }
+        let before = rows(20, 200, 900)
+        var after = rows(300, 680, 1700)
+        after.keys.insert("page", at: 0)
+        after.frames["page"] = CGRect(x: 0, y: 20, width: 400, height: 250)
+        print(after.offset(from: before, top: 240, viewport: 300, following: false))
+        print(before.offset(from: after, top: 720, viewport: 300, following: false))
+        """#)
+        #expect(output.split(separator: "\n").compactMap { Double($0) } == [720, 240])
     }
 
     @Test func liveActivityRetriesSameTaskAfterTokenRecovers() throws {
@@ -713,6 +1527,96 @@ struct AppBehaviorProbeTests {
         )
         #expect(output.contains("model options error accessor ok"))
     }
+
+    #if os(macOS)
+    @Test func macTranscriptBuildsTheWholeEarlierPageInBatches() throws {
+        let source = try AppProbe.source("App/Views/Chat/TranscriptView.swift")
+        let program = #"""
+        import SwiftUI
+        typealias TranscriptItem = String
+        \#(try AppProbe.declaration(in: AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/Transcript.swift"),
+                                    signature: "public enum TranscriptWindow"))
+        enum MarkdownCache { static func prewarm(_ answers: [String]) async {} }
+        @MainActor enum NextFrame { static func run(_ action: () -> Void) { action() } }
+        final class ConversationModel {
+            var rows = (0...14).map(String.init)
+            var hasEarlierMessages = false, isLoadingEarlier = false
+            var searchFocus: String?, findText: String?
+            func displayID(for item: String) -> String { item }
+            static func answers(in items: ArraySlice<String>) -> [String] { Array(items) }
+            func loadEarlier() async -> Bool { false }
+        }
+        @propertyWrapper final class Box<T> {
+            var wrappedValue: T
+            init(wrappedValue: T) { self.wrappedValue = wrappedValue }
+        }
+        @MainActor struct Transcript {
+            final class TranscriptCollectionScroll {}
+            \#(try AppProbe.declaration(in: AppProbe.source("Packages/HermesKit/Sources/HermesKit/Transcript/Transcript.swift"),
+                                        signature: "public struct TranscriptDisclosureFollow"))
+            \#(try AppProbe.declaration(in: source, signature: "final class EdgeTracker"))
+            \#(try AppProbe.declaration(in: source, signature: "private func showEarlier()"))
+            static let logsScroll = false, loadingRoom: CGFloat = 50
+            let edge = EdgeTracker(), conversation = ConversationModel()
+            let residentScroll = TranscriptCollectionScroll()
+            let hold = Hold()
+            struct Hold { var view: Hold? { self }; var window: Int? { 1 } }
+            var voiceOver = false, redirect = false, settled = true, isFollowing = false, isGliding = false
+            var keepsTop = false, isScrolledByHand = true, flashKey: String?
+            var send = false, reload = false, catchUp = false
+            @Box var isPrepending = false
+            var isAppending = false
+            @Box var aboveRoom: CGFloat = 0
+            @Box var heldKey: String? = nil
+            @Box var start: String? = "10"
+            @Box var inserted: [String] = []
+            var firstShownKey: String? {
+                get { start }
+                nonmutating set {
+                    inserted.append((newValue ?? "-") + "@" + (heldKey ?? "-"))
+                    start = newValue
+                    if inserted.count == 1 {
+                        conversation.rows.insert("older", at: 0)
+                        if redirect { start = "1" }
+                        if send { edge.landing = true }
+                        if reload { conversation.rows.remove(at: 6) }
+                        if catchUp { edge.visibleTop = 55 }
+                    }
+                }
+            }
+            func firstShownIndex(in all: [String]) -> Int { all.firstIndex(of: start!)! }
+            func pageStart(in all: [String], above: Int) -> Int { 3 }
+            func bringBackAbove() {}
+            func dropBelow() {}
+            func landVoiceOver() {}
+            func showEarlierIfNearTop() {}
+            func run() async {
+                if ProcessInfo.processInfo.environment["ATTACHED"] == "1" { edge.collection = residentScroll }
+                edge.container = 800
+                edge.visibleTop = 900
+                edge.fillsScreen = true
+                showEarlier()
+                for _ in 0..<200 where isPrepending { try? await Task.sleep(for: .milliseconds(10)) }
+                print(inserted.joined(separator: ","), start ?? "-", heldKey == nil && !isPrepending)
+            }
+        }
+        await Transcript().run()
+        await Transcript(voiceOver: true).run()
+        await Transcript(redirect: true).run()
+        await Transcript(isFollowing: true).run()
+        await Transcript(send: true).run()
+        await Transcript(reload: true).run()
+        await Transcript(catchUp: true).run()
+        """#
+        let resident = try AppProbe.run(program, debugEnvironment: ["ATTACHED": "1"])
+        let expected = ["8@10,6@10,4@10,3@10 3 true", "3@10 3 true", "8@10 1 true",
+                        "3@10 3 true", "8@10 8 true", "8@10 8 true", "8@10,3@10 3 true"]
+        #expect(resident.split(separator: "\n").map(String.init) == expected)
+        let fallback = try AppProbe.run(program, debugEnvironment: ["ATTACHED": "0"])
+        let baseline = ["3@10 3 true", "3@10 3 true", "3@10 1 true"] + Array(repeating: "3@10 3 true", count: 4)
+        #expect(fallback.split(separator: "\n").map(String.init) == baseline)
+    }
+    #endif
 
     @Test func skillsLoadsIgnoreStaleTasks() async throws {
         let workspace = try AppProbe.source("App/Model/BotWorkspace.swift")

@@ -692,7 +692,7 @@ private struct MarkdownImage: View {
                 } else if failed {
                     Label("Image unavailable", systemImage: "photo").foregroundStyle(Theme.tertiaryText)
                 } else {
-                    Theme.surface.frame(height: 160)
+                    inlinePlaceholder
                 }
             } else if let url = URL(string: source), WebLink.isWeb(url), !fetches, !WebLink.isOnGateway(url, gatewayHosts: gatewayHosts) {
                 Button {
@@ -750,6 +750,18 @@ private struct MarkdownImage: View {
                 failed = image == nil
             }
         }
+    }
+
+    @ViewBuilder private var inlinePlaceholder: some View {
+        #if os(macOS)
+        if let ratio = InlineImageLayout.aspectRatio(for: source) {
+            Theme.surface.aspectRatio(CGFloat(ratio), contentMode: .fit)
+        } else {
+            Theme.surface.frame(height: 160)
+        }
+        #else
+        Theme.surface.frame(height: 160)
+        #endif
     }
 
     /// A picture file on the gateway the image names: only a picture's extension, so a reply

@@ -239,6 +239,18 @@ struct TranscriptView: View {
         let livePages = Self.livePageReplies(in: all, from: first, to: end)
         // A reply to a routine's or a script's delivery, or to another Bot, says so (`docs/chat.md` §2a).
         let deliveryReplies = Delivery.answering(in: all, from: first, to: end)
+        let message = { (shown: DisplayRow) in
+            RowEdges(spacing: Self.rowSpacing) {
+                callFolded(shown.item, folds: folds, calls: calls) {
+                    rowView(shown.item, separator: separators[shown.item.id], extraTeams: shown.item.id == unclaimed.turnID ? unclaimed.teams : [],
+                            spokenReplies: spokenReplies, latestReply: latestReply, answers: deliveryReplies[shown.item.id])
+                }
+            }
+            // Only the row VoiceOver lands on gets the cue; every other row's stays nil.
+            .environment(\.voiceOverLanding, voiceOverLanding?.key == shown.key ? voiceOverLanding : nil)
+            // Pages open live only in the newest replies (`docs/chat.md` §3c).
+            .environment(\.livePageReplies, livePages)
+        }
         ScrollView {
             VStack(alignment: .leading, spacing: Self.rowSpacing) {
                 if showsLoadingRow(first: first) {
@@ -251,16 +263,7 @@ struct TranscriptView: View {
                         .accessibilityFocused($voiceOverOn, equals: .loading)
                 }
                 ForEach(rows, id: \.key) { shown in
-                    RowEdges(spacing: Self.rowSpacing) {
-                        callFolded(shown.item, folds: folds, calls: calls) {
-                            rowView(shown.item, separator: separators[shown.item.id], extraTeams: shown.item.id == unclaimed.turnID ? unclaimed.teams : [],
-                                    spokenReplies: spokenReplies, latestReply: latestReply, answers: deliveryReplies[shown.item.id])
-                        }
-                    }
-                        // Only the row VoiceOver lands on gets the cue; every other row's stays nil.
-                        .environment(\.voiceOverLanding, voiceOverLanding?.key == shown.key ? voiceOverLanding : nil)
-                        // Pages open live only in the newest replies (`docs/chat.md` §3c).
-                        .environment(\.livePageReplies, livePages)
+                    message(shown)
                         .background {
                             if flashKey == shown.key {
                                 RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -325,34 +328,7 @@ struct TranscriptView: View {
                         // on the Mac that pass was drawn, the chat moving by their height.
                         .transition(isPrepending || isAppending ? .identity : Self.insertion(for: shown.item, holding: holdsTurn))
                 }
-                if reachesEnd {
-                    ForEach(conversation.asides) { aside in
-                        AsideCard(aside: aside) { conversation.dismissAside(aside) }
-                            .transition(.growIn.combined(with: .opacity).animation(Theme.spring))
-                    }
-                    // Mid-turn messages not settled into the transcript yet: a steer carried to the
-                    // next turn, a missed one, a background run.
-                    ForEach(settlingFollowUps) { record in
-                        FollowUpRecordRow(record: record, conversation: conversation)
-                            .transition(.asymmetric(insertion: .growIn.combined(with: .opacity), removal: .opacity)
-                                .animation(.smooth(duration: 0.32)))
-                    }
-                    // While a turn runs the card is about an earlier one, and its Try Again can't act yet.
-                    // A turn the app lost track of says so in its own header, with Reload.
-                    if let failure = conversation.turnError, !conversation.isWorking, LostTurn(line: failure.message) == nil {
-                        TurnErrorRow(
-                            failure: failure,
-                            conversation: conversation,
-                            retry: conversation.retryLastMessage,
-                            reload: conversation.reload,
-                            dismiss: conversation.dismissTurnError
-                        )
-                        .transition(.growIn.combined(with: .opacity).animation(.smooth(duration: 0.3)))
-                    }
-                } else {
-                    // Later messages come back in as the reader nears the bottom (`showLater`).
-                    SkeletonRows(count: 1, twoLines: false)
-                }
+                transcriptTail(reachesEnd: reachesEnd)
                 // The end of the chat, to scroll to (scrolling to an edge doesn't animate). It
                 // reaches the composer's height below the end and takes no room, so aligned with
                 // the bottom of the view the end sits on the composer, not under it. While the
@@ -380,6 +356,13 @@ struct TranscriptView: View {
             .coordinateSpace(.named(Self.contentSpace))
             .modifier(WholePointHeight())
         }
+        #if os(macOS)
+        .nativeTranscript(uniqueIDs: Set(rows.map(\.key)).count == rows.count) {
+            collectionWindow(rows: rows, loading: showsLoadingRow(first: first), reachesEnd: reachesEnd,
+                             folds: folds, message: message)
+                .transformEnvironment(\.pausesDecorativeMotion) { paused in paused = paused || isGliding }
+        }
+        #endif
         .environment(\.references, references)
         .environment(\.widgetHost, conversation.widgetHost)
         .environment(\.helperStore, conversation.isBotChat ? nil : conversation.helpers)
@@ -398,17 +381,18 @@ struct TranscriptView: View {
             await conversation.checkpoints.refresh()
         }
         .environment(\.disclosures, conversation.disclosures)
-        .environment(\.disclosureWillToggle, DisclosureAction {
-            keepsTop = true
-            keepsTopReset?.cancel()
-            keepsTopReset = Task {
-                try? await Task.sleep(for: .milliseconds(700))
-                guard !Task.isCancelled else { return }
-                keepsTop = false
-            }
-        })
+        .environment(\.disclosureWillToggle, DisclosureAction { disclosureWillToggle() })
         #if os(macOS)
         .background(OverlayScrollerLock())
+        .onDisappear {
+            keepsTopReset?.cancel()
+            keepsTopReset = nil
+            keepsTop = false
+            edge.disclosure.cancel()
+        }
+        .onChange(of: voiceOver) { _, enabled in
+            if enabled { edge.disclosure.cancel() }
+        }
         #endif
         .scrollPosition($position)
         .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -626,7 +610,7 @@ struct TranscriptView: View {
             // Something new since it was read: open at the New Messages line (`docs/inbox.md` §4).
             // Nothing new: back where it was left, if it was left scrolled up.
             let opening: UnreadStore.Opening? = if let key = conversation.inboxKey { await workspace.unread.opening(for: key) } else { nil }
-            LoadTrace.mark(conversation.stableKey, "opening: \(opening == nil ? "nothing new" : "since \(opening?.since?.timeIntervalSince1970 ?? 0), seen \(opening?.seenThrough ?? "-")")")
+            LoadTrace.mark(conversation.stableKey, Self.openingDetail(opening))
             if let opening, await openAtNew(opening) {
                 // Placed; shown below.
             } else if opening == nil, await openWhereLeft() {
@@ -661,6 +645,155 @@ struct TranscriptView: View {
         .opacity(settled ? 1 : 0)
         .modifier(TakesOfferedSize())
     }
+
+    @ViewBuilder
+    private func transcriptTail(reachesEnd: Bool) -> some View {
+        if reachesEnd {
+            ForEach(conversation.asides) { aside in
+                AsideCard(aside: aside) { conversation.dismissAside(aside) }
+                    .transition(.growIn.combined(with: .opacity).animation(Theme.spring))
+            }
+            // Mid-turn messages not settled into the transcript yet: a steer carried to the
+            // next turn, a missed one, a background run.
+            ForEach(settlingFollowUps) { record in
+                FollowUpRecordRow(record: record, conversation: conversation)
+                    .transition(.asymmetric(insertion: .growIn.combined(with: .opacity), removal: .opacity)
+                        .animation(.smooth(duration: 0.32)))
+            }
+            // While a turn runs the card is about an earlier one, and its Try Again can't act yet.
+            // A turn the app lost track of says so in its own header, with Reload.
+            if let failure = conversation.turnError, !conversation.isWorking, LostTurn(line: failure.message) == nil {
+                TurnErrorRow(
+                    failure: failure,
+                    conversation: conversation,
+                    retry: conversation.retryLastMessage,
+                    reload: conversation.reload,
+                    dismiss: conversation.dismissTurnError
+                )
+                .transition(.growIn.combined(with: .opacity).animation(.smooth(duration: 0.3)))
+            }
+        } else {
+            // Later messages come back in as the reader nears the bottom (`showLater`).
+            SkeletonRows(count: 1, twoLines: false)
+        }
+    }
+
+    #if os(macOS)
+    private func collectionWindow<Message: View>(
+        rows: [DisplayRow], loading: Bool, reachesEnd: Bool, folds: CallFolding.Folds,
+        message: (DisplayRow) -> Message
+    ) -> some View {
+        var entries: [TranscriptCollection.Entry] = []
+        if loading {
+            entries.append(.init(id: .loading, content: AnyView(
+                SkeletonRows(count: 1, twoLines: false)
+                    .frame(height: Self.loadingRowHeight)
+                    .accessibilityFocused($voiceOverOn, equals: .loading)
+            )))
+        }
+        for shown in rows {
+            // RowEdges cancels the stack spacing for folded calls. A collection omits that slot.
+            if let call = folds.rows[shown.item.id], !openCalls.contains(call), folds.cardAfter[shown.item.id] == nil { continue }
+            let content = message(shown)
+                .background {
+                    if flashKey == shown.key {
+                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            .fill(Theme.surface)
+                            .opacity(flashOn ? 1 : 0)
+                            .padding(-10)
+                    }
+                }
+                .coordinateSpace(.named(Self.contentSpace))
+            entries.append(.init(id: .message(shown.key), content: AnyView(content)))
+        }
+        let tail = VStack(alignment: .leading, spacing: Self.rowSpacing) { transcriptTail(reachesEnd: reachesEnd) }
+        entries.append(.init(id: .tail, content: AnyView(tail)))
+        let dividerKey = divider.flatMap { marker in rows.first(where: { $0.item.id == marker.rowID })?.key }
+        return TranscriptCollection(
+            entries: entries, column: Theme.readableWidth, spacing: Self.rowSpacing,
+            // Match the end marker after the last row of the SwiftUI stack.
+            topPadding: 20 + aboveRoom, bottomPadding: Self.bottomPadding + Self.rowSpacing, runway: runway,
+            following: { isFollowing && !isScrolledByHand && !keepsTop && !holdsTurn },
+            attach: { scroll in
+                edge.collection = scroll
+                hold.view = scroll
+            }, phase: scrollPhaseChanged,
+            changed: { [measuredKeys, dropCheckKey, anchorKey] layout, top, size in
+                // Read measurement requests during SwiftUI's update even when the clip is idle.
+                if !measuredKeys.isEmpty { edge.frames = layout.frames }
+                if let key = dropCheckKey { edge.dropCheckTop = layout.frames[key]?.minY }
+                edge.anchorTop = anchorKey.flatMap { layout.frames[$0]?.minY }
+                if let key = dividerKey, let origin = layout.frames[key]?.minY {
+                    edge.dividerTop = origin + (edge.collectionDividerOffset ?? 0)
+                }
+                collectionChanged(layout, top: top, size: size)
+            },
+            onSelectionHold: {
+                edge.settle?.cancel()
+                isFollowing = false
+            }
+        )
+        #if DEBUG
+        .onDisappear {
+            if ScrollProbe.isOn { for key in edge.collectionFrames.keys { ScrollProbe.shared.rowGone(key) } }
+        }
+        #endif
+    }
+
+    /// AppKit owns the clip. Publish its document frames to the same paging, read, jump and
+    /// landing state machines as the stack, without applying ScrollHold's correction twice.
+    private func collectionChanged(_ layout: TranscriptPlacement, top: CGFloat, size: CGSize) {
+        let distance = layout.height - top - size.height - runway
+        edge.distance = distance
+        edge.effectiveDistance = distance
+        edge.top = top
+        edge.visibleTop = top
+        edge.container = size.height
+        edge.columnWidth = min(size.width, Theme.readableWidth + 40)
+        edge.room = size.height - Self.landingGap
+        edge.viewport = edge.room
+        edge.fillsScreen = layout.height > size.height
+        edge.tailEnd = layout.height - Self.bottomPadding - runway
+        #if DEBUG
+        if Self.logsScroll {
+            print("SCROLLLOG collection off=\(top) size=\(layout.height) cont=\(size.height) follow=\(isFollowing) keepsTop=\(keepsTop)")
+        }
+        #endif
+        if edge.collectionFrames != layout.frames {
+            #if DEBUG
+            if ScrollProbe.isOn {
+                for key in edge.collectionFrames.keys where layout.frames[key] == nil { ScrollProbe.shared.rowGone(key) }
+                for (key, frame) in layout.frames {
+                    if Self.logsScroll { print("SCROLLLOG row \(key) \(frame.minY)") }
+                    ScrollProbe.shared.rowMoved(key, top: frame.minY)
+                }
+            }
+            #endif
+            edge.collectionFrames = layout.frames
+            conversation.selectedWords.relocate()
+        }
+        if edge.isScrolledPastTop != (top > 4) {
+            edge.isScrolledPastTop = top > 4
+            onTopScrolledChange?(edge.isScrolledPastTop)
+        }
+        let fits = size.height >= pillHeight + Self.pillGap
+        if pillFits != fits { pillFits = fits }
+        if edge.landing, edge.landingArmed { land() }
+        updateRunway()
+        if edge.pinned, holdsTurn, runway > 0, !isScrolledByHand, !edge.landing, let anchor = edge.anchorTop,
+           top < anchor - Self.landingGap - 1 { edge.collection?.move(to: .point(anchor - Self.landingGap)) }
+        if isScrolledByHand || (holdsTurn && !edge.landing) {
+            let atEnd = ComposerCollapse.isAtEnd(effectiveDistance: Double(distance), hasLaterRows: lastShownKey != nil)
+            if isFollowing != atEnd { isFollowing = atEnd }
+        }
+        let visible = layout.visible(top: top, viewport: size.height)
+        if visible != edge.visibleKeys { sawRows(visible) }
+        if top < 20 + aboveRoom + Self.nearEdge, !isFollowing || isScrolledByHand || !edge.fillsScreen {
+            if voiceOver, edge.fillsScreen { showEarlierAfterVoiceOver() } else { showEarlier() }
+        }
+        if lastShownKey != nil, distance < Self.nearEdge { showLater() }
+    }
+    #endif
 
     private func firstShownIndex(in all: [TranscriptItem]) -> Int {
         if let firstShownKey, let index = all.firstIndex(where: { conversation.displayID(for: $0) == firstShownKey }) {
@@ -834,10 +967,45 @@ struct TranscriptView: View {
         updateRunway()
     }
 
+    private static func openingDetail(_ opening: UnreadStore.Opening?) -> String {
+        guard let opening else { return "opening: nothing new" }
+        let since = opening.since?.timeIntervalSince1970 ?? 0
+        return "opening: since \(since), seen \(opening.seenThrough ?? "-")"
+    }
+
+    private func disclosureWillToggle() {
+        #if os(macOS)
+        edge.disclosure.begin(distance: Double(edge.distance), canFollow: canResumeAfterDisclosure)
+        #endif
+        keepsTop = true
+        keepsTopReset?.cancel()
+        keepsTopReset = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(700))
+            guard !Task.isCancelled else { return }
+            keepsTop = false
+            keepsTopReset = nil
+            #if os(macOS)
+            // The last resize may already have happened while the tapped header was held.
+            guard edge.disclosure.finish(distance: Double(edge.distance), canFollow: canResumeAfterDisclosure) else { return }
+            var instant = Transaction()
+            instant.disablesAnimations = true
+            withTransaction(instant) { scrollToLatest() }
+            #endif
+        }
+    }
+
+    #if os(macOS)
+    private var canResumeAfterDisclosure: Bool {
+        settled && isFollowing && lastShownKey == nil && !isScrolledByHand && !edge.landing
+            && !holdsTurn && !isGliding && !voiceOver && hold.view?.window != nil
+    }
+    #endif
+
     private func scrollPhaseChanged(to phase: ScrollPhase) {
         #if os(macOS)
         // Reply beside selected words steps aside while the chat moves (`docs/inbox.md` §4).
         conversation.selectedWords.scrolling = phase != .idle
+        if phase == .interacting || phase == .decelerating { edge.disclosure.cancel() }
         #endif
         switch phase {
         case .tracking, .interacting, .decelerating:
@@ -1010,7 +1178,7 @@ struct TranscriptView: View {
                 withTransaction(instant) { firstShownKey = key }
                 await Task.yield()
                 withTransaction(instant) {
-                    if isFollowing { scrollToLatest() } else { position.scrollTo(id: keep, anchor: .top) }
+                    if isFollowing { scrollToLatest() } else { scrollToRow(keep, anchor: .top) }
                 }
                 keep = key
                 await withCheckedContinuation { done in NextFrame.run { done.resume() } }
@@ -1095,7 +1263,9 @@ struct TranscriptView: View {
         if scrolls {
             isFollowing = false
             try? await Task.sleep(for: .milliseconds(150))
-            withAnimation(.smooth(duration: 0.35)) { position.scrollTo(id: key, anchor: .center) }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) {
+                scrollToRow(key, anchor: .center, animated: !reduceMotion)
+            }
         }
         flashKey = key
         flashOn = true
@@ -1162,6 +1332,15 @@ struct TranscriptView: View {
         let target = pageStart(in: all, above: first)
         let key = conversation.displayID(for: all[target])
         let answers = ConversationModel.answers(in: all[target..<first])
+        #if os(macOS)
+        // Retain IDs, not indexes. A gateway page can arrive above these rows during prewarm.
+        let batch = edge.collection != nil
+        let earlier = batch && first - target > EdgeTracker.EarlierPage.step
+            && settled && !voiceOver && !isFollowing && !isGliding && !edge.landing && firstShownKey != nil
+            && aboveRoom == 0 && edge.fillsScreen && hold.view?.window != nil
+            && conversation.searchFocus == nil && conversation.findText == nil && flashKey == nil
+            ? all[target...first].map { conversation.displayID(for: $0) } : []
+        #endif
         isPrepending = true
         // Its place is read from now, before the page goes in.
         heldKey = conversation.displayID(for: all[first])
@@ -1171,6 +1350,31 @@ struct TranscriptView: View {
             await MarkdownCache.prewarm(answers)
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "HERMES_SCROLL_LOG") { print("SCROLLLOG earlier page \(first)->\(target)") }
+            #endif
+            #if os(macOS)
+            if !earlier.isEmpty {
+                // Keep one measured anchor throughout. Expanding the real window nearest-first
+                // limits each pass to building the next pair of rows.
+                var remaining = earlier.count - 1
+                while true {
+                    guard !Task.isCancelled, !edge.landing, !isGliding, !isFollowing,
+                          firstShownKey == earlier[remaining], heldKey == earlier.last,
+                          EdgeTracker.EarlierPage.matches(earlier, in: conversation.rows, id: { conversation.displayID(for: $0) }) else {
+                        // A send, jump or reload owns the window now.
+                        heldKey = nil
+                        isPrepending = false
+                        return
+                    }
+                    // Finish immediately if the reader catches up to the loading row.
+                    guard remaining > EdgeTracker.EarlierPage.step, edge.visibleTop > 20 + Self.loadingRoom,
+                          !voiceOver, !keepsTop, hold.view?.window != nil,
+                          conversation.searchFocus == nil, conversation.findText == nil, flashKey == nil else { break }
+                    remaining -= EdgeTracker.EarlierPage.step
+                    withTransaction(instant) { firstShownKey = earlier[remaining] }
+                    // On Mac NextFrame only yields the main queue, which can run again before layout.
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
             #endif
             // The row that was first holds the view in place as the page goes in above it.
             withTransaction(instant) {
@@ -1326,11 +1530,16 @@ struct TranscriptView: View {
     /// takes no move to an element off screen. It moves by the hidden part and the gap, at once.
     /// Nothing moves when the element starts on screen, however close to the top bar.
     private func revealVoiceOverLanding(top: CGFloat) {
+        #if os(macOS)
+        let origin = voiceOverLanding.flatMap { edge.collectionFrames[$0.key]?.minY } ?? 0
+        let hidden = edge.visibleTop - (origin + top)
+        #else
         let hidden = edge.visibleTop - top
+        #endif
         guard hidden > 0 else { return }
         var instant = Transaction()
         instant.disablesAnimations = true
-        withTransaction(instant) { position.scrollTo(y: max(0, edge.top - hidden - Self.voiceOverRevealGap)) }
+        withTransaction(instant) { scrollToPoint(max(0, edge.top - hidden - Self.voiceOverRevealGap)) }
     }
 
     /// The row's last element asked VoiceOver onto itself, or gave up (VoiceOver moved on).
@@ -1401,6 +1610,13 @@ struct TranscriptView: View {
         }
     }
 
+    private var rowsToKeep: Int {
+        #if os(macOS)
+        if edge.collection != nil { return 76 }
+        #endif
+        return TranscriptWindow.keptBeyond
+    }
+
     /// Reading back: rows more than `keptBeyond` below the screen leave the window. Only rows
     /// below change, so with the top anchor the view keeps its place. The first row to go is
     /// measured first: the rows counted as on screen (`visibleKeys`) can still be the ones a
@@ -1411,7 +1627,7 @@ struct TranscriptView: View {
         let visible = Set(edge.visibleKeys)
         guard let lastVisible = all.lastIndex(where: { visible.contains(conversation.displayID(for: $0)) }) else { return }
         let end = windowEnd(in: all, from: firstShownIndex(in: all))
-        guard let target = TranscriptWindow.lastAfterDropBelow(lastVisible: lastVisible, end: end) else { return }
+        guard let target = TranscriptWindow.lastAfterDropBelow(lastVisible: lastVisible, end: end, keeping: rowsToKeep) else { return }
         let last = conversation.displayID(for: all[target])
         let going = conversation.displayID(for: all[target + 1])
         Task { @MainActor in
@@ -1455,7 +1671,7 @@ struct TranscriptView: View {
         let visible = Set(edge.visibleKeys)
         guard let firstVisible = all.firstIndex(where: { visible.contains(conversation.displayID(for: $0)) }) else { return false }
         let first = firstShownIndex(in: all)
-        guard let target = TranscriptWindow.firstAfterDropAbove(firstVisible: firstVisible, first: first) else {
+        guard let target = TranscriptWindow.firstAfterDropAbove(firstVisible: firstVisible, first: first, keeping: rowsToKeep) else {
             #if DEBUG
             if UserDefaults.standard.bool(forKey: "HERMES_SCROLL_LOG") { print("SCROLLLOG no drop above: first \(first), first on screen \(firstVisible)") }
             #endif
@@ -1566,6 +1782,15 @@ struct TranscriptView: View {
             if let divider, divider.rowID == item.id {
                 NewMessagesDivider(count: divider.count)
                     .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named(Self.contentSpace)).minY } action: { top in
+                        #if os(macOS)
+                        if edge.collection != nil {
+                            edge.collectionDividerOffset = top
+                            if let origin = edge.collectionFrames[conversation.displayID(for: item)]?.minY {
+                                edge.dividerTop = origin + top
+                            }
+                            return
+                        }
+                        #endif
                         edge.dividerTop = top
                     }
                     .transition(.opacity.animation(.easeOut(duration: 0.3)))
@@ -1638,6 +1863,11 @@ struct TranscriptView: View {
     }
 
     final class EdgeTracker {
+        #if os(macOS)
+        weak var collection: TranscriptCollectionScroll?
+        var collectionFrames: [String: CGRect] = [:]
+        var collectionDividerOffset: CGFloat?
+        #endif
         /// Not measured yet: as far from the end as can be.
         var distance: CGFloat = .greatestFiniteMagnitude
         /// Distance from the end normalized to the expanded composer's inset (`ComposerCollapse`).
@@ -1662,6 +1892,9 @@ struct TranscriptView: View {
         var suppressedBriefTapMs: Int?
         var flip = false
         var settle: Task<Void, Never>?
+        #if os(macOS)
+        var disclosure = TranscriptDisclosureFollow()
+        #endif
         /// Where the newest turn's message starts and the chat's content ends, in the content's
         /// own coordinates.
         var anchorTop: CGFloat?
@@ -1717,6 +1950,17 @@ struct TranscriptView: View {
         var droppedAbove: [(key: String, height: CGFloat)] = []
         /// The rows on screen, top to bottom (their display keys).
         var visibleKeys: [String] = []
+        #if os(macOS)
+        enum EarlierPage {
+            static let step = 2
+
+            static func matches<Row>(_ keys: [String], in rows: [Row], id: (Row) -> String) -> Bool {
+                guard let anchor = keys.last, let end = rows.firstIndex(where: { id($0) == anchor }),
+                      end + 1 >= keys.count else { return false }
+                return rows[(end + 1 - keys.count)...end].map(id) == keys
+            }
+        }
+        #endif
         /// The window's next trim (`trimWindow`), once rows stop coming.
         var trim: Task<Void, Never>?
     }
@@ -1800,7 +2044,7 @@ struct TranscriptView: View {
             // Held where it is by a point, not by the end's id. A position held by id keeps that
             // view in place as the content changes: the runway going in below dragged the whole
             // chat up by its height in one frame, before the glide had begun.
-            if !fromFarBack { position.scrollTo(y: edge.top) }
+            if !fromFarBack { scrollToPoint(edge.top) }
         }
         edge.anchorTop = nil
         edge.pinned = false
@@ -1932,7 +2176,7 @@ struct TranscriptView: View {
     private func scrollToAnchor() {
         // Never measured (the message didn't show): the end, as before.
         guard let top = edge.anchorTop else { return scrollToLatest() }
-        position.scrollTo(y: top - Self.landingGap)
+        scrollToPoint(top - Self.landingGap)
     }
 
     /// The runway is the room under the top bar less what the newest turn already fills. It
@@ -1981,7 +2225,24 @@ struct TranscriptView: View {
     /// reply. With Reduce Motion on as well, that follow goes at once rather than easing each time.
     private var followsAtOnce: Bool { keepsAtBottom && reduceMotion }
 
+    private func scrollToRow(_ key: String, anchor: UnitPoint, animated: Bool = false) {
+        #if os(macOS)
+        if let collection = edge.collection { return collection.move(to: .row(key, anchor.y, animated: animated)) }
+        #endif
+        position.scrollTo(id: key, anchor: anchor)
+    }
+
+    private func scrollToPoint(_ top: CGFloat) {
+        #if os(macOS)
+        if let collection = edge.collection { return collection.move(to: .point(top)) }
+        #endif
+        position.scrollTo(y: top)
+    }
+
     private func scrollToLatest(restoringComposer: Bool = false) {
+        #if os(macOS)
+        if let collection = edge.collection { return collection.move(to: .bottom) }
+        #endif
         #if os(macOS)
         // The very end, above the composer: the bottom anchor holds on to the content only while
         // it's exactly there (the end marker sits the stack's bottom padding short of it).
@@ -2491,7 +2752,9 @@ extension TranscriptView {
         isFollowing = false
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(16))
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) { position.scrollTo(id: key, anchor: UnitPoint(x: 0.5, y: 0.25)) }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.35)) {
+                scrollToRow(key, anchor: UnitPoint(x: 0.5, y: 0.25), animated: !reduceMotion)
+            }
             try? await Task.sleep(for: .milliseconds(450))
             followIfAtEnd()
             dropBelow()
@@ -2580,7 +2843,7 @@ extension TranscriptView {
         guard let top = edge.dividerTop else { return false }
         var instant = Transaction()
         instant.disablesAnimations = true
-        withTransaction(instant) { position.scrollTo(y: max(0, top - edge.container * 0.25)) }
+        withTransaction(instant) { scrollToPoint(max(0, top - edge.container * 0.25)) }
         try? await Task.sleep(for: .milliseconds(60))
         // Everything new fits on screen: open at the end; the line is still there.
         if let end = edge.tailEnd, end - top <= edge.container - 24 {
@@ -2609,7 +2872,7 @@ extension TranscriptView {
         }
         isFollowing = false
         try? await Task.sleep(for: .milliseconds(16))
-        withTransaction(instant) { position.scrollTo(id: conversation.displayID(for: all[index]), anchor: .top) }
+        withTransaction(instant) { scrollToRow(conversation.displayID(for: all[index]), anchor: .top) }
         try? await Task.sleep(for: .milliseconds(60))
         return true
     }
