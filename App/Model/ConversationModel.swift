@@ -2630,7 +2630,10 @@ final class ConversationModel: Identifiable {
                     throw CancellationError()
                 }
                 let fetched = try await self.fetchPage(sessionID, limit: 200, offset: offset)
-                guard !Task.isCancelled, !self.isTornDown, !self.isSwitchingBotSession,
+                // A compression may resolve this request to another session. Only a newest-page
+                // refresh can adopt that session. Never stitch its rows into the old transcript.
+                guard fetched.sessionID.isEmpty || fetched.sessionID == sessionID,
+                      !Task.isCancelled, !self.isTornDown, !self.isSwitchingBotSession,
                       self.sessionID == sessionID,
                       self.rowsSessionID == nil || self.rowsSessionID == sessionID,
                       !self.isFinishing else {

@@ -460,6 +460,80 @@ RUN = r"""
             check("bot reload newer short edit beats stale recovery",
                   p.rawMessages == start + [short] && p.saved == 1)
         }
+        for preparing in [false, true] {
+            let p = Probe()
+            p.rebuild(from: [tool, long])
+            p.hasEarlierMessages = true
+            p.pages = [page([user]), page([user])]
+            if preparing { p.duringPrepare = { p.isFinishing = true } }
+            else { p.duringRead = { p.isFinishing = true } }
+            let paused = await p.loadEarlier()
+            check("finish overlap keeps retry \(preparing)", !paused && p.hasEarlierMessages && !p.isLoadingEarlier && p.rawMessages == [tool, long])
+            p.isFinishing = false
+            let done = await p.loadEarlier()
+            check("retry after finish \(preparing)", done && !p.hasEarlierMessages && p.rawMessages == original && p.saved == 1)
+        }
+        for preparing in [false, true] {
+            let p = Probe()
+            p.rebuild(from: [tool, long])
+            p.hasEarlierMessages = true
+            p.pages = [page([user])]
+            let fresh = [tool, long, row(4, "new", "user"), row(5, "reply")]
+            if preparing { p.duringPrepare = { p.finish(page(fresh, earlier: true)) } }
+            else { p.duringRead = { p.finish(page(fresh, earlier: true)) } }
+            let done = await p.loadEarlier()
+            check("finish keeps new tail \(preparing)", done && p.rawMessages == [user] + fresh && !p.hasEarlierMessages)
+        }
+        for preparing in [false, true] {
+            let p = Probe()
+            p.rebuild(from: [tool, long])
+            p.hasEarlierMessages = true
+            p.pages = [page([user])]
+            if preparing { p.duringPrepare = { p.adoptSessionID("B") } }
+            else { p.duringRead = { p.adoptSessionID("B") } }
+            let done = await p.loadEarlier()
+            check("rotation discards old page \(preparing)", !done && !p.isLoadingEarlier && p.saved == 0 && !p.rawMessages.contains(user))
+        }
+        do {
+            let p = Probe()
+            p.rebuild(from: [tool,long])
+            p.hasEarlierMessages = true
+            p.pages = [page([row(1,"other session","user")], sessionID: "other")]
+            let done = await p.loadEarlier()
+            check("foreign page never joins current rows", !done && p.rawMessages == [tool,long] && p.saved == 0 && p.hasEarlierMessages)
+        }
+        do {
+            let p = Probe()
+            p.rebuild(from: [tool,long])
+            p.hasEarlierMessages = true
+            p.pages = [page([tool, long], earlier: true), page([tool,long], earlier: true)]
+            let first = await p.loadEarlier()
+            check("drift keeps retry", !first && p.rawMessages == [tool,long] && p.hasEarlierMessages)
+            p.pages = [page([user])]
+            let retried = await p.loadEarlier()
+            check("successful retry", retried && p.rawMessages == original && !p.hasEarlierMessages)
+        }
+        do {
+            let p = Probe()
+            p.rebuild(from: [tool,long])
+            p.hasEarlierMessages = true
+            p.pages = [page([row(7,"foreign")],earlier:true),page([row(1,"other prefix","user"),tool],sessionID:"other")]
+            let result = await p.loadEarlier()
+            check("second page rotation cannot leak", !result && p.hasEarlierMessages && p.rawMessages == [tool,long])
+        }
+        for preparing in [false,true] {
+            let p = Probe(), q = Probe()
+            let final = original + [row(4,"ask-2","user"),row(5,"answer-2")]
+            p.rebuild(from: start)
+            q.rebuild(from: original)
+            q.pages = [page(final)]
+            p.pages = [page(original),page(final),page(final)]
+            if preparing { p.duringPrepare = { await q.refresh(); await p.refresh() } }
+            else { p.duringRead = { await q.refresh(); await p.refresh() } }
+            await p.reconnect()
+            await p.refresh()
+            check("pair recovers and replays once \(preparing)", p.rawMessages == final && q.rawMessages == final && p.items == q.items && p.saved == 1 && q.saved == 1)
+        }
         if failed != 0 { exit(1) }
         print("history checks passed")
     }
